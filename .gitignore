@@ -5,6 +5,8 @@ build/
 .cxx/
 local.properties
 *.hprof
+__pycache__/
+*.pyc
 
 # --- 系统垃圾 ---
 .DS_Store
