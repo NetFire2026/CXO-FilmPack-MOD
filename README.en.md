@@ -57,7 +57,7 @@ Photos are processed on the device and do not need to be uploaded to a server.
 
 ## Install
 
-Download **CXO-FilmPack-MOD-1.1.0-jxl-fallback.apk** from the [MOD Release](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/tag/v1.1.0-mod-jxl) and allow installation from your chosen source. The MOD build uses a different signing certificate from the official build, so it cannot overwrite the official app; uninstall the official version first (local library and settings will be lost).
+Download **CXO-FilmPack-MOD-1.1.0-jxl-fallback.apk** from the [MOD Release](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/tag/v1.1.0-mod-jxl) and allow installation from your chosen source. The MOD build uses a different package name (`dev.cxo.filmpack.mod`) and signing certificate from the official build, so it can be installed side by side with the official app.
 
 The APK includes the grain resources; no separate pack is needed to use the app. The library stores source locations and editing recipes. Keep the original files at their authorized locations: the library does not copy or back them up.
 

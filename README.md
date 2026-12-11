@@ -1,6 +1,6 @@
 <div align="center">
 
-# CXO FilmPack
+# CXO FilmPack MOD
 
 ### 从 RAW 开始，把照片留在胶片里。
 
@@ -55,28 +55,60 @@ Android 胶片照片编辑器 · RAW 显影 · 颗粒 · 后处理
 
 照片在设备上处理，不需要上传到服务器。
 
+
+
 ## 安装
 
-在 [MOD Releases](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/tag/v1.1.0-mod-jxl) 下载 **CXO-FilmPack-MOD-1.1.0-jxl-fallback.apk**，允许安装来自该来源的应用后打开。MOD 版签名与官方版不同，无法直接覆盖安装官方版；请先卸载官方版再安装（本地图库和设置会丢失）。
+在 [MOD Releases](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/tag/v1.1.0-mod-jxl) 下载 **CXO-FilmPack-MOD-1.1.0-jxl-fallback.apk**，允许安装来自该来源的应用后打开。MOD 版签名与官方版不同，无法直接覆盖安装官方版，可与官方版本共存。
 
 APK 已内置颗粒资源，日常使用无需另装资源包。图库记录原图位置和编辑配方，原文件需保留在授权位置；它不会复制或备份原图。
 
 建议在内存和存储空间充足时处理高像素 RAW。首次解码通常比后续切换胶片耗时，底部会显示处理进度、耗时和错误信息。
 
-## 格式与兼容性
 
-| 输入 | 支持情况 |
-| --- | --- |
-| JPEG / PNG | 直接进入照片编辑流程 |
-| 相机 RAW | 需要 LibRaw 支持该文件模式，并具有对应机身和胶片适配规则 |
+
+## MOD 版本格式与兼容性
+
+| 输入         | 支持情况                                                     |
+| ------------ | ------------------------------------------------------------ |
+| JPEG / PNG   | 直接进入照片编辑流程                                         |
+| 相机 RAW     | FlashRAW / LibRaw 双解码，需支持该文件模式，并具有对应机身和胶片适配规则 |
 | Apple ProRAW | 三通道 Linear DNG（含 JPEG XL 压缩，libjxl 0.11.2 解码）；HueSat/Look 表及三光源 profile 仍不支持 |
-| HEIC | Android 9.0 及以上尝试系统解码，内部转换为 8 位 sRGB JPEG 后处理 |
+| Google RAW   | Google Bayer DNG 解码                                        |
+| HEIC         | Android 9.0 及以上尝试系统解码，内部转换为 8 位 sRGB JPEG 后处理 |
 
 已进行实拍导入与导出验证的相机包括 Panasonic S1RII / S9、Sony A7 IV 和 Nikon Z6 II。标定目录可查询 584 个机身 profile，具体文件仍受压缩模式、位深和适配规则限制。缺少适配时会提示暂不支持。
 
 正式 APK 是四 ABI 通用包，实际包含 `arm64-v8a`、`armeabi-v7a`、`x86` 和 `x86_64`，Android 会按设备自动选择对应 ABI。K40 使用 `arm64-v8a`；1.1.0 在 K40 和 ARM64 API 33 模拟器完成回归，其他 ABI 完成构建与打包验证，尚未完成同等设备运行验收。
 
 导出为 SDR sRGB；TIFF 为 8 位 RGB，不提供 16 位或 HDR 输出。153 项胶片与风格中有 7 项实验模型。
+
+
+
+## MOD 版本修改总结
+
+**图库体验**
+  新增流式布局切换按钮。RAW 缩略图方向修复。
+  图库首页两段式缩略图：先出 360px 快速版、精确版后台替换。
+
+**渲染与交互**
+  预览磁盘缓存：三层缓存机制。同一张照片二次打开直接命中缓存上屏，无需解码。
+  拖滑块调整时用 640px 小图实时渲染，停止后自动用 1280px 精确版替换，实时预览更流畅。
+  RAW 16 级网格缓存（rawPreview16）：后续同照片的胶片预览颗粒导出采样直接复用
+  当用户主动放大或者双击时进入 1:1 细节渲染，视口内平移零等待，越界重取约 500 ms。
+
+**RAW支持扩展**
+  双解码器架构，64MP上限放宽
+  机身目录补齐，Google Bayer DNG、JPEG XL 支持
+  RAW无法解出分两档回退到 JPG 并进入滤镜管线处理
+  导出管线优化：并行调度，RAW HSV 内核 native 化
+
+**性能实测对比**
+
+- 打开照片·冷解码（24MP Sony ARW 级）：1397 ms → 732 ms（1.91×）
+- 滑动下一张·冷解码（24MP Sony ARW 级）：1292 ms → 799 ms（1.62×）
+- 导出 IMG_1800.DNG（Apple ProRAW 48M）：4716 ms → 2644 ms（1.78×）
+- 批量导出 15 张混合机型 RAW：128.7 s → 61.8 s（2.08×，平均 8.58 s → 4.12 s/张）
 
 ## 1.1.0 更新
 
@@ -107,13 +139,13 @@ APK 已内置颗粒资源，日常使用无需另装资源包。图库记录原�
 ./gradlew :app:assembleStable
 ```
 
-| 目录 | 内容 |
-| --- | --- |
-| `app` | 编辑界面、导入与保存、RAW / HEIC 桥接及原生代码 |
-| `core` | 胶片、RAW、颗粒、色彩管理与后处理算法 |
-| `android-adapter` | Android 图像与平台接口 |
-| `glass-catalog` | 玻璃界面组件 |
-| `docs` | 技术记录与演示图片 |
+| 目录              | 内容                                            |
+| ----------------- | ----------------------------------------------- |
+| `app`             | 编辑界面、导入与保存、RAW / HEIC 桥接及原生代码 |
+| `core`            | 胶片、RAW、颗粒、色彩管理与后处理算法           |
+| `android-adapter` | Android 图像与平台接口                          |
+| `glass-catalog`   | 玻璃界面组件                                    |
+| `docs`            | 技术记录与演示图片                              |
 
 正式版输出位于 `app/build/outputs/apk/stable/app-stable.apk`。签名配置见 [发布说明](release/README.md)；密钥与密码不随仓库提供。`stable` 是唯一正式发布线，`preview` / `publicBeta` 已归档。
 
