@@ -6,12 +6,12 @@
 
 Android 胶片照片编辑器 · RAW 显影 · 颗粒 · 后处理
 
-[![Release](https://img.shields.io/github/v/release/Macchen666816/CXO-FilmPack?color=b89965&label=版本)](https://github.com/Macchen666816/CXO-FilmPack/releases/latest)
+[![Release](https://img.shields.io/github/v/release/NetFire2026/CXO-FilmPack-MOD?color=b89965&label=MOD版本)](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/latest)
 ![Android](https://img.shields.io/badge/Android-8.0%2B-729678)
 ![Kotlin](https://img.shields.io/badge/Kotlin-NDK-967db4)
 [![License](https://img.shields.io/badge/许可-禁止商用-a57762)](LICENSE)
 
-**[下载 1.1.0](https://github.com/Macchen666816/CXO-FilmPack/releases/tag/v1.1.0)** · [English](README.en.md) · [更新记录](docs/releases/1.1.0.md) · [反馈问题](https://github.com/Macchen666816/CXO-FilmPack/issues)
+**[下载 MOD 1.1.0](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/tag/v1.1.0-mod-jxl)** · [English](README.en.md) · [更新记录](docs/releases/1.1.0.md) · [反馈问题](https://github.com/NetFire2026/CXO-FilmPack-MOD/issues)
 
 </div>
 
@@ -57,7 +57,7 @@ Android 胶片照片编辑器 · RAW 显影 · 颗粒 · 后处理
 
 ## 安装
 
-在 [Releases](https://github.com/Macchen666816/CXO-FilmPack/releases/tag/v1.1.0) 下载 **CXO-FilmPack-1.1.0.apk**，允许安装来自该来源的应用后打开。已安装正式签名版的用户可直接覆盖升级，保留应用数据。
+在 [MOD Releases](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/tag/v1.1.0-mod-jxl) 下载 **CXO-FilmPack-MOD-1.1.0-jxl-fallback.apk**，允许安装来自该来源的应用后打开。MOD 版签名与官方版不同，无法直接覆盖安装官方版；请先卸载官方版再安装（本地图库和设置会丢失）。
 
 APK 已内置颗粒资源，日常使用无需另装资源包。图库记录原图位置和编辑配方，原文件需保留在授权位置；它不会复制或备份原图。
 

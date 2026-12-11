@@ -6,12 +6,12 @@
 
 An Android photo editor for RAW development, film color, grain and finishing.
 
-[![Release](https://img.shields.io/github/v/release/Macchen666816/CXO-FilmPack?color=b89965)](https://github.com/Macchen666816/CXO-FilmPack/releases/latest)
+[![Release](https://img.shields.io/github/v/release/NetFire2026/CXO-FilmPack-MOD?color=b89965&label=MOD)](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/latest)
 ![Android](https://img.shields.io/badge/Android-8.0%2B-729678)
 ![Kotlin](https://img.shields.io/badge/Kotlin-NDK-967db4)
 [![License](https://img.shields.io/badge/License-Non--commercial-a57762)](LICENSE)
 
-**[Download 1.1.0](https://github.com/Macchen666816/CXO-FilmPack/releases/tag/v1.1.0)** · [简体中文](README.md) · [Release notes](docs/releases/1.1.0.md) · [Report an issue](https://github.com/Macchen666816/CXO-FilmPack/issues)
+**[Download MOD 1.1.0](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/tag/v1.1.0-mod-jxl)** · [简体中文](README.md) · [Release notes](docs/releases/1.1.0.md) · [Report an issue](https://github.com/NetFire2026/CXO-FilmPack-MOD/issues)
 
 </div>
 
@@ -57,7 +57,7 @@ Photos are processed on the device and do not need to be uploaded to a server.
 
 ## Install
 
-Download **CXO-FilmPack-1.1.0.apk** from the [1.1.0 Release](https://github.com/Macchen666816/CXO-FilmPack/releases/tag/v1.1.0) and allow installation from your chosen source. Users of the signed stable build can update in place and keep their app data.
+Download **CXO-FilmPack-MOD-1.1.0-jxl-fallback.apk** from the [MOD Release](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/tag/v1.1.0-mod-jxl) and allow installation from your chosen source. The MOD build uses a different signing certificate from the official build, so it cannot overwrite the official app; uninstall the official version first (local library and settings will be lost).
 
 The APK includes the grain resources; no separate pack is needed to use the app. The library stores source locations and editing recipes. Keep the original files at their authorized locations: the library does not copy or back them up.
 
