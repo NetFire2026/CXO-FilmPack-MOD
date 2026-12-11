@@ -1,7 +1,10 @@
 package dev.cxo.filmpack.app.ui
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Matrix
+import android.graphics.Paint
 import android.graphics.drawable.Drawable
 import android.os.Bundle
 import android.os.Handler
@@ -12,6 +15,10 @@ import android.view.MotionEvent
 import android.view.ViewConfiguration
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.ImageView
+import dev.cxo.filmpack.app.DebugFlags
+import dev.cxo.filmpack.app.DetailTile
+import dev.cxo.filmpack.app.DetailWindow
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.min
 
@@ -30,6 +37,19 @@ class ZoomablePreviewImageView @JvmOverloads constructor(
     var onCompareChanged: ((Boolean) -> Unit)? = null
     var onTransformChanged: (() -> Unit)? = null
     var onSwipePhoto: ((Int) -> Unit)? = null
+    /** Asked once the gesture settles inside a magnified viewport; the host
+     * answers with [setDetail] or keeps the interpolated preview. */
+    var onDetailRequest: ((DetailWindow) -> Unit)? = null
+
+    /** The tile drawn over the preview: real sensor pixels at the screen's own
+     * density. Null while zoomed out or before the host answers. */
+    private var detail: DetailTile? = null
+    private var detailDrawableWidth = 0
+    private var detailDrawableHeight = 0
+    private var lastRequest: DetailWindow? = null
+    private val detailMatrix = Matrix()
+    private val detailPaint = Paint().apply { isAntiAlias = false; isDither = false }
+    private val checkDetail = Runnable { requestDetail() }
 
     var comparisonEnabled: Boolean = true
         set(value) {
@@ -80,7 +100,24 @@ class ZoomablePreviewImageView @JvmOverloads constructor(
                 // has an UP to consume, but must not schedule a comparison.
                 cancelComparison()
                 moved = true
-                restoreFit()
+                if (zoom > MIN_ZOOM + .01f) {
+                    restoreFit()
+                } else if (drawable != null && viewportWidth > 0f) {
+                    // From fit, jump into the detail level with the tapped
+                    // point kept under the finger — the same focus math a
+                    // pinch uses — then let the debounce fetch the tile.
+                    val focusX = event.x - paddingLeft
+                    val focusY = event.y - paddingTop
+                    val next = (DETAIL_DOUBLE_TAP_SCALE / fitScale).coerceIn(MIN_ZOOM, MAX_ZOOM)
+                    if (next > MIN_ZOOM + .01f) {
+                        val ratio = next / zoom
+                        imageLeft = focusX - (focusX - imageLeft) * ratio
+                        imageTop = focusY - (focusY - imageTop) * ratio
+                        zoom = next
+                        constrainAndApply()
+                        scheduleDetail()
+                    }
+                }
                 return true
             }
         }).apply { setIsLongpressEnabled(false) }
@@ -168,6 +205,101 @@ class ZoomablePreviewImageView @JvmOverloads constructor(
         rebuildTransform()
     }
 
+    /** Show real sensor pixels under the magnified preview. The rect arrives in
+     * drawable coordinates, so panning and zooming keep working untouched: the
+     * tile is drawn through the same matrix as the drawable it refines. */
+    fun setDetail(tile: DetailTile?) {
+        detail = tile
+        detailDrawableWidth = if (tile == null) 0 else drawable?.intrinsicWidth ?: 0
+        detailDrawableHeight = if (tile == null) 0 else drawable?.intrinsicHeight ?: 0
+        invalidate()
+    }
+
+    /** A new render invalidates any tile built from the old one. */
+    fun refreshDetail() {
+        clearDetail()
+        lastRequest = null
+        scheduleDetail()
+    }
+
+    fun clearDetail() {
+        if (detail != null) { detail = null; invalidate() }
+    }
+
+    /** Test hook for `debug.cxo.zoom`: adb cannot synthesise a two-finger
+     * pinch, so a magnified viewport is otherwise unreproducible on a device
+     * without recording a gesture. Magnifies around the viewport centre, the
+     * way a pinch does at its focus point — a hook that merely raised [zoom]
+     * would keep the top-left corner pinned and land on an arbitrary region. */
+    fun applyDebugZoom(scale: Float) {
+        val target = scale.coerceIn(MIN_ZOOM, MAX_ZOOM)
+        if (kotlin.math.abs(target - zoom) < .01f) return
+        val ratio = target / zoom
+        imageLeft = viewportWidth * 0.5f - (viewportWidth * 0.5f - imageLeft) * ratio
+        imageTop = viewportHeight * 0.5f - (viewportHeight * 0.5f - imageTop) * ratio
+        zoom = target
+        constrainAndApply()
+        scheduleDetail()
+    }
+
+    private fun scheduleDetail() {
+        mainHandler.removeCallbacks(checkDetail)
+        // Debounce: a pinch emits a transform per frame, and a tile is only
+        // worth its decode once the fingers stop moving.
+        if (onDetailRequest != null) mainHandler.postDelayed(checkDetail, DETAIL_SETTLE_MS)
+    }
+
+    private fun requestDetail() {
+        val answer = onDetailRequest ?: return
+        val image = drawable
+        val scale = fitScale * zoom
+        if (image == null || sourceWidth <= 0 || sourceHeight <= 0 || viewportWidth <= 0f ||
+            scale < DETAIL_MIN_SCALE || comparing) {
+            clearDetail(); return
+        }
+        val visibleLeft = (-imageLeft / scale).coerceIn(0f, sourceWidth.toFloat())
+        val visibleTop = (-imageTop / scale).coerceIn(0f, sourceHeight.toFloat())
+        val visibleRight = ((viewportWidth - imageLeft) / scale).coerceIn(visibleLeft, sourceWidth.toFloat())
+        val visibleBottom = ((viewportHeight - imageTop) / scale).coerceIn(visibleTop, sourceHeight.toFloat())
+        if (visibleRight - visibleLeft < 1f || visibleBottom - visibleTop < 1f) { clearDetail(); return }
+        // A small margin lets the user pan a little without the base showing
+        // through at an edge; the tile is still only ~1.5x the viewport. Its
+        // cost is the whole tile render, so it is a device-tunable knob.
+        val margin = DebugFlags.integer("debug.cxo.detailmargin", DETAIL_MARGIN_PERCENT, 0..40) / 100f
+        val window = DetailWindow(
+            (visibleLeft - (visibleRight - visibleLeft) * margin).coerceAtLeast(0f),
+            (visibleTop - (visibleBottom - visibleTop) * margin).coerceAtLeast(0f),
+            (visibleRight + (visibleRight - visibleLeft) * margin).coerceAtMost(sourceWidth.toFloat()),
+            (visibleBottom + (visibleBottom - visibleTop) * margin).coerceAtMost(sourceHeight.toFloat()),
+            scale, image.intrinsicWidth, image.intrinsicHeight,
+        )
+        val previous = lastRequest
+        if (previous != null && kotlin.math.abs(previous.left - window.left) < .5f &&
+            kotlin.math.abs(previous.top - window.top) < .5f &&
+            kotlin.math.abs(previous.right - window.right) < .5f &&
+            kotlin.math.abs(previous.bottom - window.bottom) < .5f &&
+            kotlin.math.abs(previous.scale - window.scale) < .02f) return
+        lastRequest = window
+        answer(window)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val tile = detail ?: return
+        val bitmap = tile.bitmap
+        if (bitmap.isRecycled || comparing || bitmap.width <= 0 || bitmap.height <= 0) return
+        val rectWidth = (tile.right - tile.left).toFloat()
+        val rectHeight = (tile.bottom - tile.top).toFloat()
+        if (rectWidth <= 0f || rectHeight <= 0f) return
+        detailMatrix.setScale(rectWidth / bitmap.width, rectHeight / bitmap.height)
+        detailMatrix.postTranslate(tile.left, tile.top)
+        detailMatrix.postConcat(imageMatrix)
+        // The tile was sampled at the screen's density, so this is a 1:1 blit;
+        // filtering only matters when integer rounding left it slightly larger.
+        detailPaint.isFilterBitmap = rectWidth * fitScale * zoom / bitmap.width < 1.005f
+        canvas.drawBitmap(bitmap, detailMatrix, detailPaint)
+    }
+
     /** Cancel pending/active comparison when the editor becomes busy or stops. */
     fun cancelComparison() {
         mainHandler.removeCallbacks(compareAfterHold)
@@ -197,6 +329,10 @@ class ZoomablePreviewImageView @JvmOverloads constructor(
         val centerY = if (sameSource && viewportHeight > 0f && previousScale > 0f)
             (viewportHeight * 0.5f - imageTop) / previousScale * nextHeight / sourceHeight else nextHeight * 0.5f
         if (!sameSource) zoom = MIN_ZOOM
+        // A tile is only valid for the frame it was measured against; the
+        // interactive 640 px frame and the 1280 px base have different sizes.
+        if (nextWidth != detailDrawableWidth || nextHeight != detailDrawableHeight) clearDetail()
+        if (!sameSource) lastRequest = null
         sourceWidth = nextWidth
         sourceHeight = nextHeight
         viewportWidth = nextViewportWidth
@@ -227,6 +363,7 @@ class ZoomablePreviewImageView @JvmOverloads constructor(
         imageMatrix = transform
         invalidate()
         onTransformChanged?.invoke()
+        scheduleDetail()
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -318,6 +455,8 @@ class ZoomablePreviewImageView @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         finishGesture()
+        mainHandler.removeCallbacks(checkDetail)
+        clearDetail()
         super.onDetachedFromWindow()
     }
 
@@ -345,5 +484,19 @@ class ZoomablePreviewImageView @JvmOverloads constructor(
         const val MAX_ZOOM = 8f
         private const val FIT_SNAP_ZOOM = 1.04f
         private const val ACCESSIBLE_COMPARE_MS = 1500L
+        /** Below this the drawable is still being shrunk or only gently
+         * magnified, and nearest sensor sampling would trade the preview's
+         * smooth interpolation for aliasing with nothing gained. At 1.5 the
+         * base is already one and a half screen pixels per preview pixel, and a
+         * tile is roughly three times denser in sensor samples. */
+        private const val DETAIL_MIN_SCALE = 1.5f
+        /** Double-tap from fit lands here, in screen pixels per preview pixel.
+         * Past the 1.5 tile threshold, so the view is showing real sensor
+         * pixels ("1:1 detail"); a second double-tap returns to fit. */
+        private const val DETAIL_DOUBLE_TAP_SCALE = 2f
+        /** Pan allowance around the tile, as a fraction of the visible size;
+         * `debug.cxo.detailmargin` overrides it in percent. */
+        private const val DETAIL_MARGIN_PERCENT = 12
+        private const val DETAIL_SETTLE_MS = 140L
     }
 }

@@ -76,6 +76,7 @@ class GrainPackStore(context: Context) : Closeable {
         }
     }
 
+    @Synchronized
     fun prepare(request: PhotoGrainRequest): PhotoGrainLayer {
         if (loader == null) {
             ensureInstalled()

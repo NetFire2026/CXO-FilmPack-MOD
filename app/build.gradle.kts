@@ -1,3 +1,4 @@
+import java.security.MessageDigest
 import java.util.Properties
 
 plugins {
@@ -45,6 +46,8 @@ val stageProductFilmAssets = tasks.register<StageProductFilmAssets>("stageProduc
         include("s1rii-fidelity.json")
         include("s9-fidelity.json")
         include("sony-a7iv-fidelity.json")
+        include("google-24122rkc7c-fidelity.json")
+        include("google-generic-fidelity.json")
         include("batch-generated/cameras.json")
         include("batch-generated/profiles/*.json")
         include("batch-generated/white-balance/*.cxowb")
@@ -54,6 +57,8 @@ val stageProductFilmAssets = tasks.register<StageProductFilmAssets>("stageProduc
         include("s1rii-grid.golden")
         include("s9-grid.cxowb")
         include("sony-a7iv-grid.cxowb")
+        include("google-24122rkc7c-grid.cxowb")
+        include("google-generic-grid.cxowb")
         into("raw")
     }
     from(project(":core").layout.projectDirectory.dir("local-data/raw-films")) {
@@ -85,13 +90,38 @@ val bundledGrainAssets = layout.buildDirectory.dir("generated/bundled-grain-asse
 abstract class StageBundledGrainAsset : Sync() {
     @get:OutputDirectory abstract val assetsDirectory: DirectoryProperty
 }
+// The app verifies the bundled pack at runtime against GrainPackStore.PACK_BYTES
+// and PACK_SHA256. Shipping different bytes of the same length builds fine and
+// only fails after install with "内置颗粒尚未就绪", so gate the build instead.
+// Keep these two constants in sync with GrainPackStore.kt.
+val canonicalGrainBytes = 129_743_465L
+val canonicalGrainSha256 = "4772ae8a5ba44192595b8f9b87c5fc8e7ad949cb14882046517cff0d0d14e21e"
 val stageBundledGrainAsset = tasks.register<StageBundledGrainAsset>("stageBundledGrainAsset") {
     assetsDirectory.set(bundledGrainAssets)
     from(rootProject.layout.projectDirectory.file("releases/native-grain8-v1.cxograinpack"))
     into(assetsDirectory)
     doFirst {
-        check(rootProject.file("releases/native-grain8-v1.cxograinpack").isFile) {
-            "Missing canonical bundled grain pack"
+        val pack = rootProject.file("releases/native-grain8-v1.cxograinpack")
+        check(pack.isFile) { "Missing canonical bundled grain pack: ${pack.path}" }
+        check(pack.length() == canonicalGrainBytes) {
+            "Bundled grain pack is ${pack.length()} bytes but the app expects $canonicalGrainBytes"
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+        pack.inputStream().use { input ->
+            val buffer = ByteArray(1 shl 20)
+            while (true) {
+                val count = input.read(buffer)
+                if (count == -1) break
+                digest.update(buffer, 0, count)
+            }
+        }
+        val actual = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+        check(actual == canonicalGrainSha256) {
+            "Bundled grain pack hash mismatch.\n" +
+                "  expected: $canonicalGrainSha256\n" +
+                "  actual  : $actual\n" +
+                "The runtime rejects this pack (GrainPackStore), so the built APK would show " +
+                "\"内置颗粒尚未就绪\". Use the pack shipped in the official release APK."
         }
     }
 }
@@ -119,11 +149,14 @@ android {
     }
 
     defaultConfig {
-        applicationId = "dev.cxo.filmpack.app"
+        // Side-by-side comparison build: distinct applicationId from the
+        // upstream release ("dev.cxo.filmpack.app") so both can coexist on one
+        // device. The namespace (and thus JNI symbol binding) stays unchanged.
+        applicationId = "dev.cxo.filmpack.mod"
         minSdk = 26
         targetSdk = 37
-        versionCode = 30
-        versionName = "0.7.3-preview"
+        versionCode = 35
+        versionName = "1.1.0"
         ndk { abiFilters += listOf("arm64-v8a","armeabi-v7a","x86","x86_64") }
         externalNativeBuild { cmake { arguments += "-DANDROID_STL=c++_static" } }
         testInstrumentationRunner = "android.test.InstrumentationTestRunner"
@@ -156,6 +189,15 @@ android {
             matchingFallbacks += "release"
             signingConfig = signingConfigs.getByName("cxoRelease")
         }
+        // 性能测量线：与 stable 同样的非 debuggable 运行模式，但沿用 debug
+        // 签名，可直接覆盖安装到已装调试包的设备上做真机耗时对比。
+        create("perf") {
+            initWith(getByName("release"))
+            isDebuggable = false
+            isMinifyEnabled = false
+            matchingFallbacks += "release"
+            signingConfig = signingConfigs.getByName("debug")
+        }
     }
     testBuildType = providers.gradleProperty("cxoTestBuildType").orElse("debug").get()
 
@@ -169,7 +211,7 @@ android {
 }
 
 androidComponents.onVariants { variant ->
-    if (variant.buildType == "stable") {
+    if (variant.buildType == "stable" || variant.buildType == "perf") {
         variant.outputs.forEach { output ->
             output.versionCode.set(35)
             output.versionName.set("1.1.0")

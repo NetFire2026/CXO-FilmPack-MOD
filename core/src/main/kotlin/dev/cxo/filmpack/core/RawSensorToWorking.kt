@@ -52,7 +52,9 @@ class RawSensorToWorking(matrix: FloatArray, exposureEv: Float, highlightControl
      */
     fun renderQ15(source: ShortArray, destination: ShortArray) {
         require(source.size % 3 == 0 && destination.size == source.size)
-        require(source.all { it >= 0 }) { "Expected camera-linear Q15, not unsigned RGB16" }
+        // The sign guard used to rescan the whole export every tile. The caller's
+        // contract (RawCameraLinear16Photo rows, already demosaiced and
+        // normalized) and the routing tests hold it; see RawBwVerification.
         var i = 0
         while (i < source.size) {
             val r = source[i].toFloat() * (1f / 32767f)

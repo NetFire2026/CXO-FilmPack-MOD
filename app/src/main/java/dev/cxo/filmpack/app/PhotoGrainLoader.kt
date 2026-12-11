@@ -39,8 +39,14 @@ class PhotoGrainLoader(
     private data class Key(val identifier: String, val scaleBits: Int, val seed: Long, val orientation: Int)
     private var sourceIdentifier: String? = null
     private var sourceRgb: ByteArray? = null
-    private var preparationKey: Key? = null
-    private var preparation: NativeGrain8Prepare.Result? = null
+    /** Two slots, not one: a zoomed 1:1 tile needs the *native* preparation
+     * (invocationScale 0) while the preview keeps its level-grid one. A single
+     * slot would re-synthesise a multi-megapixel patch every time the viewport
+     * crossed the detail threshold, in both directions. */
+    private val preparations = object : java.util.LinkedHashMap<Key, NativeGrain8Prepare.Result>(4, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, NativeGrain8Prepare.Result>?): Boolean =
+            size > 2
+    }
 
     @Synchronized
     fun prepare(request: PhotoGrainRequest): PhotoGrainLayer {
@@ -58,12 +64,12 @@ class PhotoGrainLoader(
         val key = Key(definition.identifier,geometry.scale.toRawBits(),request.seed,orientation)
         val source = if (sourceIdentifier == definition.identifier) requireNotNull(sourceRgb)
             else loadSource(definition).copyOf()
-        val prepared = if (preparationKey == key) requireNotNull(preparation)
-            else definition.prepare(source,geometry.scale,colorLut,request.seed,orientation)
         // Commit only a successfully hash-checked preparation. A failed resource
         // read/validation leaves the last valid cache usable.
+        val prepared = preparations.getOrPut(key) {
+            definition.prepare(source,geometry.scale,colorLut,request.seed,orientation)
+        }
         sourceIdentifier = definition.identifier; sourceRgb = source
-        preparationKey = key; preparation = prepared
         val kernel = NativeGrain8Patch(prepared.bytes,prepared.size,prepared.size,prepared.period,
             definition.amplitude(request.intensity),request.color,request.neutralizeRedBlue)
         return PhotoGrainLayer(if (orientation >= 4) height else width,if (orientation >= 4) width else height,
@@ -72,7 +78,7 @@ class PhotoGrainLoader(
 
     @Synchronized
     fun clear() {
-        sourceIdentifier = null; sourceRgb = null; preparationKey = null; preparation = null
+        sourceIdentifier = null; sourceRgb = null; preparations.clear()
     }
 
     companion object {

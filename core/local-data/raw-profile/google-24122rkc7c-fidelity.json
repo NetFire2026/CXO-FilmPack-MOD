@@ -1,0 +1,45 @@
+{
+  "camera": "Google24122RKC7C",
+  "bodyId": 23002,
+  "source": "camera->working fidelity calibrated against the DNG-embedded Google profile (ColorMatrix1/2 -> sRGB via CMM inversion) and refined against an exported reference render; tone = parametric lift fit",
+  "sourceDngModel": "Google 24122RKC7C",
+  "tempLow": 2856.0,
+  "tempHigh": 6504.0,
+  "fidelityTungsten": [
+    [
+      1.2447,
+      -0.3201,
+      0.0754
+    ],
+    [
+      0.0635,
+      0.8416,
+      0.0949
+    ],
+    [
+      0.0077,
+      -1.5439,
+      2.5362
+    ]
+  ],
+  "fidelityDaylight": [
+    [
+      1.2447,
+      -0.3201,
+      0.0754
+    ],
+    [
+      0.0635,
+      0.8416,
+      0.0949
+    ],
+    [
+      0.0077,
+      -1.5439,
+      2.5362
+    ]
+  ],
+  "exposureBiasEv": -0.34,
+  "originalLiftGamma": 0.668,
+  "originalLiftBlack": 0.003
+}

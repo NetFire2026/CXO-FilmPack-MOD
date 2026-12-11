@@ -2,6 +2,9 @@ package dev.cxo.filmpack.app
 
 import android.content.Context
 import dev.cxo.filmpack.core.RawFidelityProfile
+import dev.cxo.filmpack.core.RawLumaCurve
+import dev.cxo.filmpack.core.RawOriginalLift
+import dev.cxo.filmpack.core.RawToneStage
 import dev.cxo.filmpack.core.RawWhiteBalance
 import org.json.JSONObject
 import java.nio.ByteBuffer
@@ -13,8 +16,10 @@ internal class RawCameraProfiles(context: Context) {
     private val context = context.applicationContext
     private val profiles = HashMap<String, Camera>()
     private data class Entry(val id: String, val fidelityAsset: String, val wbAsset: String)
-    private val entries: Map<String, Entry> by lazy {
+    private data class Catalog(val byModel: Map<String, Entry>, val byId: Map<String, Entry>)
+    private val catalog: Catalog by lazy {
         val byModel = HashMap<String, Entry>()
+        val byId = HashMap<String, Entry>()
         val ids = HashSet<String>()
         val bodyIds = HashSet<Int>()
         val catalogPaths = listOf("raw/cameras.json", "raw/batch-generated/cameras.json")
@@ -28,6 +33,7 @@ internal class RawCameraProfiles(context: Context) {
                 require(ids.add(entry.id) && bodyIds.add(row.getInt("bodyId")))
                 require(entry.id.matches(Regex("[A-Za-z0-9_.-]+")))
                 require(listOf(entry.fidelityAsset, entry.wbAsset).all(::isSafeAssetPath))
+                byId[entry.id] = entry
                 val models = row.getJSONArray("models")
                 require(models.length() > 0)
                 for (j in 0 until models.length()) {
@@ -36,7 +42,7 @@ internal class RawCameraProfiles(context: Context) {
                 }
             }
         }
-        byModel
+        Catalog(byModel, byId)
     }
 
     private fun isSafeAssetPath(path: String): Boolean = path.split('/').all { component ->
@@ -49,6 +55,8 @@ internal class RawCameraProfiles(context: Context) {
         val fidelity: RawFidelityProfile,
         val whiteBalance: RawWhiteBalance,
         val exposureBiasEv: Float,
+        val originalTone: RawToneStage,
+        val filmTone: RawToneStage,
     )
 
     @Synchronized
@@ -66,9 +74,22 @@ internal class RawCameraProfiles(context: Context) {
             "leica" -> "$key digital camera"
             else -> null
         }
-        val entry = entries[key] ?: entries[qualified] ?: legacyModel?.let(entries::get) ?: return null
+        val entry = catalog.byModel[key] ?: catalog.byModel[qualified]
+            ?: legacyModel?.let(catalog.byModel::get)
+            ?: vendorFallback(make)
+            ?: return null
         return profiles.getOrPut(entry.id) { load(entry) }
     }
+
+    /** Google ships many Pixel bodies that share one container convention and a
+     * near-universal camera-RGB -> working fidelity shape, so a per-body DxO
+     * extraction adds nothing that exact model matching would need. Without a
+     * fallback every new Pixel SKU fails with "暂不支持这台相机的 RAW：Google",
+     * which reads like a vendor-level rejection even though only the alias is
+     * missing. Any unlisted Google body therefore resolves to the generic
+     * profile; listed bodies still win because exact aliases are tried first. */
+    private fun vendorFallback(make: String): Entry? =
+        if (make.trim().equals("google", ignoreCase = true)) catalog.byId[GENERIC_GOOGLE_ID] else null
 
     private fun load(entry: Entry): Camera {
         val json = context.assets.open("raw/${entry.fidelityAsset}").bufferedReader().use { JSONObject(it.readText()) }
@@ -80,6 +101,15 @@ internal class RawCameraProfiles(context: Context) {
         val fidelity = RawFidelityProfile(matrix("fidelityTungsten"), matrix("fidelityDaylight"),
             json.getDouble("tempLow").toFloat(), json.getDouble("tempHigh").toFloat())
         val bias = json.getDouble("exposureBiasEv").toFloat().also { require(it.isFinite()) }
+        // Optional vendor tone-map substitute for the no-film path. A profile may
+        // carry either an explicit monotone curve or the older single lift
+        // exponent; the curve wins when both are present, and absent fields keep
+        // the shared RAW tail unchanged for every other body.
+        val originalTone = toneStage(json, "originalCurve", "originalLiftGamma", "originalLiftBlack", null)
+        // Film renderers carry their own tone curve, so the no-film stage alone
+        // does not reach them. A body may tune the film tail separately; when
+        // absent it inherits the original stage so both paths stay consistent.
+        val filmTone = toneStage(json, "filmCurve", "filmLiftGamma", "filmLiftBlack", originalTone)
         val buffer = ByteBuffer.wrap(context.assets.open("raw/${entry.wbAsset}").use { it.readBytes() })
             .order(ByteOrder.LITTLE_ENDIAN)
         val magic = ByteArray(8).also(buffer::get)
@@ -90,6 +120,44 @@ internal class RawCameraProfiles(context: Context) {
         val tints = FloatArray(ni) { buffer.float }
         val scales = FloatArray(ns) { buffer.float }
         require(!buffer.hasRemaining())
-        return Camera(entry.id, fidelity, RawWhiteBalance(temperatures, tints, scales), bias)
+        return Camera(entry.id, fidelity, RawWhiteBalance(temperatures, tints, scales), bias, originalTone, filmTone)
+    }
+
+    /**
+     * Tonal response for one RAW tail: an explicit curve when the profile has one,
+     * otherwise the older lift exponent, otherwise [fallback] (identity at the root).
+     */
+    private fun toneStage(
+        json: JSONObject,
+        curveKey: String,
+        gammaKey: String,
+        blackKey: String,
+        fallback: RawToneStage?,
+    ): RawToneStage {
+        json.optJSONObject(curveKey)?.let { curve ->
+            val points = curve.getJSONArray("points")
+            require(points.length() >= 2) { "$curveKey needs at least two points" }
+            val xs = FloatArray(points.length())
+            val ys = FloatArray(points.length())
+            for (i in 0 until points.length()) {
+                val point = points.getJSONArray(i)
+                require(point.length() == 2) { "$curveKey points must be [x, y] pairs" }
+                xs[i] = point.getDouble(0).toFloat()
+                ys[i] = point.getDouble(1).toFloat()
+            }
+            return RawLumaCurve.fromPoints(xs, ys)
+        }
+        if (json.has(gammaKey)) {
+            return RawOriginalLift(
+                json.getDouble(gammaKey).toFloat(),
+                json.optDouble(blackKey, 0.0).toFloat(),
+            )
+        }
+        return fallback ?: RawOriginalLift()
+    }
+
+    private companion object {
+        /** Vendor-generic Pixel entry in the main catalog; must match its `id`. */
+        const val GENERIC_GOOGLE_ID = "google-generic"
     }
 }

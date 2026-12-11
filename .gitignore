@@ -12,6 +12,8 @@ local.properties
 # --- 密钥与本地签名配置：永不提交 ---
 .secrets/
 .cxo-release-signing.properties
+*.jks
+*.keystore
 
 # --- 体积大、只留在本机的归档（不进版本库）---
 # releases/ 存历史 APK 与颗粒包；evidence/ 存审查日志与固定包副本。

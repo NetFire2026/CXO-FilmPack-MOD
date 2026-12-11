@@ -1750,6 +1750,22 @@
       ]
     },
     {
+      "bodyId": 1111,
+      "fidelity": "batch-generated/profiles/body-1111-fidelity.json",
+      "id": "body-1111",
+      "models": [
+        "Canon EOS R8 Mark II"
+      ],
+      "profileSha256": "d407ca7bef147355e56fa0a6457300f84f4022e1c4cde56fff4a10d73873623b",
+      "whiteBalance": "batch-generated/white-balance/body-1111.cxowb",
+      "whiteBalanceSha256": "f707dc30f0c6fbb07add50c6f5ec105e6ca4623016312653447e159ff4e851ea",
+      "whiteBalanceShape": [
+        10,
+        5,
+        150
+      ]
+    },
+    {
       "bodyId": 2002,
       "fidelity": "batch-generated/profiles/body-2002-fidelity.json",
       "id": "body-2002",
@@ -3064,6 +3080,22 @@
       ]
     },
     {
+      "bodyId": 2087,
+      "fidelity": "batch-generated/profiles/body-2087-fidelity.json",
+      "id": "body-2087",
+      "models": [
+        "NIKON Z5_2C"
+      ],
+      "profileSha256": "de035171ecc9d16c7e313d6b6fd03c512ef06869e1ad2ce0864b45553613b177",
+      "whiteBalance": "batch-generated/white-balance/body-2087.cxowb",
+      "whiteBalanceSha256": "e5aeb9cd9e781d16f8ed46dc382ff34edc2ff6eb8deb00bd1ece46f2881a011f",
+      "whiteBalanceShape": [
+        10,
+        5,
+        150
+      ]
+    },
+    {
       "bodyId": 3001,
       "fidelity": "batch-generated/profiles/body-3001-fidelity.json",
       "id": "body-3001",
@@ -3816,7 +3848,7 @@
       "models": [
         "ILCE-6000"
       ],
-      "profileSha256": "e09f5abc9ffe461ab6cbde39b2b872218afb7e26f8c6a8f48ce01d6db45c10ef",
+      "profileSha256": "4a50a8e464e78fa330245c7ed156796312e6eed67f8ef57b5f1dc65267ad88a9",
       "whiteBalance": "batch-generated/white-balance/body-4048.cxowb",
       "whiteBalanceSha256": "3354e29952c0b440f6e7b84b1917be0cfd5ec9e45fa2908dd3a9389324e9647c",
       "whiteBalanceShape": [
@@ -4656,6 +4688,22 @@
       "profileSha256": "98c266cf45260cbe1885778e8bfcf21df66e28710aa82db826e0c97bb018c6d7",
       "whiteBalance": "batch-generated/white-balance/body-4101.cxowb",
       "whiteBalanceSha256": "339b68be4b12aa61210ff5cb3a6504a08fd5694cf6419085e4b614ce45cd0e7f",
+      "whiteBalanceShape": [
+        10,
+        5,
+        150
+      ]
+    },
+    {
+      "bodyId": 4102,
+      "fidelity": "batch-generated/profiles/body-4102-fidelity.json",
+      "id": "body-4102",
+      "models": [
+        "DSC-RX10M5"
+      ],
+      "profileSha256": "c2f6c4c51c67339804ed149321dce99d7f02dc1e31502537e654160d86b98a4a",
+      "whiteBalance": "batch-generated/white-balance/body-4102.cxowb",
+      "whiteBalanceSha256": "6739c67c651cc278de5d43f2e21ef64b0afb1cd58192c270acbcb9a5e62aae7c",
       "whiteBalanceShape": [
         10,
         5,
@@ -6674,6 +6722,22 @@
       ]
     },
     {
+      "bodyId": 7052,
+      "fidelity": "batch-generated/profiles/body-7052-fidelity.json",
+      "id": "body-7052",
+      "models": [
+        "PEN"
+      ],
+      "profileSha256": "4b285be5deec7b18ffd08f6d3eb1a780982adaedfd7cb43ca6ca9dcb754c29e2",
+      "whiteBalance": "batch-generated/white-balance/body-7052.cxowb",
+      "whiteBalanceSha256": "0cabbd0e147e3ceda00eab59dd9014d0771050e6a5210250da0094645d346961",
+      "whiteBalanceShape": [
+        9,
+        5,
+        135
+      ]
+    },
+    {
       "bodyId": 8002,
       "fidelity": "batch-generated/profiles/body-8002-fidelity.json",
       "id": "body-8002",
@@ -8666,6 +8730,70 @@
       ]
     },
     {
+      "bodyId": 11028,
+      "fidelity": "batch-generated/profiles/body-11028-fidelity.json",
+      "id": "body-11028",
+      "models": [
+        "LEICA SL3-P"
+      ],
+      "profileSha256": "40b20bc7b5432f356314f874516a9d2ae182f4687239746766bc2012db5e3495",
+      "whiteBalance": "batch-generated/white-balance/body-11028.cxowb",
+      "whiteBalanceSha256": "ed4fb36343ce9520857be010c5c151581df6067ab8930f9fe36b03e937c02485",
+      "whiteBalanceShape": [
+        10,
+        5,
+        150
+      ]
+    },
+    {
+      "bodyId": 11029,
+      "fidelity": "batch-generated/profiles/body-11029-fidelity.json",
+      "id": "body-11029",
+      "models": [
+        "V-LUX (Typ 114)"
+      ],
+      "profileSha256": "0a1067c5da651d4c3723ac270027485ce2a89802e5924fb858e99c5bf48b73de",
+      "whiteBalance": "batch-generated/white-balance/body-11029.cxowb",
+      "whiteBalanceSha256": "492f73bf2b271b153b6774e50c4880b6597414201a9833a665bd0357eef954ca",
+      "whiteBalanceShape": [
+        10,
+        5,
+        150
+      ]
+    },
+    {
+      "bodyId": 11030,
+      "fidelity": "batch-generated/profiles/body-11030-fidelity.json",
+      "id": "body-11030",
+      "models": [
+        "C-Lux"
+      ],
+      "profileSha256": "57111e95a34537563e823828245a54f3067f3041afd445606439ae9d04dab840",
+      "whiteBalance": "batch-generated/white-balance/body-11030.cxowb",
+      "whiteBalanceSha256": "492f73bf2b271b153b6774e50c4880b6597414201a9833a665bd0357eef954ca",
+      "whiteBalanceShape": [
+        10,
+        5,
+        150
+      ]
+    },
+    {
+      "bodyId": 11031,
+      "fidelity": "batch-generated/profiles/body-11031-fidelity.json",
+      "id": "body-11031",
+      "models": [
+        "V-Lux 5"
+      ],
+      "profileSha256": "c95a1ef3623b4816d1286ea615ff1b78c303dee821ec320efc94dfed66bcc24b",
+      "whiteBalance": "batch-generated/white-balance/body-11031.cxowb",
+      "whiteBalanceSha256": "a72ba71d5688e048f1cee7c0e4e9c736fbf1ac8adbd6ab0842f3831e1107e81f",
+      "whiteBalanceShape": [
+        9,
+        5,
+        135
+      ]
+    },
+    {
       "bodyId": 13009,
       "fidelity": "batch-generated/profiles/body-13009-fidelity.json",
       "id": "body-13009",
@@ -8816,6 +8944,57 @@
       "profileSha256": "64db314f508287efa8c6491d412dc1a0ee58146be2981388884b13b5326e1973",
       "whiteBalance": "batch-generated/white-balance/body-13017.cxowb",
       "whiteBalanceSha256": "81f1ca28cc25135c954b4af96cb51d53baf067dec1db6d96494af1f8ee9c7ea8",
+      "whiteBalanceShape": [
+        9,
+        5,
+        135
+      ]
+    },
+    {
+      "bodyId": 13018,
+      "fidelity": "batch-generated/profiles/body-13018-fidelity.json",
+      "id": "body-13018",
+      "models": [
+        "iPhone 16 Pro",
+        "iPhone 16 Pro Max"
+      ],
+      "profileSha256": "49a0bac414a26f6c6af19d7006cdbba564d3860b3656575ebd6c706dc2a73671",
+      "whiteBalance": "batch-generated/white-balance/body-13018.cxowb",
+      "whiteBalanceSha256": "9c8059cd7d679f7eb604adbb1474a3be53ad37d09f0f0ca1112d6871f6aae92b",
+      "whiteBalanceShape": [
+        10,
+        5,
+        150
+      ]
+    },
+    {
+      "bodyId": 13022,
+      "fidelity": "batch-generated/profiles/body-13022-fidelity.json",
+      "id": "body-13022",
+      "models": [
+        "iPhone 17 Pro",
+        "iPhone 17 Pro Max"
+      ],
+      "profileSha256": "f61cbe75587f6109570cdb253849c4cff4d2354adb9f6d6df8c56a0b0c499fb5",
+      "whiteBalance": "batch-generated/white-balance/body-13022.cxowb",
+      "whiteBalanceSha256": "9c8059cd7d679f7eb604adbb1474a3be53ad37d09f0f0ca1112d6871f6aae92b",
+      "whiteBalanceShape": [
+        10,
+        5,
+        150
+      ]
+    },
+    {
+      "bodyId": 13026,
+      "fidelity": "batch-generated/profiles/body-13026-fidelity.json",
+      "id": "body-13026",
+      "models": [
+        "iPhone 18 Pro",
+        "iPhone 18 Pro Max"
+      ],
+      "profileSha256": "c14a817fb337985b1056a120edeefe70e4f4123733156d4a817f2f4715a86a5b",
+      "whiteBalance": "batch-generated/white-balance/body-13026.cxowb",
+      "whiteBalanceSha256": "f2c77162e296d758680b14415d136326a33fea94145e81e2d319693a6bbb5f4e",
       "whiteBalanceShape": [
         9,
         5,
@@ -9309,6 +9488,70 @@
       ]
     },
     {
+      "bodyId": 18027,
+      "fidelity": "batch-generated/profiles/body-18027-fidelity.json",
+      "id": "body-18027",
+      "models": [
+        "FC7703"
+      ],
+      "profileSha256": "43fe800739a55bd82b7f31aad150ea21c4ca805edc4dd1f9e560be243b279cc9",
+      "whiteBalance": "batch-generated/white-balance/body-18027.cxowb",
+      "whiteBalanceSha256": "8254b6a5c3ded54763c24191b820b5cc53e0720fde36945fda35e9e84cc45eae",
+      "whiteBalanceShape": [
+        10,
+        5,
+        150
+      ]
+    },
+    {
+      "bodyId": 18028,
+      "fidelity": "batch-generated/profiles/body-18028-fidelity.json",
+      "id": "body-18028",
+      "models": [
+        "OP-041"
+      ],
+      "profileSha256": "462e4f1f781b74186f52a1fbb5cbe9207c1e4d40ea37c2c3ba32c71c15baaa98",
+      "whiteBalance": "batch-generated/white-balance/body-18028.cxowb",
+      "whiteBalanceSha256": "add409fc49edcdaafa590cad020bd6a19a42d6f6ae7a19f47a12900f4e404049",
+      "whiteBalanceShape": [
+        10,
+        5,
+        150
+      ]
+    },
+    {
+      "bodyId": 18029,
+      "fidelity": "batch-generated/profiles/body-18029-fidelity.json",
+      "id": "body-18029",
+      "models": [
+        "FC9670"
+      ],
+      "profileSha256": "715b133173aca31a9229c9a2351f79a0b7944ce7728f96c622a3d6c72ca89d91",
+      "whiteBalance": "batch-generated/white-balance/body-18029.cxowb",
+      "whiteBalanceSha256": "3d4f36d0124a489d3833913513be11518d0a0cb1a6a9f8123461d4302430b5f5",
+      "whiteBalanceShape": [
+        10,
+        5,
+        150
+      ]
+    },
+    {
+      "bodyId": 18030,
+      "fidelity": "batch-generated/profiles/body-18030-fidelity.json",
+      "id": "body-18030",
+      "models": [
+        "FC9589"
+      ],
+      "profileSha256": "8b487b5c41935aec445555137355cc11a713dd4c9f1963c7c9cf380a1497d7fa",
+      "whiteBalance": "batch-generated/white-balance/body-18030.cxowb",
+      "whiteBalanceSha256": "9ea81f13d5d278d976e483d7295351ec9684f62253d423010c20649efd0c22a2",
+      "whiteBalanceShape": [
+        10,
+        5,
+        150
+      ]
+    },
+    {
       "bodyId": 20001,
       "fidelity": "batch-generated/profiles/body-20001-fidelity.json",
       "id": "body-20001",
@@ -9513,10 +9756,10 @@
   "excludedNoOfficialModelAliasBodyIds": [
     2027
   ],
-  "generatedCameraCount": 581,
+  "generatedCameraCount": 596,
   "generatedSourceCounts": {
     "embedded_factory": 529,
-    "external_dxoCB": 52
+    "external_dxoCB": 67
   },
   "schema": "CXOCAMERAS1",
   "skippedExistingBodyIds": [
@@ -9529,5 +9772,25 @@
   "sourceCounts": {
     "embedded_factory": 532,
     "external_dxoCB": 53
+  },
+  "supplementalProfiles": {
+    "addedBodyIds": [
+      1111,
+      2087,
+      4102,
+      7052,
+      11028,
+      11029,
+      11030,
+      11031,
+      13018,
+      13022,
+      13026,
+      18027,
+      18028,
+      18029,
+      18030
+    ],
+    "note": "Decrypted dxoCB payloads from the FilmPack 8 archive; aliases taken from CameraBodyTables.dxoJ MakerModelMap."
   }
 }

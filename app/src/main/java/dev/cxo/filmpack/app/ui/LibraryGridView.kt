@@ -7,6 +7,7 @@ import android.graphics.Typeface
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
+import android.view.View.MeasureSpec
 import android.view.ViewGroup
 import android.widget.BaseAdapter
 import android.widget.FrameLayout
@@ -14,10 +15,24 @@ import android.widget.ImageView
 import android.widget.TextView
 import dev.cxo.filmpack.app.LibraryPhoto
 
-/** Square grid cell styled for the warm darkroom palette with RAW / Edited badges and multi-select ring. */
+/** Grid cell styled for the warm darkroom palette with RAW / Edited badges and
+ * multi-select ring. Square by default; `preserveAspect` sizes it to the
+ * thumbnail's own ratio so the flow layout can show the whole frame. */
 internal class LibraryPhotoTile(context: Context) : FrameLayout(context) {
     private val d = resources.displayMetrics.density
     private fun dp(n: Int) = (n * d + .5f).toInt()
+
+    /** height / width of the current thumbnail; 1.0 until one is available. */
+    private var aspectRatio = 1f
+
+    /** Flow layout mode: size to the frame instead of a 1:1 crop. */
+    var preserveAspect = false
+        set(value) {
+            if (field == value) return
+            field = value
+            image.scaleType = if (value) ImageView.ScaleType.FIT_CENTER else ImageView.ScaleType.CENTER_CROP
+            requestLayout()
+        }
 
     val image = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER_CROP
@@ -73,6 +88,13 @@ internal class LibraryPhotoTile(context: Context) : FrameLayout(context) {
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        if (preserveAspect) {
+            // Full-frame flow cell: width is fixed by the column, height follows the image.
+            val width = MeasureSpec.getSize(widthMeasureSpec)
+            val height = (width * aspectRatio + .5f).toInt().coerceAtLeast(1)
+            super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY))
+            return
+        }
         // Keep every tile a crisp 1:1 square like Lightroom Mobile's grid.
         super.onMeasure(widthMeasureSpec, widthMeasureSpec)
     }
@@ -86,6 +108,13 @@ internal class LibraryPhotoTile(context: Context) : FrameLayout(context) {
     ) {
         tag = "library_tile_${photo.id}"
         contentDescription = photo.displayName
+        if (thumb != null && thumb.width > 0 && thumb.height > 0) {
+            val next = thumb.height.toFloat() / thumb.width
+            if (next != aspectRatio) {
+                aspectRatio = next
+                if (preserveAspect) requestLayout()
+            }
+        }
         image.setImageBitmap(thumb)
         rawBadge.visibility = if (photo.isRaw) VISIBLE else GONE
         if (photo.edited) {
@@ -117,6 +146,78 @@ internal class LibraryPhotoTile(context: Context) : FrameLayout(context) {
             checkCircle.visibility = GONE
             selectionOverlay.visibility = GONE
             borderFrame.visibility = GONE
+        }
+    }
+}
+
+/** Minimal staggered (waterfall) layout: every child keeps its own height and is
+ * placed under the currently shortest column. The ScrollView owns scrolling, and
+ * the library is small enough that view recycling is not worth the complexity. */
+internal class LibraryFlowLayout(context: Context) : ViewGroup(context) {
+    var columns = 3
+        set(value) {
+            field = value.coerceAtLeast(1)
+            requestLayout()
+        }
+    var horizontalGap = 0
+        set(value) {
+            field = value.coerceAtLeast(0)
+            requestLayout()
+        }
+    var verticalGap = 0
+        set(value) {
+            field = value.coerceAtLeast(0)
+            requestLayout()
+        }
+
+    private var childLefts = IntArray(0)
+    private var childTops = IntArray(0)
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val width = MeasureSpec.getSize(widthMeasureSpec)
+        val cols = columns
+        val contentWidth = (width - paddingLeft - paddingRight).coerceAtLeast(1)
+        val colWidth = ((contentWidth - horizontalGap * (cols - 1)) / cols).coerceAtLeast(1)
+        if (childLefts.size < childCount) {
+            childLefts = IntArray(childCount)
+            childTops = IntArray(childCount)
+        }
+        val heights = IntArray(cols) { paddingTop }
+        for (i in 0 until childCount) {
+            val child = getChildAt(i)
+            if (child.visibility == GONE) {
+                childLefts[i] = 0
+                childTops[i] = 0
+                continue
+            }
+            child.measure(
+                MeasureSpec.makeMeasureSpec(colWidth, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
+            )
+            var shortest = 0
+            for (c in 1 until cols) if (heights[c] < heights[shortest]) shortest = c
+            childLefts[i] = paddingLeft + shortest * (colWidth + horizontalGap)
+            childTops[i] = heights[shortest]
+            heights[shortest] += child.measuredHeight + verticalGap
+        }
+        var total = paddingTop + paddingBottom
+        for (c in 0 until cols) {
+            val bottom = heights[c] - if (heights[c] > paddingTop) verticalGap else 0
+            if (bottom > total) total = bottom
+        }
+        setMeasuredDimension(width, resolveSize(total, heightMeasureSpec))
+    }
+
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        for (i in 0 until childCount) {
+            val child = getChildAt(i)
+            if (child.visibility == GONE) continue
+            child.layout(
+                childLefts[i],
+                childTops[i],
+                childLefts[i] + child.measuredWidth,
+                childTops[i] + child.measuredHeight,
+            )
         }
     }
 }

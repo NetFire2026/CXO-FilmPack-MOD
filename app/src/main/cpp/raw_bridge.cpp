@@ -3,12 +3,21 @@
 #include <sys/mman.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
+
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
+
+#include "raw_fallback.h"
 
 namespace {
 struct Cancelled : std::exception {};
@@ -24,6 +33,9 @@ struct Probe {
     void check() { if (cancelled()) throw Cancelled(); }
 };
 int progress(void *data, enum LibRaw_progress, int, int) {
+    return static_cast<Probe *>(data)->cancelled() ? 1 : 0;
+}
+int fallbackProgress(void *data) {
     return static_cast<Probe *>(data)->cancelled() ? 1 : 0;
 }
 void check(int result, const char *stage) {
@@ -47,6 +59,34 @@ struct Mapping {
     }
     ~Mapping() { if (data != MAP_FAILED) munmap(data,bytes); if (fd >= 0) close(fd); }
 };
+// Reopens an existing cache file (written by the fallback decoder) for in-place
+// post-processing.
+struct Reopened {
+    int fd = -1; void *data = MAP_FAILED; size_t bytes;
+    Reopened(const char *path, size_t size) : bytes(size) {
+        fd = ::open(path,O_RDWR);
+        if (fd < 0) throw std::runtime_error("Cannot reopen RAW cache");
+        data = mmap(nullptr,size,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+        if (data == MAP_FAILED) { close(fd); fd=-1; throw std::runtime_error("Cannot map RAW cache"); }
+    }
+    ~Reopened() { if (data != MAP_FAILED) munmap(data,bytes); if (fd >= 0) close(fd); }
+};
+// Q15 normalization (RawCameraNormalization) assumes the reported white level
+// spans the raw bit depth: scale = maximum * 2^(15 - rawBps). Container-bit-depth
+// files (e.g. a 12-bit-range DNG stored as 16-bit samples: raw_bps=16 while the
+// white level stays at 3839) would be scaled down by 2^(container - effective)
+// and render nearly black. Derive the bit depth from the white level itself.
+// Black must NOT participate: Sony 14-bit files carry black=512 with
+// white=16383, so black+white spans 15 bits and would halve the scale of every
+// healthy native file. Verified 2026-12-10 against vendor-embedded previews:
+// white 15343 -> 14 (Google DNG, matches preview), 3839 -> 12 (EOS 350D DNG),
+// 16383 -> 14 (A6000 baseline, byte-identical to the stock app behaviour).
+unsigned effectiveWhiteBps(unsigned maximum, unsigned rawBps) {
+    if (maximum < 2) return rawBps;
+    unsigned bits = 0;
+    for (unsigned v = maximum - 1; v; v >>= 1) ++bits;
+    return bits;
+}
 const std::array<uint16_t,65536> &srgbTable() {
     static const auto table = [] {
         std::array<uint16_t,65536> result{};
@@ -68,6 +108,253 @@ std::string jsonSafe(const char *input) {
     }
     return result;
 }
+// An as-shot white balance is usable only when all three channel multipliers
+// are positive and finite. Degenerate reports (e.g. Canon EOS R8 Mark II sends
+// 0/1/0/0) leave WB unspecified: LibRaw's gray-world auto WB neutralises warm
+// scenes, and its multipliers (~1.15/1/2.34) map to 2899K, selecting the
+// tungsten fidelity matrix on an already-neutralised image -- a double cooling
+// that turns indoor warm-light frames blue. Use a fixed warm daylight WB for
+// these bodies instead; calibrated against the camera JPEG on the R8 Mark II.
+bool asShotWhiteBalanceValid(const float (&mul)[4]) {
+    return std::isfinite(mul[0]) && mul[0] > 0.0f &&
+           std::isfinite(mul[1]) && mul[1] > 0.0f &&
+           std::isfinite(mul[2]) && mul[2] > 0.0f;
+}
+constexpr float kNoAsShotWbMul[4] = {1.616f, 1.0f, 1.402f, 1.0f};
+void applyNoAsShotWb(libraw_output_params_t &p) {
+    p.use_camera_wb = 0; p.use_auto_wb = 0;
+    for (int i = 0; i < 4; ++i) p.user_mul[i] = kNoAsShotWbMul[i];
+}
+
+// The established LibRaw sRGB bridge. Throws Cancelled / std::exception.
+std::string decodeLibRawSrgb(const std::string &in,const std::string &out,Probe &probe) {
+    probe.check();
+    LibRaw raw;
+    raw.set_progress_handler(progress,&probe);
+    raw.imgdata.rawparams.max_raw_memory_mb=768;
+    auto &p=raw.imgdata.params;
+    p.use_camera_wb=1; p.use_auto_wb=0;
+    p.output_color=1; p.output_bps=16;
+    // Request linear sRGB primaries, then apply exact sRGB OETF below.
+    // This is a defined RGB bridge, not the recovered DxO RAW branch.
+    p.gamm[0]=1; p.gamm[1]=1;
+    p.no_auto_bright=1; p.bright=1; p.highlight=0;
+    p.user_qual=3; p.half_size=0; p.user_flip=0;
+    check(raw.open_file(in.c_str()),"RAW metadata"); probe.check();
+    if (!asShotWhiteBalanceValid(raw.imgdata.color.cam_mul))
+        applyNoAsShotWb(p);  // keep preview WB identical to camera-domain decode
+    const auto sizes=raw.imgdata.sizes;
+    if (!raw.imgdata.idata.filters)
+        throw std::runtime_error("Linear or monochrome DNG is outside the Bayer decoder's support");
+    if (uint64_t(sizes.width)*sizes.height>64'000'000ULL)
+        throw std::runtime_error("RAW exceeds supported Bayer/64MP range");
+    const int flip=sizes.flip;
+    constexpr int orientationFromFlip[8]={1,2,4,3,5,8,6,7};
+    const int orientation=flip>=0 && flip<8 ? orientationFromFlip[flip] : 1;
+    const unsigned bits=raw.imgdata.color.raw_bps;
+    const auto model=jsonSafe(raw.imgdata.idata.model);
+    // Panasonic's inset is the intended camera crop, not masked-border data.
+    const auto crop=sizes.raw_inset_crops[0];
+    if(crop.cwidth>0 && crop.cheight>0 && crop.cleft>=sizes.left_margin && crop.ctop>=sizes.top_margin &&
+       unsigned(crop.cleft-sizes.left_margin)+crop.cwidth<=sizes.width &&
+       unsigned(crop.ctop-sizes.top_margin)+crop.cheight<=sizes.height) {
+        p.cropbox[0]=crop.cleft-sizes.left_margin; p.cropbox[1]=crop.ctop-sizes.top_margin;
+        p.cropbox[2]=crop.cwidth; p.cropbox[3]=crop.cheight;
+    }
+    check(raw.unpack(),"RAW unpack"); probe.check();
+    check(raw.dcraw_process(),"RAW develop"); probe.check();
+    int w,h,colors,bps; raw.get_mem_image_format(&w,&h,&colors,&bps);
+    if(w<=0 || h<=0 || colors!=3 || bps!=16 || uint64_t(w)*h>64'000'000ULL)
+        throw std::runtime_error("Unsupported developed RAW format");
+    {
+        Mapping cache(out.c_str(),size_t(w)*h*6);
+        check(raw.copy_mem_image(cache.data,w*6,0),"RAW RGB conversion");
+        const auto &table=srgbTable(); auto *pixels=static_cast<uint16_t *>(cache.data);
+        for(int y=0;y<h;++y) {
+            if((y&31)==0) probe.check();
+            auto *row=pixels+size_t(y)*w*3;
+            for(int x=0;x<w*3;++x) row[x]=table[row[x]];
+        }
+        probe.check();
+    }
+    char fields[256];
+    std::snprintf(fields,sizeof(fields),"{\"width\":%d,\"height\":%d,\"orientation\":%d,\"rawBps\":%u,\"warnings\":%u,\"libraw\":\"0.22.3\",\"colorDomain\":\"srgb_encoded\",\"model\":\"",w,h,orientation,bits,raw.imgdata.process_warnings);
+    return std::string(fields)+model+"\"}";
+}
+
+// The established LibRaw camera-linear bridge (wb_max_v2). Throws likewise.
+std::string decodeLibRawCamera(const std::string &in,const std::string &out,Probe &probe) {
+    probe.check();
+    LibRaw raw;
+    raw.set_progress_handler(progress,&probe);
+    raw.imgdata.rawparams.max_raw_memory_mb=768;
+    auto &p=raw.imgdata.params;
+    p.use_camera_wb=1; p.use_auto_wb=0;
+    p.output_color=0; p.output_bps=16;
+    p.gamm[0]=1; p.gamm[1]=1;
+    p.no_auto_bright=1; p.bright=1; p.highlight=1;
+    // Normalize WB by its maximum, retaining highlights in the RGB16 carrier.
+    // The metadata scale restores the established camera units at render time,
+    // after user exposure has been applied and before any Q15 clipping.
+    p.user_qual=3; p.half_size=0; p.user_flip=0;
+    check(raw.open_file(in.c_str()),"RAW metadata"); probe.check();
+    const bool fixedWb = !asShotWhiteBalanceValid(raw.imgdata.color.cam_mul);
+    if (fixedWb) applyNoAsShotWb(p);
+    const auto sizes=raw.imgdata.sizes;
+    if (!raw.imgdata.idata.filters)
+        throw std::runtime_error("Linear or monochrome DNG is outside the Bayer decoder's support");
+    if (uint64_t(sizes.width)*sizes.height>64'000'000ULL)
+        throw std::runtime_error("RAW exceeds supported Bayer/64MP range");
+    const int flip=sizes.flip;
+    constexpr int orientationFromFlip[8]={1,2,4,3,5,8,6,7};
+    const int orientation=flip>=0 && flip<8 ? orientationFromFlip[flip] : 1;
+    const unsigned bits=raw.imgdata.color.raw_bps;
+    const auto model=jsonSafe(raw.imgdata.idata.model);
+    const auto make=jsonSafe(raw.imgdata.idata.make);
+    const auto crop=sizes.raw_inset_crops[0];
+    if(crop.cwidth>0 && crop.cheight>0 && crop.cleft>=sizes.left_margin && crop.ctop>=sizes.top_margin &&
+       unsigned(crop.cleft-sizes.left_margin)+crop.cwidth<=sizes.width &&
+       unsigned(crop.ctop-sizes.top_margin)+crop.cheight<=sizes.height) {
+        p.cropbox[0]=crop.cleft-sizes.left_margin; p.cropbox[1]=crop.ctop-sizes.top_margin;
+        p.cropbox[2]=crop.cwidth; p.cropbox[3]=crop.cheight;
+    }
+    check(raw.unpack(),"RAW unpack"); probe.check();
+    check(raw.dcraw_process(),"RAW develop"); probe.check();
+    int w,h,colors,bps; raw.get_mem_image_format(&w,&h,&colors,&bps);
+    if(w<=0 || h<=0 || colors!=3 || bps!=16 || uint64_t(w)*h>64'000'000ULL)
+        throw std::runtime_error("Unsupported developed RAW format");
+    {
+        Mapping cache(out.c_str(),size_t(w)*h*6);
+        check(raw.copy_mem_image(cache.data,w*6,0),"RAW camera RGB conversion");
+        probe.check();
+    }
+    const auto &c=raw.imgdata.color;
+    double minimumPreMul = 1.0;
+    for (int channel = 0; channel < 4; ++channel) {
+        if (!(std::isfinite(c.pre_mul[channel]) && c.pre_mul[channel] > 0.0f))
+            throw std::runtime_error("Invalid camera white-balance scale");
+        minimumPreMul = std::fmin(minimumPreMul, double(c.pre_mul[channel]));
+    }
+    const double cameraLinearScale = 1.0 / minimumPreMul;
+    // Report the multipliers actually applied. With the fixed warm WB the
+    // developed pixels come from kNoAsShotWbMul, so report it directly: the
+    // raw degenerate cam_mul (0/1/0/0) would break the downstream white-balance
+    // estimation, and gray-world pre_mul would select the tungsten matrix on
+    // already-neutralised pixels (double cooling).
+    double camMul[4] = {double(c.cam_mul[0]),double(c.cam_mul[1]),double(c.cam_mul[2]),double(c.cam_mul[3])};
+    if (fixedWb) {
+        camMul[0]=kNoAsShotWbMul[0]; camMul[1]=1.0;
+        camMul[2]=kNoAsShotWbMul[2]/kNoAsShotWbMul[1]; camMul[3]=1.0;
+    } else if (!(camMul[0] > 0 && camMul[1] > 0 && camMul[2] > 0)) {
+        for (int i = 0; i < 4; ++i) camMul[i] = double(c.pre_mul[i]);
+        if (!(std::isfinite(camMul[1]) && camMul[1] > 0)) camMul[1] = 1;
+        if (!(std::isfinite(camMul[0]) && camMul[0] > 0)) camMul[0] = 1;
+        if (!(std::isfinite(camMul[2]) && camMul[2] > 0)) camMul[2] = 1;
+        for (int i = 0; i < 4; ++i) camMul[i] /= camMul[1];
+        camMul[3] = 1;  // G2 follows G1, as LibRaw normalises it
+    }
+    char fields[1200];
+    std::snprintf(fields,sizeof(fields),
+        "{\"width\":%d,\"height\":%d,\"orientation\":%d,\"rawBps\":%u,"
+        "\"warnings\":%u,\"libraw\":\"0.22.3\",\"colorDomain\":\"camera_linear_rgb16\","
+        "\"cameraLinearEncoding\":\"wb_max_v2\",\"cameraLinearScale\":%.17g,\"black\":%u,\"maximumAfterProcess\":%u,\"dataMaximumAfterProcess\":%u,"
+        "\"camMul\":[%.9g,%.9g,%.9g,%.9g],\"preMul\":[%.9g,%.9g,%.9g,%.9g],\"model\":\"",
+        w,h,orientation,effectiveWhiteBps(c.maximum,bits),raw.imgdata.process_warnings,cameraLinearScale,c.black,c.maximum,c.data_maximum,
+        camMul[0],camMul[1],camMul[2],camMul[3],c.pre_mul[0],c.pre_mul[1],c.pre_mul[2],c.pre_mul[3]);
+    return std::string(fields)+model+"\",\"make\":\""+make+"\"}";
+}
+
+// Classification pass that must run before the FlashRaw compat decoder is
+// allowed to open a file. FlashRaw's close() is not safe after a rejected open:
+// it recycles a datastream the failed open already released, and the resulting
+// use-after-free is a SIGSEGV in LibRaw::recycle_datastream() inside ~LibRaw --
+// i.e. after the decoder gave up, before any geometry or colour stage. Its own
+// gate rejects three-channel linear DNGs (Apple ProRAW: LinearRaw, filters==0),
+// so that class is rejected here with the vendored LibRaw metadata pass, whose
+// close path is well behaved. A file the vendored LibRaw cannot open at all is
+// still handed to FlashRaw: being outside LibRaw 0.22.3's camera list is
+// exactly why the fallback exists.
+void requireFallbackEligible(const std::string &in,Probe &probe) {
+    LibRaw metadata;
+    metadata.set_progress_handler(progress,&probe);
+    metadata.imgdata.rawparams.max_raw_memory_mb=768;
+    const int status=metadata.open_file(in.c_str());
+    probe.check();
+    if (status != LIBRAW_SUCCESS) return;
+    probe.check();
+    // Mirror FlashRaw's own admission gate: no CFA (three-channel LinearRaw) or
+    // beyond 60MP. Those are the exact conditions under which the compat decoder
+    // throws -- and then closes a handle it already tore down.
+    const auto sizes = metadata.imgdata.sizes;
+    if (!metadata.imgdata.idata.filters)
+        throw std::runtime_error("Linear (non-Bayer) DNG is outside the Bayer decoder's support");
+    if (uint64_t(sizes.width) * sizes.height > 64'000'000ULL)
+        throw std::runtime_error("RAW exceeds supported Bayer/64MP range");
+}
+
+// FlashRaw libraw-compat fallback for files the vendored LibRaw cannot decode.
+// Returns the metadata JSON, or rethrows the original LibRaw diagnostic.
+std::string decodeFallbackSrgb(const std::string &in,const std::string &out,Probe &probe,const std::string &librawError) {
+    requireFallbackEligible(in,probe);
+    cxo_fallback::Metadata meta;
+    const auto outcome=cxo_fallback::decodeSrgb(in.c_str(),out.c_str(),fallbackProgress,&probe,meta);
+    if (outcome==cxo_fallback::Outcome::Cancelled) throw Cancelled();
+    if (outcome!=cxo_fallback::Outcome::Decoded) throw std::runtime_error(librawError);
+    {
+        Reopened cache(out.c_str(),size_t(meta.width)*meta.height*6);
+        const auto &table=srgbTable(); auto *pixels=static_cast<uint16_t *>(cache.data);
+        for(int y=0;y<meta.height;++y) {
+            if((y&31)==0) probe.check();
+            auto *row=pixels+size_t(y)*meta.width*3;
+            for(int x=0;x<meta.width*3;++x) row[x]=table[row[x]];
+        }
+        probe.check();
+    }
+    char fields[256];
+    std::snprintf(fields,sizeof(fields),"{\"width\":%d,\"height\":%d,\"orientation\":%d,\"rawBps\":%u,\"warnings\":%u,\"decoder\":\"%s\",\"colorDomain\":\"srgb_encoded\",\"model\":\"",
+                  meta.width,meta.height,meta.orientation,meta.bps,meta.warnings,cxo_fallback::decoderTag());
+    return std::string(fields)+jsonSafe(meta.model.c_str())+"\"}";
+}
+
+std::string decodeFallbackCamera(const std::string &in,const std::string &out,Probe &probe,const std::string &librawError) {
+    requireFallbackEligible(in,probe);
+    cxo_fallback::Metadata meta;
+    const auto outcome=cxo_fallback::decodeCamera(in.c_str(),out.c_str(),fallbackProgress,&probe,meta);
+    if (outcome==cxo_fallback::Outcome::Cancelled) throw Cancelled();
+    if (outcome!=cxo_fallback::Outcome::Decoded) throw std::runtime_error(librawError);
+    // COMPARISON.md: the compat domain already is wb_max_v2 camera units
+    // (green-normalised WB over the file white), so the scale is exactly 1.
+    // black is reported post-subtraction, as the LibRaw path does.
+    char fields[1200];
+    std::snprintf(fields,sizeof(fields),
+        "{\"width\":%d,\"height\":%d,\"orientation\":%d,\"rawBps\":%u,"
+        "\"warnings\":%u,\"decoder\":\"%s\",\"colorDomain\":\"camera_linear_rgb16\","
+        "\"cameraLinearEncoding\":\"wb_max_v2\",\"cameraLinearScale\":1,\"black\":0,\"maximumAfterProcess\":%u,\"dataMaximumAfterProcess\":%u,"
+        "\"camMul\":[%.9g,%.9g,%.9g,%.9g],\"preMul\":[%.9g,%.9g,%.9g,%.9g],\"model\":\"",
+        meta.width,meta.height,meta.orientation,effectiveWhiteBps(meta.maximum,meta.bps),meta.warnings,cxo_fallback::decoderTag(),
+        meta.maximum,meta.dataMaximum,
+        meta.camMul[0]*1024.0,meta.camMul[1]*1024.0,meta.camMul[2]*1024.0,meta.camMul[3]*1024.0,
+        meta.preMul[0],meta.preMul[1],meta.preMul[2],meta.preMul[3]);
+    return std::string(fields)+jsonSafe(meta.model.c_str())+"\",\"make\":\""+jsonSafe(meta.make.c_str())+"\"}";
+}
+
+// Decoder priority switch for A/B testing. FlashRaw is preferred by default;
+// set the system property `debug.cxo.decoder=libraw` (adb shell setprop) to
+// restore the vendored-LibRaw-first path. Both orders keep the other decoder as
+// a safety net, so an unsupported format never hard-fails.
+bool flashRawPreferred() {
+#if defined(__ANDROID__)
+    char value[32] = {0};
+    if (__system_property_get("debug.cxo.decoder", value) > 0) {
+        return std::strcmp(value, "libraw") != 0;
+    }
+#else
+    if (const char *env = std::getenv("CXO_DECODER")) {
+        return std::strcmp(env, "libraw") != 0;
+    }
+#endif
+    return true;
+}
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -78,54 +365,29 @@ Java_dev_cxo_filmpack_app_NativeRawBridge_decode(JNIEnv *env,jobject,jstring inp
         if (in == out) throw std::runtime_error("RAW cache must not overwrite source");
         const auto method=env->GetMethodID(env->GetObjectClass(cancellation),"isCancelled","()Z");
         if (!method) return nullptr;
-        Probe probe{env,cancellation,method}; probe.check();
-        LibRaw raw;
-        raw.set_progress_handler(progress,&probe);
-        raw.imgdata.rawparams.max_raw_memory_mb=768;
-        auto &p=raw.imgdata.params;
-        p.use_camera_wb=1; p.use_auto_wb=0;
-        p.output_color=1; p.output_bps=16;
-        // Request linear sRGB primaries, then apply exact sRGB OETF below.
-        // This is a defined RGB bridge, not the recovered DxO RAW branch.
-        p.gamm[0]=1; p.gamm[1]=1;
-        p.no_auto_bright=1; p.bright=1; p.highlight=0;
-        p.user_qual=3; p.half_size=0; p.user_flip=0;
-        check(raw.open_file(in.c_str()),"RAW metadata"); probe.check();
-        const auto sizes=raw.imgdata.sizes;
-        if (!raw.imgdata.idata.filters || uint64_t(sizes.width)*sizes.height>60'000'000ULL)
-            throw std::runtime_error("RAW exceeds supported Bayer/60MP range");
-        const int flip=sizes.flip;
-        constexpr int orientationFromFlip[8]={1,2,4,3,5,8,6,7};
-        const int orientation=flip>=0 && flip<8 ? orientationFromFlip[flip] : 1;
-        const unsigned bits=raw.imgdata.color.raw_bps;
-        const auto model=jsonSafe(raw.imgdata.idata.model);
-        // Panasonic's inset is the intended camera crop, not masked-border data.
-        const auto crop=sizes.raw_inset_crops[0];
-        if(crop.cwidth>0 && crop.cheight>0 && crop.cleft>=sizes.left_margin && crop.ctop>=sizes.top_margin &&
-           unsigned(crop.cleft-sizes.left_margin)+crop.cwidth<=sizes.width &&
-           unsigned(crop.ctop-sizes.top_margin)+crop.cheight<=sizes.height) {
-            p.cropbox[0]=crop.cleft-sizes.left_margin; p.cropbox[1]=crop.ctop-sizes.top_margin;
-            p.cropbox[2]=crop.cwidth; p.cropbox[3]=crop.cheight;
-        }
-        check(raw.unpack(),"RAW unpack"); probe.check();
-        check(raw.dcraw_process(),"RAW develop"); probe.check();
-        int w,h,colors,bps; raw.get_mem_image_format(&w,&h,&colors,&bps);
-        if(w<=0 || h<=0 || colors!=3 || bps!=16 || uint64_t(w)*h>60'000'000ULL)
-            throw std::runtime_error("Unsupported developed RAW format");
-        {
-            Mapping cache(out.c_str(),size_t(w)*h*6);
-            check(raw.copy_mem_image(cache.data,w*6,0),"RAW RGB conversion");
-            const auto &table=srgbTable(); auto *pixels=static_cast<uint16_t *>(cache.data);
-            for(int y=0;y<h;++y) {
-                if((y&31)==0) probe.check();
-                auto *row=pixels+size_t(y)*w*3;
-                for(int x=0;x<w*3;++x) row[x]=table[row[x]];
+        Probe probe{env,cancellation,method};
+        std::string decoderError;
+        std::string metadata;
+        if (flashRawPreferred()) {
+            try {
+                metadata=decodeFallbackSrgb(in,out,probe,"FlashRaw decode failed");
+            } catch(const Cancelled &) {
+                throw;
+            } catch(const std::exception &e) {
+                decoderError=e.what();
+                metadata=decodeLibRawSrgb(in,out,probe);
             }
-            probe.check();
+        } else {
+            try {
+                metadata=decodeLibRawSrgb(in,out,probe);
+            } catch(const Cancelled &) {
+                throw;
+            } catch(const std::exception &e) {
+                decoderError=e.what();
+                metadata=decodeFallbackSrgb(in,out,probe,decoderError);
+            }
         }
-        char fields[256];
-        std::snprintf(fields,sizeof(fields),"{\"width\":%d,\"height\":%d,\"orientation\":%d,\"rawBps\":%u,\"warnings\":%u,\"libraw\":\"0.22.3\",\"colorDomain\":\"srgb_encoded\",\"model\":\"",w,h,orientation,bits,raw.imgdata.process_warnings);
-        return env->NewStringUTF((std::string(fields)+model+"\"}").c_str());
+        return env->NewStringUTF(metadata.c_str());
     } catch(const Cancelled &) {
         if(!out.empty()) unlink(out.c_str());
         if(!env->ExceptionCheck()) env->ThrowNew(env->FindClass("java/util/concurrent/CancellationException"),"RAW processing cancelled");
@@ -149,63 +411,29 @@ Java_dev_cxo_filmpack_app_NativeRawBridge_decodeCamera(JNIEnv *env,jobject,jstri
         if (in == out) throw std::runtime_error("RAW cache must not overwrite source");
         const auto method=env->GetMethodID(env->GetObjectClass(cancellation),"isCancelled","()Z");
         if (!method) return nullptr;
-        Probe probe{env,cancellation,method}; probe.check();
-        LibRaw raw;
-        raw.set_progress_handler(progress,&probe);
-        raw.imgdata.rawparams.max_raw_memory_mb=768;
-        auto &p=raw.imgdata.params;
-        p.use_camera_wb=1; p.use_auto_wb=0;
-        p.output_color=0; p.output_bps=16;
-        p.gamm[0]=1; p.gamm[1]=1;
-        p.no_auto_bright=1; p.bright=1; p.highlight=1;
-        // Normalize WB by its maximum, retaining highlights in the RGB16 carrier.
-        // The metadata scale restores the established camera units at render time,
-        // after user exposure has been applied and before any Q15 clipping.
-        p.user_qual=3; p.half_size=0; p.user_flip=0;
-        check(raw.open_file(in.c_str()),"RAW metadata"); probe.check();
-        const auto sizes=raw.imgdata.sizes;
-        if (!raw.imgdata.idata.filters || uint64_t(sizes.width)*sizes.height>60'000'000ULL)
-            throw std::runtime_error("RAW exceeds supported Bayer/60MP range");
-        const int flip=sizes.flip;
-        constexpr int orientationFromFlip[8]={1,2,4,3,5,8,6,7};
-        const int orientation=flip>=0 && flip<8 ? orientationFromFlip[flip] : 1;
-        const unsigned bits=raw.imgdata.color.raw_bps;
-        const auto model=jsonSafe(raw.imgdata.idata.model);
-        const auto make=jsonSafe(raw.imgdata.idata.make);
-        const auto crop=sizes.raw_inset_crops[0];
-        if(crop.cwidth>0 && crop.cheight>0 && crop.cleft>=sizes.left_margin && crop.ctop>=sizes.top_margin &&
-           unsigned(crop.cleft-sizes.left_margin)+crop.cwidth<=sizes.width &&
-           unsigned(crop.ctop-sizes.top_margin)+crop.cheight<=sizes.height) {
-            p.cropbox[0]=crop.cleft-sizes.left_margin; p.cropbox[1]=crop.ctop-sizes.top_margin;
-            p.cropbox[2]=crop.cwidth; p.cropbox[3]=crop.cheight;
+        Probe probe{env,cancellation,method};
+        std::string decoderError;
+        std::string metadata;
+        if (flashRawPreferred()) {
+            try {
+                metadata=decodeFallbackCamera(in,out,probe,"FlashRaw decode failed");
+            } catch(const Cancelled &) {
+                throw;
+            } catch(const std::exception &e) {
+                decoderError=e.what();
+                metadata=decodeLibRawCamera(in,out,probe);
+            }
+        } else {
+            try {
+                metadata=decodeLibRawCamera(in,out,probe);
+            } catch(const Cancelled &) {
+                throw;
+            } catch(const std::exception &e) {
+                decoderError=e.what();
+                metadata=decodeFallbackCamera(in,out,probe,decoderError);
+            }
         }
-        check(raw.unpack(),"RAW unpack"); probe.check();
-        check(raw.dcraw_process(),"RAW develop"); probe.check();
-        int w,h,colors,bps; raw.get_mem_image_format(&w,&h,&colors,&bps);
-        if(w<=0 || h<=0 || colors!=3 || bps!=16 || uint64_t(w)*h>60'000'000ULL)
-            throw std::runtime_error("Unsupported developed RAW format");
-        {
-            Mapping cache(out.c_str(),size_t(w)*h*6);
-            check(raw.copy_mem_image(cache.data,w*6,0),"RAW camera RGB conversion");
-            probe.check();
-        }
-        const auto &c=raw.imgdata.color;
-        double minimumPreMul = 1.0;
-        for (int channel = 0; channel < 4; ++channel) {
-            if (!(std::isfinite(c.pre_mul[channel]) && c.pre_mul[channel] > 0.0f))
-                throw std::runtime_error("Invalid camera white-balance scale");
-            minimumPreMul = std::fmin(minimumPreMul, double(c.pre_mul[channel]));
-        }
-        const double cameraLinearScale = 1.0 / minimumPreMul;
-        char fields[1200];
-        std::snprintf(fields,sizeof(fields),
-            "{\"width\":%d,\"height\":%d,\"orientation\":%d,\"rawBps\":%u,"
-            "\"warnings\":%u,\"libraw\":\"0.22.3\",\"colorDomain\":\"camera_linear_rgb16\","
-            "\"cameraLinearEncoding\":\"wb_max_v2\",\"cameraLinearScale\":%.17g,\"black\":%u,\"maximumAfterProcess\":%u,\"dataMaximumAfterProcess\":%u,"
-            "\"camMul\":[%.9g,%.9g,%.9g,%.9g],\"preMul\":[%.9g,%.9g,%.9g,%.9g],\"model\":\"",
-            w,h,orientation,bits,raw.imgdata.process_warnings,cameraLinearScale,c.black,c.maximum,c.data_maximum,
-            c.cam_mul[0],c.cam_mul[1],c.cam_mul[2],c.cam_mul[3],c.pre_mul[0],c.pre_mul[1],c.pre_mul[2],c.pre_mul[3]);
-        return env->NewStringUTF((std::string(fields)+model+"\",\"make\":\""+make+"\"}").c_str());
+        return env->NewStringUTF(metadata.c_str());
     } catch(const Cancelled &) {
         if(!out.empty()) unlink(out.c_str());
         if(!env->ExceptionCheck()) env->ThrowNew(env->FindClass("java/util/concurrent/CancellationException"),"RAW processing cancelled");
@@ -219,8 +447,9 @@ Java_dev_cxo_filmpack_app_NativeRawBridge_decodeCamera(JNIEnv *env,jobject,jstri
     return nullptr;
 }
 
-// A successful LibRaw open identifies a RAW independently of document naming.
-// Metadata-only: no unpack, demosaic, thumbnail extraction or RGB output.
+// A successful LibRaw or FlashRaw-compat open identifies a RAW independently of
+// document naming. Metadata-only: no unpack, demosaic, thumbnail extraction or
+// RGB output.
 extern "C" JNIEXPORT jboolean JNICALL
 Java_dev_cxo_filmpack_app_NativeRawBridge_probeRaw(JNIEnv *env,jobject,jstring input,jobject cancellation) {
     try {
@@ -233,6 +462,8 @@ Java_dev_cxo_filmpack_app_NativeRawBridge_probeRaw(JNIEnv *env,jobject,jstring i
         raw.set_progress_handler(progress,&probe);
         const int result=raw.open_file(in.c_str());
         probe.check();
+        if (result == LIBRAW_SUCCESS) return JNI_TRUE;
+        if (cxo_fallback::probe(in.c_str(),fallbackProgress,&probe)) return JNI_TRUE;
         if (result == LIBRAW_FILE_UNSUPPORTED) return JNI_FALSE;
         check(result, "RAW metadata probe");
         return JNI_TRUE;
@@ -242,4 +473,44 @@ Java_dev_cxo_filmpack_app_NativeRawBridge_probeRaw(JNIEnv *env,jobject,jstring i
         if(!env->ExceptionCheck()) env->ThrowNew(env->FindClass("java/io/IOException"),e.what());
     }
     return JNI_FALSE;
+}
+
+// Largest embedded JPEG preview of a RAW the calibrated pipeline cannot render
+// (missing body profile, monochrome/linear DNG, over-budget pixels, JPEG XL
+// ProRAW). The film pipeline then runs on those pixels like on any imported
+// JPEG. Layout: [4-byte LE flip][jpeg bytes]; flip is LibRaw's orientation so
+// Kotlin can apply the same EXIF transform the RAW path would have.
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_dev_cxo_filmpack_app_NativeRawBridge_decodeEmbeddedJpeg(JNIEnv *env,jobject,jstring input,jobject cancellation) {
+    try {
+        const auto in=utf8(env,input);
+        const auto method=env->GetMethodID(env->GetObjectClass(cancellation),"isCancelled","()Z");
+        if (!method) return nullptr;
+        Probe probe{env,cancellation,method}; probe.check();
+        LibRaw raw;
+        raw.imgdata.rawparams.max_raw_memory_mb=768;
+        raw.set_progress_handler(progress,&probe);
+        check(raw.open_file(in.c_str()), "RAW metadata");
+        probe.check();
+        check(raw.unpack_thumb(), "RAW embedded preview");
+        probe.check();
+        const auto &thumb=raw.imgdata.thumbnail;
+        if (thumb.tformat != LIBRAW_THUMBNAIL_JPEG || thumb.tlength <= 0 || !thumb.thumb)
+            throw std::runtime_error("RAW has no embedded JPEG preview");
+        const unsigned flip=raw.imgdata.sizes.flip;
+        const jsize length=static_cast<jsize>(thumb.tlength);
+        jbyteArray out=env->NewByteArray(static_cast<jsize>(4+length));
+        const jbyte head[4]={static_cast<jbyte>(flip&255),static_cast<jbyte>((flip>>8)&255),
+                             static_cast<jbyte>((flip>>16)&255),static_cast<jbyte>((flip>>24)&255)};
+        env->SetByteArrayRegion(out,0,4,head);
+        env->SetByteArrayRegion(out,4,length,reinterpret_cast<const jbyte*>(thumb.thumb));
+        return out;
+    } catch(const Cancelled &) {
+        if(!env->ExceptionCheck()) env->ThrowNew(env->FindClass("java/util/concurrent/CancellationException"),"RAW processing cancelled");
+    } catch(const std::exception &e) {
+        if(!env->ExceptionCheck()) env->ThrowNew(env->FindClass("java/io/IOException"),e.what());
+    } catch(...) {
+        if(!env->ExceptionCheck()) env->ThrowNew(env->FindClass("java/io/IOException"),"RAW processing failed");
+    }
+    return nullptr;
 }

@@ -1,0 +1,200 @@
+package dev.cxo.filmpack.app
+
+import android.content.Context
+import android.net.Uri
+import android.os.SystemClock
+import android.util.Log
+import org.json.JSONObject
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
+
+/**
+ * Camera-linear RGB16 preview grid persisted across opens.
+ *
+ * The decode-stage cache in [PreviewDiskCache] only spares the *rendered* base.
+ * The RAW render still needs camera-linear samples, and until now the only
+ * place they existed was the full-resolution decode inside [RawPhotoStore]:
+ * ~144 MB for a 24 MP frame, single slot, wiped on every photo switch. So a
+ * reopen still paid the whole native decode (measured 671–710 ms) just to
+ * compute a 1280 px preview.
+ *
+ * This cache keeps the decimated camera-linear grid instead — 6.5 MB for that
+ * same frame — keyed by the provider identity. On a hit the renderer reads
+ * 1280 rows out of a 6.5 MB file instead of 4000 rows out of 144 MB.
+ *
+ * Deliberately built by the *same* nearest-neighbour law as
+ * [RawRenderPipeline.renderPreview] (one source sample per output sample), so a
+ * 1:1 render from this grid is pixel-for-pixel what the full decode produced.
+ * What changes is the scene statistics sample: they are computed over the 1280
+ * grid instead of the full frame, which the owner accepted explicitly.
+ *
+ * Nothing here touches the export path. Exports keep reading the full decode,
+ * so their output stays bit-identical.
+ */
+internal class RawPreview16Cache(context: Context) {
+    private val resolver = context.applicationContext.contentResolver
+    private val root = File(context.applicationContext.cacheDir, DIRECTORY)
+    private val writer = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "cxo-raw-preview16").apply { isDaemon = true }
+    }
+    private val building = ConcurrentHashMap.newKeySet<String>()
+
+    /** Null on a miss, or when this build is disabled for an A/B run. */
+    fun open(uri: Uri): RawCameraLinear16Photo? {
+        if (!enabled) return null
+        val key = keyFor(uri) ?: return null
+        val image = File(root, "$key.rgb16le")
+        val sidecar = File(root, "$key.json")
+        if (!image.isFile || !sidecar.isFile) {
+            Log.i(TAG, "rawPreview16=miss=${key.take(8)}")
+            return null
+        }
+        val started = SystemClock.elapsedRealtime()
+        return try {
+            val metadata = JSONObject(sidecar.readText())
+            val photo = RawCameraLinear16Photo.open(image, metadata)
+            // Access time feeds the same least-recently-used trim the base
+            // cache uses; cacheDir has no real atime on Android.
+            val now = System.currentTimeMillis()
+            image.setLastModified(now); sidecar.setLastModified(now)
+            Log.i(TAG, "rawPreview16=hit=${key.take(8)} grid=${photo.width}x${photo.height} " +
+                "readMs=${SystemClock.elapsedRealtime() - started}")
+            photo
+        } catch (failure: Throwable) {
+            // A truncated entry must degrade to a decode, never to a crash.
+            Log.w(TAG, "rawPreview16=broken ${failure.message}")
+            image.delete(); sidecar.delete()
+            null
+        }
+    }
+
+    /** Builds the entry off the open path. The decoded file is only read, never
+     * borrowed: the store keeps several full decodes alive now, so this task can
+     * re-open it by path and survives the caller closing its handle. */
+    fun storeAsync(uri: Uri, source: RawCameraLinear16Photo) {
+        if (!enabled) return
+        val key = keyFor(uri) ?: return
+        if (File(root, "$key.json").isFile) return
+        if (!building.add(key)) return
+        val sourceFile = source.cacheFile
+        val metadata = JSONObject(source.metadata.toString())
+        writer.execute {
+            try {
+                build(key, sourceFile, metadata)
+            } catch (failure: Throwable) {
+                Log.w(TAG, "rawPreview16=store-failed ${failure.message}")
+            } finally {
+                building.remove(key)
+            }
+        }
+    }
+
+    private fun build(key: String, sourceFile: File, metadata: JSONObject) {
+        val started = SystemClock.elapsedRealtime()
+        val source = RawCameraLinear16Photo.open(sourceFile, metadata)
+        source.use { photo ->
+            val inWidth = photo.width
+            val inHeight = photo.height
+            val scale = minOf(1.0, PREVIEW_EDGE.toDouble() / max(inWidth, inHeight),
+                sqrt(PREVIEW_PIXELS.toDouble() / (inWidth.toLong() * inHeight)))
+            val outWidth = max(1, (inWidth * scale).toInt())
+            val outHeight = max(1, (inHeight * scale).toInt())
+            if (outWidth >= inWidth && outHeight >= inHeight) {
+                Log.i(TAG, "rawPreview16=skip reason=no-gain grid=${inWidth}x$inHeight")
+                return
+            }
+            synchronized(lock) { root.mkdirs() }
+            val image = File(root, "$key.rgb16le")
+            val sidecar = File(root, "$key.json")
+            val tempImage = File(root, "$key.rgb16le.tmp")
+            val tempSidecar = File(root, "$key.json.tmp")
+            try {
+                val offsets = IntArray(outWidth) { dx ->
+                    (dx.toLong() * inWidth / outWidth).toInt().coerceIn(0, inWidth - 1) * 3
+                }
+                val sourceRow = ShortArray(inWidth * 3)
+                val bytes = ByteArray(outWidth * 6)
+                BufferedOutputStream(FileOutputStream(tempImage), 256 * 1024).use { out ->
+                    for (dy in 0 until outHeight) {
+                        if (Thread.currentThread().isInterrupted) throw IOException("构建已取消")
+                        val sourceY = (dy.toLong() * inHeight / outHeight).toInt().coerceIn(0, inHeight - 1)
+                        photo.readRows(sourceY, 1, sourceRow)
+                        var b = 0
+                        for (dx in 0 until outWidth) {
+                            val from = offsets[dx]
+                            for (channel in 0 until 3) {
+                                val value = sourceRow[from + channel].toInt() and 0xffff
+                                bytes[b++] = (value and 255).toByte()
+                                bytes[b++] = (value ushr 8).toByte()
+                            }
+                        }
+                        out.write(bytes)
+                    }
+                }
+                val meta = JSONObject(metadata.toString())
+                    .put("width", outWidth)
+                    .put("height", outHeight)
+                    // Distinct from the full decode's id: scene statistics taken
+                    // over this grid must not be handed to a full-resolution
+                    // render through the pipeline's per-decode sample cache.
+                    .put("decodeId", "p16:$key")
+                    .put("previewSourceGrid", "${inWidth}x$inHeight")
+                FileOutputStream(tempSidecar).use { it.write(meta.toString().toByteArray()) }
+                if (!tempSidecar.renameTo(sidecar)) throw IOException("索引落盘失败")
+                if (!tempImage.renameTo(image)) throw IOException("栅格落盘失败")
+                Log.i(TAG, "rawPreview16=wrote=${key.take(8)} grid=${outWidth}x$outHeight " +
+                    "from=${inWidth}x$inHeight bytes=${image.length()} ms=${SystemClock.elapsedRealtime() - started}")
+                trim()
+            } finally {
+                tempImage.delete(); tempSidecar.delete()
+            }
+        }
+    }
+
+    /** cacheDir is a sandbox the system may clear at any time, so the cap here
+     * only bounds what this app would otherwise grow without limit. */
+    private fun trim() {
+        val files = root.listFiles() ?: return
+        files.filter { it.name.endsWith(".tmp") }
+            .forEach { if (System.currentTimeMillis() - it.lastModified() > 600_000L) it.delete() }
+        val entries = files.filterNot { it.name.endsWith(".tmp") }
+            .groupBy { it.name.substringBeforeLast('.') }
+        var total = entries.values.sumOf { group -> group.sumOf { it.length() } }
+        if (total <= MAX_BYTES) return
+        for ((_, group) in entries.entries.sortedBy { it.value.maxOf { file -> file.lastModified() } }) {
+            if (total <= KEEP_BYTES) break
+            val size = group.sumOf { it.length() }
+            if (group.all { it.delete() }) total -= size
+        }
+    }
+
+    private fun keyFor(uri: Uri): String? = try {
+        PhotoIdentity.digest(resolver, uri, SCHEMA)
+    } catch (failure: Throwable) {
+        Log.w(TAG, "rawPreview16=key-failed ${failure.message}"); null
+    }
+
+    /** Read once: the flag exists so a device A/B is a `setprop` + force-stop,
+     * and the reflection behind it is not free enough to pay per render call. */
+    private val enabled: Boolean by lazy { DebugFlags.flag("debug.cxo.p16", true) }
+
+    private companion object {
+        const val TAG = "CXOPerf"
+        const val DIRECTORY = "raw-preview16-v1"
+        const val SCHEMA = "raw-preview16-v1"
+        /** The preview decode bounds; the grid must match them exactly or the
+         * renderer would resample this cache instead of using it 1:1. */
+        const val PREVIEW_EDGE = 1280
+        const val PREVIEW_PIXELS = 2_000_000L
+        const val MAX_BYTES = 128L * 1024 * 1024
+        const val KEEP_BYTES = 64L * 1024 * 1024
+        val lock = Any()
+    }
+}

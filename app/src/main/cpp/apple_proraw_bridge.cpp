@@ -62,8 +62,8 @@ int progress(void *context, enum LibRaw_progress, int, int) {
     return static_cast<Cancellation *>(context)->cancelled() ? 1 : 0;
 }
 void dimensions(uint32_t width, uint32_t height) {
-    if (!width || !height || uint64_t(width) * height > 60'000'000ULL)
-        throw std::runtime_error("Apple ProRAW exceeds the 60MP limit");
+    if (!width || !height || uint64_t(width) * height > 64'000'000ULL)
+        throw std::runtime_error("Apple ProRAW exceeds the 64MP limit");
 }
 dng_temperature filmTemperature(const dng_negative &negative,
         const dng_camera_profile &profile, const dng_camera_profile_info &raw,
@@ -144,8 +144,7 @@ Java_dev_cxo_filmpack_app_NativeRawBridge_decodeAppleProRaw(
         const auto &ifd = *info.fIFD.at(static_cast<size_t>(info.fMainIndex));
         if (ifd.fPhotometricInterpretation != piLinearRaw || ifd.fSamplesPerPixel != 3) return nullptr;
         dimensions(ifd.fImageWidth, ifd.fImageLength);
-        if (ifd.fCompression == ccJXL)
-            throw std::runtime_error("JPEG XL Apple ProRAW is not supported yet");
+        // JPEG XL ProRAW is decoded by the vendored libjxl through dng_jxl.cpp.
         AutoPtr<dng_negative> negative(host.Make_dng_negative());
         negative->Parse(host, stream, info); negative->PostParse(host, stream, info);
         cancellation.Sniff();

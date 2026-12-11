@@ -4,23 +4,50 @@
     {
       "id": "s1rii",
       "bodyId": 5070,
-      "models": ["DC-S1RM2", "S1RII"],
+      "models": [
+        "DC-S1RM2",
+        "S1RII"
+      ],
       "fidelity": "s1rii-fidelity.json",
       "whiteBalance": "s1rii-grid.golden"
     },
     {
       "id": "s9",
       "bodyId": 5064,
-      "models": ["DC-S9"],
+      "models": [
+        "DC-S9"
+      ],
       "fidelity": "s9-fidelity.json",
       "whiteBalance": "s9-grid.cxowb"
     },
     {
       "id": "sony-a7iv",
       "bodyId": 4083,
-      "models": ["ILCE-7M4", "SonyA7IV"],
+      "models": [
+        "ILCE-7M4",
+        "SonyA7IV"
+      ],
       "fidelity": "sony-a7iv-fidelity.json",
       "whiteBalance": "sony-a7iv-grid.cxowb"
+    },
+    {
+      "id": "google-24122rkc7c",
+      "bodyId": 23002,
+      "models": [
+        "24122RKC7C",
+        "Google 24122RKC7C"
+      ],
+      "fidelity": "google-24122rkc7c-fidelity.json",
+      "whiteBalance": "google-24122rkc7c-grid.cxowb"
+    },
+    {
+      "id": "google-generic",
+      "bodyId": 23003,
+      "models": [
+        "Google Pixel"
+      ],
+      "fidelity": "google-generic-fidelity.json",
+      "whiteBalance": "google-generic-grid.cxowb"
     }
   ]
 }

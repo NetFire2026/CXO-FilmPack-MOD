@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application
-        android:label="CXO FilmPack"
+        android:label="CXO FilmPack Mod"
         android:icon="@drawable/cxo_icon"
         android:theme="@style/AppTheme">
         <activity

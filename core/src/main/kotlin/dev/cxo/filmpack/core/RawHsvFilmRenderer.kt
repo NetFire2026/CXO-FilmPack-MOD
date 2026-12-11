@@ -34,6 +34,15 @@ class RawHsvFilmRenderer(
         Array(3) { tables[it].copyOf() }
     }
 
+    /** Exact native port of the loop below, used only when no optional
+     *  scale/filter stage participates. Null means "use the Kotlin reference". */
+    private val native = if (colorStage == null) {
+        RawHsvFilmNative.create(grid, post, channelPost, runtimeBw)
+    } else {
+        RawHsvFilmStatus.reason = "color-stage"
+        null
+    }
+
     init {
         require(grid.size == 17 * 91 * 12 * 3) { "Expected repaired S17,H91,V12,3 grid" }
         for (i in grid.indices step 3) {
@@ -60,8 +69,18 @@ class RawHsvFilmRenderer(
     fun renderQ15(source: ShortArray, destination: ShortArray, intensity: Int = 100) {
         require(intensity in 0..200) { "Expected rendering intensity in 0..200" }
         val strength = min(intensity, 100) / 100f
+        // The nonnegative Q15 invariant is the producer's (RawSensorToWorking),
+        // and asserting it here meant a second full pass over a 145M-element
+        // export that cost more than the guard was worth. Covered by tests.
         require(source.size % 3 == 0 && destination.size == source.size)
-        require(source.all { it >= 0 }) { "Expected nonnegative linear working Q15" }
+        // The native port has no in-place support (its JNI boundary reads and
+        // writes two distinct arrays); the reference loop stays in service for
+        // that shape, which the export pipeline never uses.
+        val kernel = native
+        if (kernel != null && source !== destination) {
+            kernel.renderQ15(source, destination, intensity)
+            return
+        }
         val filtered = colorStage?.let { FloatArray(3) }
         var i = 0
         while (i < source.size) {

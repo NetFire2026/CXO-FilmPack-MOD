@@ -69,7 +69,7 @@ APK 已内置颗粒资源，日常使用无需另装资源包。图库记录原�
 | --- | --- |
 | JPEG / PNG | 直接进入照片编辑流程 |
 | 相机 RAW | 需要 LibRaw 支持该文件模式，并具有对应机身和胶片适配规则 |
-| Apple ProRAW | 已验证 iPhone 15 Pro Max 的三通道 Linear DNG；当前不支持 JPEG XL、HueSat/Look 表及三光源 profile |
+| Apple ProRAW | 三通道 Linear DNG（含 JPEG XL 压缩，libjxl 0.11.2 解码）；HueSat/Look 表及三光源 profile 仍不支持 |
 | HEIC | Android 9.0 及以上尝试系统解码，内部转换为 8 位 sRGB JPEG 后处理 |
 
 已进行实拍导入与导出验证的相机包括 Panasonic S1RII / S9、Sony A7 IV 和 Nikon Z6 II。标定目录可查询 584 个机身 profile，具体文件仍受压缩模式、位深和适配规则限制。缺少适配时会提示暂不支持。

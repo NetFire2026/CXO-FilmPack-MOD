@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.util.Size
 import android.system.Os
@@ -76,9 +77,24 @@ internal class PhotoLibraryStore(
 ) {
     private val appContext = context.applicationContext
     private val resolver = appContext.contentResolver
+    // Attach before any property below can log: property initializers run in
+    // declaration order, and the cache sweep is the first thing worth recording.
+    private val diagAttached = DiagTrace.attach(appContext)
     private val catalogFile = File(directory, "photo-library-v1.json")
     private val lastGoodFile = File(directory, "photo-library-v1.json.last-good")
-    private val thumbsDir = File(directory, "library-thumbs").apply { mkdirs() }
+    private val thumbsDir = File(directory, "library-thumbs").apply {
+        mkdirs()
+        // Any cache written by an older pipeline generation is retired, including
+        // entries committed while decoding was broken (a black JPEG is cached just
+        // as happily as a good one). Retroactive trust in a stale cache is how a
+        // whole grid can come back black with the decoder working fine.
+        val before = runCatching { listFiles()?.size ?: 0 }.getOrDefault(0)
+        runCatching {
+            listFiles()?.forEach { stale -> if (stale.isFile && !stale.name.endsWith(THUMB_SUFFIX)) stale.delete() }
+        }
+        val after = runCatching { listFiles()?.size ?: 0 }.getOrDefault(0)
+        DiagTrace.log(TAG, "THUMB_SWEEP dir=$absolutePath before=$before after=$after suffix=$THUMB_SUFFIX")
+    }
     private var loaded = false
     private var blockedFailure: IOException? = null
     private var damagedCatalogArchived = false
@@ -87,6 +103,22 @@ internal class PhotoLibraryStore(
     /** A recovered catalog is usable, but the user must be told which data was restored. */
     @Synchronized
     fun takeLoadWarning(): String? = loadWarning.also { loadWarning = null }
+
+    /** adb 的免授权打开钩子会把裸文件路径写进目录；应用没有存储权限，
+     * 读不了的条目只会变成永远的黑格与误导性的颗粒报错。加载时丢弃并立即持久化，
+     * 应用自身可读的路径（如外部 files 目录里的测试样本）不受影响。 */
+    private fun pruneUnreadable(photos: List<LibraryPhoto>): List<LibraryPhoto> {
+        val kept = photos.filter { photo ->
+            val uri = photo.uri
+            if (uri.scheme != null && uri.scheme != "file") return@filter true
+            val path = uri.path ?: return@filter true
+            val ok = File(path).canRead()
+            if (!ok) DiagTrace.log(TAG, "CATALOG drop-unreadable id=${photo.id} uri=${photo.uriString}")
+            ok
+        }
+        if (kept.size != photos.size) runCatching { save(kept) }
+        return kept
+    }
 
     @Synchronized
     @Throws(IOException::class)
@@ -106,7 +138,7 @@ internal class PhotoLibraryStore(
             }
             val bytes = catalogFile.readBytes()
             try {
-                return decodeCatalog(bytes)
+                return pruneUnreadable(decodeCatalog(bytes))
             } catch (unsupported: UnsupportedCatalogException) {
                 // Never reinterpret a newer schema as an empty library and overwrite it.
                 throw unsupported
@@ -117,7 +149,7 @@ internal class PhotoLibraryStore(
                 if (backup != null) {
                     atomicWrite(catalogFile, backup.first)
                     loadWarning = "图库索引损坏，已恢复上次保存的备份；损坏文件已保留为 ${archived.name}。最近一次修改可能需要重新调整。"
-                    return backup.second
+                    return pruneUnreadable(backup.second)
                 }
                 throw IOException("图库索引损坏且没有可用备份，损坏文件已保留为 ${archived.name}。", invalid)
             }
@@ -254,26 +286,89 @@ internal class PhotoLibraryStore(
         )
     }
 
-    fun thumbnailFile(id: String): File = File(thumbsDir, "$id.jpg")
+    // v3: every earlier generation is retired. v1 could hold OS thumbnails with the
+    // DNG EXIF orientation dropped; v2 trusted whatever the pipeline produced at the
+    // time, so a single broken build poisoned the grid permanently (the cache is
+    // never invalidated on read). THUMB_SUFFIX is the single source of truth for the
+    // current generation: the directory sweep above deletes anything else.
+    fun thumbnailFile(id: String): File = File(thumbsDir, "$id$THUMB_SUFFIX")
 
     fun loadCachedThumbnail(id: String): Bitmap? {
         val file = thumbnailFile(id)
         if (!file.isFile) return null
-        return runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()
+        val bitmap = runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()
+        if (bitmap == null) {
+            DiagTrace.log(TAG, "LIB_THUMB cache-decode-failed id=$id bytes=${file.length()}")
+            return null
+        }
+        return bitmap
     }
 
     fun deleteThumbnail(id: String) {
         runCatching { thumbnailFile(id).delete() }
+        // Legacy generations, possibly stored with the wrong orientation or content.
+        runCatching { File(thumbsDir, "$id-v2.jpg").delete() }
+        runCatching { File(thumbsDir, "$id.jpg").delete() }
     }
 
-    /** Fast original thumbnail extraction: OS thumbnail first (instant for gallery & RAW embedded JPEG),
-     * falling back to bounded decode. Cached to disk for instant library startup. */
-    fun loadOrBuildThumbnail(photo: LibraryPhoto, cancelled: () -> Boolean = { false }): Bitmap? {
+    /** Fast original thumbnail extraction: OS thumbnail first (instant for gallery & JPEG),
+     * falling back to bounded decode. Cached to disk for instant library startup.
+     *
+     * RAW deliberately skips the OS thumbnail: MediaProvider returns the embedded
+     * preview without applying the DNG's EXIF orientation, so portrait shots showed
+     * up rotated in the grid. The project pipeline resolves orientation itself
+     * (RawRenderPipeline.applyOrientation), so RAW always takes that path. */
+    /** First-paint thumbnail: never runs the RAW pipeline.
+     *
+     * A cold RAW grid otherwise stays blank until the whole-file decode finishes
+     * (0.7-3.6 s per photo, strictly serial). The provider's own thumbnail costs
+     * milliseconds, so the grid fills in immediately and [loadOrBuildThumbnail]
+     * replaces each cell with the project-pipeline version once it is ready.
+     * Returns null whenever there is nothing cheap and trustworthy to show. */
+    fun loadQuickThumbnail(photo: LibraryPhoto, cancelled: () -> Boolean = { false }): Bitmap? {
         if (cancelled()) return null
         loadCachedThumbnail(photo.id)?.let { return it }
-        val uri = photo.uri
-        val bitmap = decodeFastThumbnail(uri, photo.isRaw, cancelled) ?: return null
-        if (cancelled()) { bitmap.recycle(); return null }
+        if (!photo.isRaw) return decodeFastThumbnail(photo.uri, false, cancelled)
+        if (Build.VERSION.SDK_INT < 29 || photo.uri.scheme != "content") return null
+        val started = SystemClock.elapsedRealtime()
+        val thumb = try {
+            resolver.loadThumbnail(photo.uri, Size(360, 360), null)
+        } catch (failure: Throwable) {
+            DiagTrace.log(TAG, "LIB_THUMB quick-threw id=${photo.id}", failure)
+            return null
+        }
+        // Providers may answer with a generic icon; that is worse than blank.
+        if (thumb.width < 64 || thumb.height < 64) {
+            DiagTrace.log(TAG, "LIB_THUMB quick-icon id=${photo.id} ${thumb.width}x${thumb.height}")
+            thumb.recycle()
+            return null
+        }
+        DiagTrace.log(TAG, "LIB_THUMB quick id=${photo.id} ${thumb.width}x${thumb.height} " +
+            "ms=${SystemClock.elapsedRealtime() - started}")
+        return downscaleIfNeeded(thumb, 360)
+    }
+
+    fun loadOrBuildThumbnail(photo: LibraryPhoto, cancelled: () -> Boolean = { false }): Bitmap? {
+        if (cancelled()) {
+            DiagTrace.log(TAG, "LIB_THUMB skip-cancelled id=${photo.id}")
+            return null
+        }
+        loadCachedThumbnail(photo.id)?.let {
+            DiagTrace.log(TAG, "LIB_THUMB cache id=${photo.id} ${it.width}x${it.height}")
+            return it
+        }
+        val started = SystemClock.elapsedRealtime()
+        DiagTrace.log(TAG, "LIB_THUMB build id=${photo.id} raw=${photo.isRaw} uri=${photo.uriString}")
+        val bitmap = decodeFastThumbnail(photo.uri, photo.isRaw, cancelled)
+        if (bitmap == null) {
+            DiagTrace.log(TAG, "LIB_THUMB build-failed id=${photo.id} raw=${photo.isRaw} ms=${SystemClock.elapsedRealtime() - started}")
+            return null
+        }
+        if (cancelled()) {
+            DiagTrace.log(TAG, "LIB_THUMB discard-cancelled id=${photo.id}")
+            bitmap.recycle()
+            return null
+        }
         runCatching {
             val file = thumbnailFile(photo.id)
             val tmp = File(thumbsDir, "${photo.id}.tmp")
@@ -282,15 +377,12 @@ internal class PhotoLibraryStore(
                 file.outputStream().use { out -> bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out) }
                 tmp.delete()
             }
-        }
+        }.onFailure { DiagTrace.log(TAG, "LIB_THUMB cache-write-failed id=${photo.id}", it) }
+        DiagTrace.log(TAG, "LIB_THUMB built id=${photo.id} ${bitmap.width}x${bitmap.height} ms=${SystemClock.elapsedRealtime() - started}")
         return bitmap
     }
 
     private fun decodeFastThumbnail(uri: Uri, isRaw: Boolean, cancelled: () -> Boolean): Bitmap? {
-        if (Build.VERSION.SDK_INT >= 29 && uri.scheme == "content") {
-            val osThumb = runCatching { resolver.loadThumbnail(uri, Size(360, 360), null) }.getOrNull()
-            if (osThumb != null) return downscaleIfNeeded(osThumb, 360)
-        }
         if (!isRaw) {
             val decoded = runCatching {
                 if (Build.VERSION.SDK_INT >= 28) {
@@ -317,12 +409,45 @@ internal class PhotoLibraryStore(
                 }
             }.getOrNull()
             if (decoded != null) return downscaleIfNeeded(decoded, 360)
+            // Last resort for JPEG: the OS thumbnail may be square-cropped and can
+            // skip EXIF, so it must never decide the flow layout's aspect ratio.
+            if (Build.VERSION.SDK_INT >= 29 && uri.scheme == "content") {
+                val osThumb = runCatching { resolver.loadThumbnail(uri, Size(360, 360), null) }.getOrNull()
+                if (osThumb != null) return downscaleIfNeeded(osThumb, 360)
+            }
+            return null
         }
         if (cancelled()) return null
         // A fallback thumbnail owns its decoder and cache; never invalidate the editor's RAW store.
-        return runCatching {
+        val pipelineStarted = SystemClock.elapsedRealtime()
+        val fromPipeline = try {
             PhotoProcessor(appContext).use { engine -> engine.decodePreview(uri, maxEdge = 360, cancelled = cancelled) }
-        }.getOrNull()
+        } catch (failure: Throwable) {
+            DiagTrace.log(TAG, "LIB_THUMB pipeline-threw uri=$uri ms=${SystemClock.elapsedRealtime() - pipelineStarted}", failure)
+            null
+        }
+        if (fromPipeline != null) {
+            DiagTrace.log(TAG, "LIB_THUMB pipeline-ok uri=$uri ${fromPipeline.width}x${fromPipeline.height} ms=${SystemClock.elapsedRealtime() - pipelineStarted}")
+            return fromPipeline
+        }
+        if (cancelled()) return null
+        // The pipeline rejects RAW without a camera profile; the OS thumbnail is
+        // then the only way to show something. Orientation may be wrong there,
+        // so it is strictly a last resort rather than the primary path.
+        if (Build.VERSION.SDK_INT >= 29 && uri.scheme == "content") {
+            val osThumb = try {
+                resolver.loadThumbnail(uri, Size(360, 360), null)
+            } catch (failure: Throwable) {
+                DiagTrace.log(TAG, "LIB_THUMB os-thumb-threw uri=$uri", failure)
+                null
+            }
+            if (osThumb != null) {
+                DiagTrace.log(TAG, "LIB_THUMB os-thumb uri=$uri ${osThumb.width}x${osThumb.height}")
+                return downscaleIfNeeded(osThumb, 360)
+            }
+            DiagTrace.log(TAG, "LIB_THUMB os-thumb-empty uri=$uri")
+        }
+        return null
     }
 
     private fun openStream(uri: Uri) =
@@ -437,6 +562,9 @@ internal class PhotoLibraryStore(
     }
 
     companion object {
+        private const val TAG = "CXOPerf"
+        /** Current thumbnail cache generation written by [thumbnailFile]. */
+        private const val THUMB_SUFFIX = "-v3.jpg"
         private val RAW_EXTENSIONS = setOf(
             "dng", "rw2", "arw", "cr2", "cr3", "nef", "nrw", "orf", "raf", "pef", "srw", "raw", "iiq", "3fr"
         )

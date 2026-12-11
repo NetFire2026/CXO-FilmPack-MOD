@@ -640,3 +640,10 @@ val verifyDngColorStage = tasks.register<JavaExec>("verifyDngColorStage") {
     args("/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/apple-proraw-native-20261106")
 }
 tasks.named("check") { dependsOn(verifyDngColorStage) }
+
+val verifyRawTone = tasks.register<JavaExec>("verifyRawTone") {
+    dependsOn(verification.classesTaskName)
+    classpath = verification.runtimeClasspath
+    mainClass.set("dev.cxo.filmpack.core.RawToneCurveVerificationKt")
+}
+tasks.named("check") { dependsOn(verifyRawTone) }

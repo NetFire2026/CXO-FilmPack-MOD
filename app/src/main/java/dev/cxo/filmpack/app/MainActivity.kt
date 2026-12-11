@@ -27,6 +27,8 @@ import dev.cxo.filmpack.app.ui.catalogSheet
 import dev.cxo.filmpack.app.ui.EditorIcon
 import dev.cxo.filmpack.app.ui.FilmCard
 import dev.cxo.filmpack.app.ui.LibraryGridAdapter
+import dev.cxo.filmpack.app.ui.LibraryFlowLayout
+import dev.cxo.filmpack.app.ui.LibraryPhotoTile
 import dev.cxo.filmpack.app.ui.EditorFilmstripTile
 import dev.cxo.filmpack.app.ui.HistogramOverlayView
 import android.net.Uri
@@ -52,11 +54,22 @@ import java.util.concurrent.atomic.AtomicInteger
 /** Dark photo workbench; all photo processing stays on its existing serial worker. */
 class MainActivity : ComponentActivity() {
     private val worker = Executors.newSingleThreadExecutor()
+    /** Detail tiles have their own queue: a zoom must never wait behind a
+     * preview render, and a preview must never wait behind a 1:1 tile. */
+    private val detailWorker = Executors.newSingleThreadExecutor { task -> Thread(task, "cxo-detail") }
+    private val detailGeneration = AtomicInteger()
+    private val detailCache = DetailTileCache()
+    private var detailStatusText: String? = null
     private val imageGeneration = AtomicInteger()
     private val previewGeneration = AtomicInteger()
     private val previewBarrier = AtomicInteger()
     private val previewBaseCache = PreviewBaseCache() // worker-owned
-    private data class PreviewKey(val image: Int, val film: String, val intensity: Int, val grain: GrainSettings, val development: PostProcessSettings)
+    private val previewDiskCache by lazy { PreviewDiskCache(applicationContext) }
+    /** Content identity of the photo currently open. Stable across reopens of
+     * the same untouched file, which is what lets the developed base — and not
+     * just its decoded input — survive a trip through the gallery. */
+    private val photoToken = java.util.concurrent.atomic.AtomicReference("")
+    private data class PreviewKey(val photo: String, val film: String, val intensity: Int, val grain: GrainSettings, val development: PostProcessSettings)
     private data class PreviewRequest(val generation: Int, val barrier: Int, val key: PreviewKey,
         val source: Bitmap, val film: FilmChoice, val uri: Uri?, val metadata: PhotoGrainPreview?,
         val post: PostEditingSettings, val interactive: Boolean, val preciseAfter: Boolean = false)
@@ -143,6 +156,9 @@ class MainActivity : ComponentActivity() {
     private val libraryThumbs = linkedMapOf<String, Bitmap>()
     private val libraryThumbLoading = mutableSetOf<String>()
     private val thumbExecutor = Executors.newSingleThreadExecutor()
+    // First-paint thumbnails are cheap provider reads, so two of them can run
+    // alongside the serial precise queue without competing for decoder memory.
+    private val quickThumbExecutor = Executors.newFixedThreadPool(2)
     private val histogramExecutor = Executors.newSingleThreadExecutor()
     private var libraryLoadFailure: String? = null
     private var librarySaveFailure: String? = null
@@ -158,6 +174,10 @@ class MainActivity : ComponentActivity() {
     private var safPickerForSettingsOnly = false
     private var safPickerLabelView: TextView? = null
     private var libraryAdapter: LibraryGridAdapter? = null
+    /** Flow (waterfall) mode shows each frame whole; the square grid stays available. */
+    private var libraryFlowMode = false
+    private val libraryFlowTiles = HashMap<String, LibraryPhotoTile>()
+    private var libraryFlowIds: List<String> = emptyList()
 
     private lateinit var libraryContainer: LinearLayout
     private lateinit var editorContainer: LinearLayout
@@ -172,6 +192,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var libraryClipboardBar: LinearLayout
     private lateinit var libraryClipboardLabel: TextView
     private lateinit var libraryGrid: GridView
+    private lateinit var libraryFlowScroll: ScrollView
+    private lateinit var libraryFlowLayout: LibraryFlowLayout
+    private lateinit var libraryLayoutButton: CatalogGlassButton
     private lateinit var libraryEmptyState: LinearLayout
     private lateinit var libraryMultiActionBar: LinearLayout
     private lateinit var libraryPasteButton: CatalogGlassButton
@@ -229,6 +252,7 @@ class MainActivity : ComponentActivity() {
         safTreeUri = preferences.getString("export.safTreeUri", null)?.let(Uri::parse)
         safTreeLabel = preferences.getString("export.safTreeLabel", "") ?: ""
         histogramUserEnabled = preferences.getBoolean("editor.histogramEnabled", false)
+        libraryFlowMode = preferences.getBoolean("library.flowLayout", false)
         restoredFilmToken = savedInstanceState?.getString("film")
         restoredIntensity = savedInstanceState?.getInt("intensity", 100)?.coerceIn(0, 200) ?: 100
         intensity = restoredIntensity
@@ -289,6 +313,16 @@ class MainActivity : ComponentActivity() {
                             val existing = libraryPhotos.firstOrNull { it.id == activePhotoId }
                                 ?: libraryPhotos.firstOrNull { it.uriString == restoredUri.toString() }
                             if (existing != null) openLibraryPhoto(existing) else loadPhoto(restoredUri)
+                        }
+                        // Debug-only: open an arbitrary path without dragging it
+                        // through SAF, so a JPEG/PNG can be exercised from adb.
+                        // loadPhoto() adds a catalog entry; a path the sandbox
+                        // cannot read (no storage permission) is pruned from the
+                        // catalog at the next load, so the tile never sticks.
+                        DebugFlags.text("debug.cxo.open")?.trim()?.takeIf { it.startsWith("/") }?.let { path ->
+                            val uri = Uri.fromFile(java.io.File(path))
+                            val existing = libraryPhotos.firstOrNull { it.uriString == uri.toString() }
+                            if (existing != null) openLibraryPhoto(existing) else loadPhoto(uri)
                         }
                     }
                 }
@@ -359,6 +393,12 @@ class MainActivity : ComponentActivity() {
                 addView(librarySubtitle)
             }
             addView(titleCol, LinearLayout.LayoutParams(0, -2, 1f))
+            libraryLayoutButton = button(if (libraryFlowMode) "流式" else "方图", "library_layout") {
+                setLibraryFlowMode(!libraryFlowMode)
+            }.apply {
+                contentDescription = if (libraryFlowMode) "切换为方形网格" else "切换为流式全图"
+            }
+            addView(libraryLayoutButton, LinearLayout.LayoutParams(dp(58), dp(58)).apply { marginEnd = dp(4) })
             librarySelectButton = button("选择", "library_select") { enterMultiSelect(null) }.apply {
                 contentDescription = "多选图库照片"
             }
@@ -419,22 +459,10 @@ class MainActivity : ComponentActivity() {
             setPadding(dp(12), dp(6), dp(12), dp(100))
             isVerticalScrollBarEnabled = false
             setOnItemClickListener { _, _, position, _ ->
-                val item = libraryPhotos.getOrNull(position) ?: return@setOnItemClickListener
-                if (multiSelectMode) {
-                    togglePhotoSelection(item.id)
-                } else {
-                    openLibraryPhoto(item)
-                }
+                libraryPhotos.getOrNull(position)?.let(::onLibraryTileClick)
             }
             setOnItemLongClickListener { _, _, position, _ ->
-                val item = libraryPhotos.getOrNull(position) ?: return@setOnItemLongClickListener false
-                if (!multiSelectMode) {
-                    enterMultiSelect(item.id)
-                    true
-                } else {
-                    togglePhotoSelection(item.id)
-                    true
-                }
+                libraryPhotos.getOrNull(position)?.let(::onLibraryTileLongClick) ?: false
             }
         }
         libraryAdapter = LibraryGridAdapter(
@@ -447,6 +475,31 @@ class MainActivity : ComponentActivity() {
         )
         libraryGrid.adapter = libraryAdapter
         libraryContent.addView(libraryGrid, FrameLayout.LayoutParams(-1, -1))
+
+        // Whole-frame waterfall: same column count as the grid, but each cell is
+        // as tall as its own photo so nothing is cropped to a square.
+        libraryFlowLayout = LibraryFlowLayout(this).apply {
+            tag = "library_flow"
+            columns = if (landscape) 4 else 3
+            horizontalGap = dp(6)
+            verticalGap = dp(6)
+            setPadding(dp(12), dp(6), dp(12), dp(100))
+        }
+        // A fresh layout instance has no children, and syncLibraryFlow would
+        // skip the rebuild because the photo ids did not change (rotation via
+        // configChanges rebuilds the UI without touching the library data).
+        // Forcing the rebuild marker here is what makes the rotated-in
+        // waterfall show its thumbnails again.
+        libraryFlowTiles.clear()
+        libraryFlowIds = emptyList()
+        libraryFlowScroll = ScrollView(this).apply {
+            tag = "library_flow_scroll"
+            isFillViewport = true
+            isVerticalScrollBarEnabled = false
+            visibility = View.GONE
+            addView(libraryFlowLayout, FrameLayout.LayoutParams(-1, -2))
+        }
+        libraryContent.addView(libraryFlowScroll, FrameLayout.LayoutParams(-1, -1))
 
         libraryEmptyState = LinearLayout(this).apply {
             tag = "library_empty"
@@ -552,6 +605,7 @@ class MainActivity : ComponentActivity() {
             contentDescription="照片预览";tag="photo_preview"
             onCompareChanged = { before ->
                 if (showOriginal != before) { showOriginal=before;updatePhoto();updateControls() }
+                if (before) photo.clearDetail() else photo.refreshDetail()
             }
             var previousZoom=1f
             onTransformChanged = {
@@ -560,6 +614,7 @@ class MainActivity : ComponentActivity() {
                 if(changed && zoomScale>1.01f)setEditorDrawerExpanded(false)
             }
             onSwipePhoto = { delta -> switchAdjacentPhoto(delta) }
+            onDetailRequest = { window -> requestDetail(window) }
         }
         preview.addView(photo,FrameLayout.LayoutParams(-1,-1))
         val hist = HistogramOverlayView(this).apply {
@@ -1163,6 +1218,7 @@ class MainActivity : ComponentActivity() {
         )
         val saved = saveLibrary()
         libraryAdapter?.notifyDataSetChanged()
+        if (libraryFlowMode) syncLibraryFlow()
         refreshEditorFilmstrip()
         return saved
     }
@@ -1244,7 +1300,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun refreshLibraryUi() {
-        if (!::libraryContainer.isInitialized) return
+        if (!::libraryContainer.isInitialized || !::libraryFlowScroll.isInitialized) return
         val count = libraryPhotos.size
         librarySubtitle.text = libraryLoadFailure?.let { "图库读取失败 · 点此重试" }
             ?: librarySaveFailure?.let { "设置尚未保存 · 点此重试" }
@@ -1259,7 +1315,8 @@ class MainActivity : ComponentActivity() {
             }
         }
         libraryEmptyState.visibility = if (count == 0) View.VISIBLE else View.GONE
-        libraryGrid.visibility = if (count == 0) View.GONE else View.VISIBLE
+        libraryGrid.visibility = if (count == 0 || libraryFlowMode) View.GONE else View.VISIBLE
+        libraryFlowScroll.visibility = if (count == 0 || !libraryFlowMode) View.GONE else View.VISIBLE
         librarySelectButton.isEnabled = count > 0 && !exporting && !choosingDestination && !importingPack
         libraryImportButton.isEnabled = processor != null && !exporting && !choosingDestination && !importingPack
 
@@ -1290,7 +1347,7 @@ class MainActivity : ComponentActivity() {
         } else {
             libraryClipboardBar.visibility = View.GONE
         }
-        libraryAdapter?.notifyDataSetChanged()
+        if (libraryFlowMode) syncLibraryFlow() else libraryAdapter?.notifyDataSetChanged()
     }
 
     private fun refreshEditorHeaderAndFilmstrip() {
@@ -1338,24 +1395,117 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Square grid and flow share the same tap semantics. */
+    private fun onLibraryTileClick(item: LibraryPhoto) {
+        if (multiSelectMode) togglePhotoSelection(item.id) else openLibraryPhoto(item)
+    }
+
+    private fun onLibraryTileLongClick(item: LibraryPhoto): Boolean {
+        if (!multiSelectMode) enterMultiSelect(item.id) else togglePhotoSelection(item.id)
+        return true
+    }
+
+    private fun setLibraryFlowMode(mode: Boolean) {
+        if (libraryFlowMode == mode) return
+        libraryFlowMode = mode
+        preferences.edit().putBoolean("library.flowLayout", mode).apply()
+        if (::libraryLayoutButton.isInitialized) {
+            libraryLayoutButton.text = if (mode) "流式" else "方图"
+            libraryLayoutButton.contentDescription = if (mode) "切换为方形网格" else "切换为流式全图"
+        }
+        refreshLibraryUi()
+    }
+
+    /** Rebuild only when the photo list changes; selection changes just rebind. */
+    private fun syncLibraryFlow() {
+        if (!::libraryFlowLayout.isInitialized) return
+        val ids = libraryPhotos.map { it.id }
+        if (ids != libraryFlowIds) {
+            rebuildLibraryFlow(ids)
+            return
+        }
+        for (photo in libraryPhotos) libraryFlowTiles[photo.id]?.let { bindLibraryTile(it, photo) }
+    }
+
+    private fun rebuildLibraryFlow(ids: List<String>) {
+        val flow = libraryFlowLayout
+        flow.columns = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) 4 else 3
+        flow.removeAllViews()
+        libraryFlowTiles.clear()
+        for (photo in libraryPhotos) {
+            val tile = LibraryPhotoTile(this).apply { preserveAspect = true }
+            bindLibraryTile(tile, photo)
+            tile.setOnClickListener { onLibraryTileClick(photo) }
+            tile.setOnLongClickListener { onLibraryTileLongClick(photo) }
+            libraryFlowTiles[photo.id] = tile
+            flow.addView(tile)
+        }
+        libraryFlowIds = ids
+    }
+
+    private fun bindLibraryTile(tile: LibraryPhotoTile, photo: LibraryPhoto) {
+        // The flow layout binds straight from the in-memory map, so it must request a
+        // missing thumbnail itself: otherwise a cold start in flow mode paints every
+        // cell with a null bitmap and nothing ever asks the decoder for one.
+        tile.bind(
+            photo = photo,
+            thumb = libraryThumbs[photo.id] ?: requestLibraryThumbnail(photo),
+            filmShortName = filmShortName(photo.recipe.filmToken),
+            multiSelect = multiSelectMode,
+            selected = photo.id in selectedPhotoIds,
+        )
+    }
+
     private fun requestLibraryThumbnail(photo: LibraryPhoto): Bitmap? {
         libraryThumbs[photo.id]?.let { return it }
         if (libraryThumbLoading.add(photo.id)) {
+            DiagTrace.log("CXOPerf", "LIB_REQ id=${photo.id} raw=${photo.isRaw}")
+            // Two-stage: the provider thumbnail lands in milliseconds so the grid
+            // is never blank, then the project pipeline replaces it cell by cell.
+            quickThumbExecutor.execute {
+                val quick = runCatching { libraryStore.loadQuickThumbnail(photo) { destroyed } }.getOrNull()
+                if (quick != null) {
+                    runOnUiThread {
+                        if (destroyed || !libraryPhotos.any { it.id == photo.id }) {
+                            quick.recycle()
+                        } else if (libraryThumbs[photo.id] == null) {
+                            showLibraryThumbnail(photo, quick)
+                        } else {
+                            // The precise build already won the race.
+                            quick.recycle()
+                        }
+                    }
+                }
+            }
             thumbExecutor.execute {
                 val bmp = runCatching {
                     libraryStore.loadOrBuildThumbnail(photo) { destroyed || Thread.currentThread().isInterrupted }
-                }.getOrNull()
+                }.onFailure { DiagTrace.log("CXOPerf", "LIB_REQ_THREW id=${photo.id}", it) }.getOrNull()
                 runOnUiThread {
                     libraryThumbLoading.remove(photo.id)
                     if (!destroyed && bmp != null && libraryPhotos.any { it.id == photo.id }) {
-                        libraryThumbs[photo.id] = bmp
-                        libraryAdapter?.notifyDataSetChanged()
-                        if (inEditor && libraryPhotos.size > 1) refreshEditorFilmstrip()
-                    } else bmp?.recycle()
+                        DiagTrace.log("CXOPerf", "LIB_REQ_PRECISE id=${photo.id}")
+                        showLibraryThumbnail(photo, bmp)
+                    } else {
+                        DiagTrace.log("CXOPerf", "LIB_REQ_DROP id=${photo.id} bmp=${bmp != null} destroyed=$destroyed")
+                        bmp?.recycle()
+                    }
                 }
             }
         }
         return null
+    }
+
+    /** Publish a thumbnail to every view that can show it. The previous bitmap is
+     * dropped without recycling: a tile may still be drawing it, and the grid is
+     * small enough that letting the collector reclaim it is the safe trade. */
+    private fun showLibraryThumbnail(photo: LibraryPhoto, bitmap: Bitmap) {
+        libraryThumbs[photo.id] = bitmap
+        libraryAdapter?.notifyDataSetChanged()
+        libraryFlowTiles[photo.id]?.let { tile ->
+            libraryPhotos.firstOrNull { it.id == photo.id }?.let { bindLibraryTile(tile, it) }
+        }
+        if (inEditor && libraryPhotos.size > 1) refreshEditorFilmstrip()
     }
 
     private fun enterMultiSelect(initialId: String?) {
@@ -1446,6 +1596,7 @@ class MainActivity : ComponentActivity() {
         previewGeneration.incrementAndGet()
         previewBarrier.incrementAndGet();pendingPreview=null;previewInteraction=false
         thumbnailCache.clear();thumbnailUnavailable.clear();thumbnailViewport.incrementAndGet();filmCards.values.forEach {it.thumbnail.setImageDrawable(null)}
+        detailGeneration.incrementAndGet();photo.setDetail(null)
         photo.resetZoom()
         sourceUri = uri
         original = null
@@ -1461,17 +1612,34 @@ class MainActivity : ComponentActivity() {
         worker.execute {
             try {
                 val cancelled = { destroyed || generation != imageGeneration.get() }
-                previewBaseCache.close()
+                val token = PhotoIdentity.token(contentResolver, uri)
                 engine.beginImport()
-                val metadata = if (useGrain) engine.decodeGrainPreview(uri,cancelled=cancelled) else null
-                val decoded = metadata?.bitmap ?: engine.decodePreview(uri,cancelled=cancelled)
+                val (decoded, metadata) = previewDiskCache.load(uri, useGrain) {
+                    // Grain metadata now follows the fallback itself: a RAW the
+                    // calibrated pipeline cannot serve builds its grain preview
+                    // from the generic sRGB bridge or the embedded JPEG, so the
+                    // film grain applies on every photo. metadata stays null
+                    // only when even the fallback has no usable pixels.
+                    val grainBase = if (useGrain) runCatching { engine.decodeGrainPreview(uri, cancelled = cancelled) }
+                        .getOrElse { failure ->
+                            if (engine.isUnusableRaw(failure)) {
+                                DiagTrace.log("CXOPerf", "RAW_GRAIN_FALLBACK ${failure.message}")
+                                null
+                            } else throw failure
+                        } else null
+                    (grainBase?.bitmap ?: engine.decodePreview(uri, cancelled = cancelled)) to grainBase
+                }
                 runOnUiThread {
                     if (!destroyed && generation == imageGeneration.get()) {
+                        photoToken.set(token)
                         original = decoded
                         grainPreview = metadata
                         loading = false
                         updatePhoto()
                         renderPreview()
+                        // The RAW fallback notice is not popped up: it is folded
+                        // into the preview status line once the film render of
+                        // the fallback pixels completes (startPreviewTask).
                     } else decoded.recycle()
                 }
             } catch (failure: Exception) {
@@ -1499,9 +1667,10 @@ class MainActivity : ComponentActivity() {
         if(!interactive || !previewInteraction)previewBarrier.incrementAndGet()
         previewInteraction=interactive
         pendingPreview=PreviewRequest(generation,previewBarrier.get(),
-            PreviewKey(imageGeneration.get(),film.id,intensity,grainSettings,postSettings.development),source,film,sourceUri,grainPreview,postSettings,interactive || preciseAfter,preciseAfter)
+            PreviewKey(photoToken.get(),film.id,intensity,grainSettings,postSettings.development),source,film,sourceUri,grainPreview,postSettings,interactive || preciseAfter,preciseAfter)
         val wasRendering=rendering
         rendering=true;showOriginal=false;precisePreviewReady=false
+        detailGeneration.incrementAndGet();photo.setDetail(null)
         photo.cancelComparison();photo.comparisonEnabled=false
         status.text=if(interactive) "实时预览 · 调整中…" else "正在生成精细预览…"
         if(!wasRendering)updateControls()
@@ -1515,18 +1684,21 @@ class MainActivity : ComponentActivity() {
         pendingPreview=null;previewTaskRunning=true
         worker.execute {
             val started=SystemClock.elapsedRealtime()
-            val cancelled={destroyed || request.barrier!=previewBarrier.get() || request.key.image!=imageGeneration.get()}
+            val cancelled={destroyed || request.barrier!=previewBarrier.get() || request.key.photo!=photoToken.get()}
             var result:Bitmap?=null
             var failure:Exception?=null
             try {
                 val settings=request.key.grain
                 result=previewBaseCache.frame(request.key,request.source,request.interactive,settings.enabled,cancelled,
                     renderBase={ input ->
-                        val layer=if(settings.enabled) {
+                        // A RAW fallback preview carries no grain metadata: the
+                        // grain grid is baked from the calibrated RAW only.
+                        // Rendering the film without grain beats failing the
+                        // whole preview; the status line explains it.
+                        val layer=if(settings.enabled && request.metadata!=null) {
                             val identifier=settings.resolve(request.film,grainIdentifiers)
-                            requireNotNull(grainStore).prepare(engine.grainRequest(requireNotNull(request.metadata) {
-                                "请重新读取照片后使用颗粒"
-                            },request.film,identifier,settings.format,settings.manualSize,settings.intensity,settings.seed))
+                            requireNotNull(grainStore).prepare(engine.grainRequest(request.metadata!!,
+                                request.film,identifier,settings.format,settings.manualSize,settings.intensity,settings.seed))
                         } else null
                         engine.render(input,request.film,{},cancelled,intensity=request.key.intensity,grain=layer,rawUri=request.uri,
                             post=PostEditingSettings(development=request.key.development), interactive=request.interactive)
@@ -1543,9 +1715,23 @@ class MainActivity : ComponentActivity() {
                         rendered=completed
                         precisePreviewReady=!request.interactive && pendingPreview==null
                         rendering=request.interactive || pendingPreview!=null
+                        // A RAW fallback photo announces itself here, in the
+                        // status line the failure would have occupied — never
+                        // as a popup.
+                        val fallbackNotice=engine.rawFallbackNotice?.also { engine.rawFallbackNotice=null }
                         status.text=if(request.interactive) "实时预览 · ${SystemClock.elapsedRealtime()-started} 毫秒"
-                            else "预览已就绪 · ${formatSeconds(SystemClock.elapsedRealtime()-started)} 秒"
+                            else "预览已就绪 · ${formatSeconds(SystemClock.elapsedRealtime()-started)} 秒" +
+                                (if (request.key.grain.enabled && request.metadata==null) " · 颗粒需已标定 RAW" else "") +
+                                (if (fallbackNotice!=null) " · $fallbackNotice" else "")
                         updatePhoto()
+                        // The pixels behind the zoom just changed; the tile
+                        // that was refining them no longer describes them. The
+                        // check is debounced, so it re-evaluates once the
+                        // render chain has actually settled.
+                        photo.refreshDetail()
+                        DebugFlags.text("debug.cxo.zoom")?.toFloatOrNull()?.let { ratio ->
+                            photo.postDelayed({ photo.applyDebugZoom(ratio) }, 250)
+                        }
                     } else {
                         rendering=pendingPreview!=null
                         status.text=if(error is CancellationException) "已取消" else "预览生成失败：${error?.message ?: "请重试"}"
@@ -1554,6 +1740,71 @@ class MainActivity : ComponentActivity() {
                     if(!rendering)requestFilmThumbnails()
                 } else completed?.recycle()
                 startPreviewTask()
+            }
+        }
+    }
+
+    /**
+     * 1:1 sensor detail for a magnified viewport.
+     *
+     * Cancellation is generation-based: pinching again while a tile renders
+     * discards the first result instead of queueing it behind the second. The
+     * tile is built from the full resolution decode, so the very first zoom on a
+     * photo that arrived through the 1280 grid pays that decode once; afterwards
+     * the frame stays in the store and tiles are 150–300 ms.
+     */
+    private fun requestDetail(window: DetailWindow) {
+        val engine = processor ?: return
+        val uri = sourceUri ?: return
+        val film = selectedFilm ?: return
+        if (destroyed || loading || rendering || exporting || choosingDestination || showOriginal ||
+            rendered == null || !DebugFlags.flag("debug.cxo.detail", true)) {
+            photo.clearDetail(); return
+        }
+        val postNow = postSettings
+        val grainNow = grainSettings
+        val intensityNow = intensity
+        val key = "detail|${photoToken.get()}|${film.id}|$intensityNow|$grainNow|$postNow|" +
+            "${kotlin.math.floor(window.left.toDouble()).toInt()}," +
+            "${kotlin.math.floor(window.top.toDouble()).toInt()}," +
+            "${kotlin.math.ceil(window.right.toDouble()).toInt()}," +
+            "${kotlin.math.ceil(window.bottom.toDouble()).toInt()},${window.scale}"
+        detailCache.get(key)?.let { photo.setDetail(it); return }
+        val generation = detailGeneration.incrementAndGet()
+        val metadata = grainPreview
+        val store = grainStore
+        val identifiers = grainIdentifiers
+        val hint = Runnable {
+            if (generation == detailGeneration.get() && !destroyed && status.text != DETAIL_STATUS) {
+                detailStatusText = status.text.toString()
+                status.text = DETAIL_STATUS
+                editorStatusOverlay?.visibility = View.VISIBLE
+            }
+        }
+        photo.postDelayed(hint, 420)
+        detailWorker.execute {
+            val cancelled = { destroyed || generation != detailGeneration.get() }
+            var tile: DetailTile? = null
+            try {
+                val grain = if (grainNow.enabled && metadata != null && store != null) {
+                    val identifier = grainNow.resolve(film, identifiers)
+                    store.prepare(engine.grainRequest(metadata, film, identifier, grainNow.format,
+                        grainNow.manualSize, grainNow.intensity, grainNow.seed, fullResolution = true))
+                } else null
+                tile = engine.renderDetail(uri, film, intensityNow, grain, postNow, window, cancelled)
+            } catch (failure: Throwable) {
+                if (failure !is CancellationException) android.util.Log.w("CXOPerf", "DETAIL failed ${failure.message}")
+            }
+            val completed = tile
+            runOnUiThread {
+                photo.removeCallbacks(hint)
+                if (detailStatusText != null && status.text == DETAIL_STATUS) {
+                    status.text = detailStatusText; detailStatusText = null
+                }
+                if (!destroyed && generation == detailGeneration.get() && completed != null) {
+                    detailCache.put(key, completed)
+                    photo.setDetail(completed)
+                }
             }
         }
     }
@@ -3012,6 +3263,7 @@ class MainActivity : ComponentActivity() {
         original = null
         rendered = null
         thumbExecutor.shutdownNow()
+        quickThumbExecutor.shutdownNow()
         histogramExecutor.shutdownNow()
         libraryThumbs.values.forEach { it.recycle() }
         libraryThumbs.clear()
@@ -3051,5 +3303,8 @@ class MainActivity : ComponentActivity() {
         private const val REQUEST_GRAIN_PACK = 103
         private const val REQUEST_IMPORT_PHOTOS = 104
         private const val REQUEST_BATCH_DESTINATION = 105
+        /** Shown only when a tile takes long enough to be noticed: the first
+         * zoom after an open may have to decode the full frame. */
+        private const val DETAIL_STATUS = "正在读取 1:1 细节…"
     }
 }

@@ -10,7 +10,9 @@ extern "C" {
 }
 
 namespace {
-constexpr size_t kOutputBytes = 65536;
+// 256 KiB output chunks: same encoded bytes, four times fewer JNI array
+// copies and Java OutputStream.write callbacks per megabyte than 64 KiB.
+constexpr size_t kOutputBytes = 1u << 18;
 constexpr jint kRows = 8;
 
 struct EncoderState;

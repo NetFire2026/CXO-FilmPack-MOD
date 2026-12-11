@@ -152,6 +152,9 @@ class FixedSrgbFilmPipeline(
     private val renderingStrength: Float = 1f,
     // Optional bulk platform entry; the Kotlin evaluator remains the reference.
     private val exactEntry: ((ShortArray,FloatArray,Int,Int) -> Unit)? = null,
+    // Optional bit-exact bulk platform film kernel for the export tile path.
+    // Null keeps the Kotlin reference, which is always the correctness oracle.
+    private val exactFilm: ((FloatArray,FloatArray,Float) -> Unit)? = null,
 ) {
     init { require(renderingStrength.isFinite() && renderingStrength in 0f..1f) }
     fun sampleSrgb16(r: Int, g: Int, b: Int, out: FloatArray, offset: Int = 0,
@@ -203,7 +206,8 @@ class FixedSrgbFilmPipeline(
         val internal = FloatArray(source.size)
         if (exactEntry == null) entry.renderRgb16ExactSampling0(balanced, internal, width, xOffset)
         else exactEntry.invoke(balanced,internal,width,xOffset)
-        film.renderRgb(internal, destination, renderingStrength)
+        if (exactFilm == null) film.renderRgb(internal, destination, renderingStrength)
+        else exactFilm.invoke(internal, destination, renderingStrength)
     }
 
     companion object {

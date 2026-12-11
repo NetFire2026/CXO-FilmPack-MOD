@@ -37,6 +37,10 @@ internal object NativeRawBridge {
 
     /** Metadata-only RAW probe for TIFF streams whose provider lost name/MIME. */
     external fun probeRaw(inputPath: String, cancellation: RawCancellationProbe): Boolean
+
+    /** Largest embedded JPEG preview of a RAW the calibrated pipeline cannot
+     * render. Layout: [4-byte LE flip][jpeg bytes]. */
+    external fun decodeEmbeddedJpeg(inputPath: String, cancellation: RawCancellationProbe): ByteArray
 }
 
 internal class RawCancellationProbe(private val cancelled: () -> Boolean) {
@@ -151,7 +155,7 @@ internal class RawSrgb16Photo private constructor(
     }
 
     companion object {
-        private const val MAX_RGB_BYTES = 360_000_000L
+        private const val MAX_RGB_BYTES = 400_000_000L
         private fun checkCancelled(cancelled: () -> Boolean) {
             if (cancelled() || Thread.currentThread().isInterrupted) throw CancellationException("RAW 操作已取消")
         }
@@ -190,9 +194,14 @@ internal class RawCameraLinear16Photo private constructor(
     val cameraLinearScale: Double,
     /** Identifies this immutable decoded cache, including reimports of the same URI. */
     internal val decodeId: String,
+    /** Decoder metadata, immutable with the file. Carried so a decimated copy of
+     * this grid can be rebuilt and opened under the same guarantees. */
+    internal val metadata: JSONObject,
 ) : Closeable {
     val displayWidth: Int get() = if (orientation >= 5) height else width
     val displayHeight: Int get() = if (orientation >= 5) width else height
+    /** The RGB16LE file itself, so an off-path builder can re-open it by path. */
+    internal val cacheFile: File get() = rgbFile
     private val rowBytes = width.toLong() * 6L
     private val file = RandomAccessFile(rgbFile, "r")
     private val bytes = ByteArray(width * 6)
@@ -219,8 +228,29 @@ internal class RawCameraLinear16Photo private constructor(
         if (!closed) { closed = true; file.close() }
     }
 
+    /** Read one column span of a single row. A detail tile covers a few hundred
+     * pixels of a 6000 px sensor, so whole rows would pull ~8x the bytes its
+     * pixels consume. Same buffer, same single-thread contract as [readRows]:
+     * one decoded photo handle is used by one caller at a time. */
+    fun readRowWindow(top: Int, left: Int, pixels: Int, dst: ShortArray) {
+        check(!closed) { "RAW camera photo is closed" }
+        require(top in 0 until height)
+        require(left >= 0 && pixels >= 1 && left + pixels <= width)
+        require(dst.size >= pixels * 3)
+        val windowBytes = pixels * 6
+        file.seek(top.toLong() * rowBytes + left.toLong() * 6L)
+        file.readFully(bytes, 0, windowBytes)
+        var byteIndex = 0
+        var shortIndex = 0
+        repeat(pixels * 3) {
+            dst[shortIndex++] = ((bytes[byteIndex].toInt() and 255) or
+                ((bytes[byteIndex + 1].toInt() and 255) shl 8)).toShort()
+            byteIndex += 2
+        }
+    }
+
     companion object {
-        private const val MAX_RGB_BYTES = 360_000_000L
+        private const val MAX_RGB_BYTES = 400_000_000L
 
         internal fun open(rgbFile: File, metadata: JSONObject): RawCameraLinear16Photo {
             require(metadata.optString("colorDomain") == "camera_linear_rgb16") {
@@ -258,6 +288,7 @@ internal class RawCameraLinear16Photo private constructor(
                 floats("camMul"), floats("preMul"),
                 cameraLinearScale,
                 metadata.optString("decodeId", rgbFile.absolutePath),
+                metadata,
             )
         }
     }
@@ -269,6 +300,12 @@ internal class RawPhotoStore(context: Context) : Closeable {
     private val inputFile = File(directory, "source.raw")
     private val rgbFile = File(directory, "image.rgb16le")
     private val metadataFile = File(directory, "image.json")
+    /** Decoded camera-linear frames, least-recently-used first. Switching back to
+     * a photo opened moments ago is then a file open instead of another ~670 ms
+     * native decode. Entries are keyed by provider identity, so in-place edits
+     * and reused URIs miss instead of serving stale pixels. */
+    private val cameraDirectory = File(directory, "camera")
+    private val cameraSlots = LinkedHashMap<String, File>(4, .75f, true)
     private var stagedUri: String? = null
     private var currentUri: String? = null
     private var currentMetadata: JSONObject? = null
@@ -313,6 +350,15 @@ internal class RawPhotoStore(context: Context) : Closeable {
         }
     }
 
+    /** Whether the resident decode of [uri] is the Apple ProRAW (profiled linear)
+     * one. Pure in-memory read: no provider access, no staging, no decode, which
+     * is what lets the zoom path ask on every tile request without paying for a
+     * metadata pass. A miss simply means the caller must go through
+     * [openAppleProRaw] once (which decides and caches) or through the Bayer route. */
+    @Synchronized
+    fun isAppleProRaw(uri: Uri): Boolean = !closed && uri.toString() == currentUri &&
+        rgbFile.isFile && currentMetadata?.optString("colorDomain") == "prophoto_linear_q15"
+
     /** Explicit profiled Linear DNG route, separate from camera-calibrated Bayer RAW. */
     @Synchronized
     fun openAppleProRaw(uri: Uri, cancelled: () -> Boolean = { false }): RawSrgb16Photo? {
@@ -347,42 +393,121 @@ internal class RawPhotoStore(context: Context) : Closeable {
     }
 
     /** Decode a supported RAW into the explicit camera-linear boundary for the RAW renderer.
-     * openIfRaw() is retained for decoder research/tests; product RAW entries do not fall back to it. */
+     * openIfRaw() is retained for decoder research/tests; product RAW entries do not fall back to it.
+     *
+     * Several recent decodes are retained (bounded by count and bytes), so the
+     * A→B→A pattern in a gallery costs one decode for two photos rather than
+     * one per switch. The entry key is the provider identity: a re-import or an
+     * in-place edit changes it and misses deliberately. */
     @Synchronized
     fun openCameraIfRaw(uri: Uri, cancelled: () -> Boolean = { false }): RawCameraLinear16Photo? {
         check(!closed) { "RAW photo store is closed" }
         checkCancelled(cancelled)
         val start = SystemClock.elapsedRealtime()
-        val key = uri.toString()
-        if (key == currentUri && currentMetadata?.optString("colorDomain") == "camera_linear_rgb16" && rgbFile.isFile) {
-            return RawCameraLinear16Photo.open(rgbFile, currentMetadata!!).also {
-                Log.i("CXOPerf", "RAW-decode cacheHit=true elapsedMs=${SystemClock.elapsedRealtime() - start}")
-            }
-        }
-        val alreadyStaged = stagedUri == key && inputFile.isFile
+        val key = cameraKey(uri)
+        cameraHit(key)?.let { return it }
+        val alreadyStaged = stagedUri == uri.toString() && inputFile.isFile
         if (!alreadyStaged) clearCurrent(deleteFiles = true)
         val probe = RawCancellationProbe(cancelled)
+        cameraDirectory.mkdirs()
+        val image = File(cameraDirectory, "$key.rgb16le")
+        val sidecar = File(cameraDirectory, "$key.json")
+        val tempImage = File(cameraDirectory, "$key.rgb16le.tmp")
+        val tempSidecar = File(cameraDirectory, "$key.json.tmp")
         try {
             if (!alreadyStaged && !stageRawSource(uri, probe)) return null
             val staged = SystemClock.elapsedRealtime()
-            val output = NativeRawBridge.decodeCamera(inputFile.absolutePath, rgbFile.absolutePath, probe)
+            val output = NativeRawBridge.decodeCamera(inputFile.absolutePath, tempImage.absolutePath, probe)
             probe.isCancelled().let { if (it) throw CancellationException("RAW 解码已取消") }
-            val metadata = JSONObject(output).put("decodeId", UUID.randomUUID().toString())
-            val photo = RawCameraLinear16Photo.open(rgbFile, metadata)
-            metadataFile.writeText(metadata.toString())
+            // Identity doubles as the decode id, so scene statistics survive a
+            // reopen of the same untouched file instead of being recomputed.
+            val metadata = JSONObject(output).put("decodeId", key)
+            tempSidecar.writeText(metadata.toString())
+            if (!tempSidecar.renameTo(sidecar)) throw IOException("RAW 解码索引落盘失败")
+            if (!tempImage.renameTo(image)) throw IOException("RAW 解码缓存落盘失败")
             inputFile.delete(); stagedUri = null
-            currentUri = key
-            currentMetadata = metadata
-            Log.i("CXOPerf", "RAW-decode cacheHit=false stageMs=${staged - start} nativeMs=${SystemClock.elapsedRealtime() - staged} elapsedMs=${SystemClock.elapsedRealtime() - start}")
-            return photo
+            val opened = RawCameraLinear16Photo.open(image, metadata)
+            registerCamera(key, image)
+            Log.i("CXOPerf", "RAW-decode cacheHit=false stageMs=${staged - start} " +
+                "nativeMs=${SystemClock.elapsedRealtime() - staged} elapsedMs=${SystemClock.elapsedRealtime() - start}")
+            return opened
         } catch (failure: Throwable) {
-            clearCurrent(deleteFiles = true)
-            inputFile.delete(); stagedUri = null; rgbFile.delete(); metadataFile.delete()
+            tempImage.delete(); tempSidecar.delete()
+            inputFile.delete(); stagedUri = null
             throw when (failure) {
                 is UnsatisfiedLinkError, is ExceptionInInitializerError -> IllegalStateException("RAW native decoder unavailable", failure)
                 else -> failure
             }
         }
+    }
+
+    /** Cheap identity digest; falls back to a URI-only key when the provider
+     * refuses the projection, which still separates photos correctly. */
+    private fun cameraKey(uri: Uri): String = try {
+        PhotoIdentity.digest(context.contentResolver, uri, CAMERA_SCHEMA)
+    } catch (failure: Throwable) {
+        "u" + Integer.toHexString(uri.toString().hashCode())
+    }
+
+    /** Embedded JPEG preview of a RAW the calibrated pipeline cannot render
+     * (missing body profile, monochrome/linear DNG, over-budget pixels, JXL
+     * ProRAW). Returns flip (LibRaw orientation, 0..8) and the JPEG bytes, or
+     * null when the source does not stage as a RAW or carries no JPEG preview.
+     * The staged source is deliberately kept so a follow-up call (thumbnail
+     * after editor, export after preview) reuses it instead of re-copying. */
+    @Synchronized
+    fun openEmbeddedJpeg(uri: Uri, cancelled: () -> Boolean = { false }): Pair<Int, ByteArray>? {
+        check(!closed) { "RAW photo store is closed" }
+        checkCancelled(cancelled)
+        val probe = RawCancellationProbe(cancelled)
+        try {
+            if (stagedUri != uri.toString() || !inputFile.isFile) {
+                clearCurrent(deleteFiles = true)
+                if (!stageRawSource(uri, probe)) return null
+                stagedUri = uri.toString()
+            }
+            val blob = NativeRawBridge.decodeEmbeddedJpeg(inputFile.absolutePath, probe)
+            checkCancelled(cancelled)
+            if (blob.size < 5) return null
+            var flip = 0
+            for (i in 0..3) flip = flip or ((blob[i].toInt() and 255) shl (8 * i))
+            return flip.coerceIn(0, 8) to blob.copyOfRange(4, blob.size)
+        } catch (failure: Throwable) {
+            clearCurrent(deleteFiles = true)
+            throw failure
+        }
+    }
+
+    private fun cameraHit(key: String): RawCameraLinear16Photo? {
+        val image = cameraSlots[key] ?: return null
+        val sidecar = File(cameraDirectory, "$key.json")
+        if (!image.isFile || !sidecar.isFile) {
+            cameraSlots.remove(key); image.delete(); sidecar.delete(); return null
+        }
+        return try {
+            val metadata = JSONObject(sidecar.readText())
+            RawCameraLinear16Photo.open(image, metadata).also {
+                Log.i("CXOPerf", "RAW-decode cacheHit=true key=${key.take(8)} grid=${it.width}x${it.height}")
+            }
+        } catch (failure: Throwable) {
+            Log.w("CXOPerf", "RAW-decode cacheBroken ${failure.message}")
+            cameraSlots.remove(key); image.delete(); sidecar.delete(); null
+        }
+    }
+
+    /** Keeps the last few decodes, oldest evicted first, under both a slot count
+     * and a byte budget: a 24 MP frame is 144 MB, so three slots alone would be
+     * 432 MB of cacheDir on a phone that must also hold an export. */
+    private fun registerCamera(key: String, image: File) {
+        cameraSlots[key] = image
+        fun bytes(): Long = cameraSlots.values.sumOf { it.length() }
+        while (cameraSlots.size > MAX_SLOTS || (cameraSlots.size > 1 && bytes() > MAX_BYTES)) {
+            val eldest = cameraSlots.entries.first()
+            eldest.value.delete()
+            File(cameraDirectory, "${eldest.key}.json").delete()
+            cameraSlots.remove(eldest.key)
+        }
+        Log.i("CXOPerf", "RAW-decode slots=${cameraSlots.size} bytes=${bytes()}")
     }
 
     @Synchronized
@@ -487,6 +612,8 @@ internal class RawPhotoStore(context: Context) : Closeable {
     fun invalidate() {
         check(!closed) { "RAW photo store is closed" }
         clearCurrent(deleteFiles = true)
+        cameraSlots.clear()
+        cameraDirectory.listFiles()?.forEach { it.delete() }
     }
 
     private fun checkCancelled(cancelled: () -> Boolean) {
@@ -498,7 +625,8 @@ internal class RawPhotoStore(context: Context) : Closeable {
         if (!closed) {
             closed = true
             clearCurrent(deleteFiles = true)
-            directory.delete()
+            cameraSlots.clear()
+            directory.deleteRecursively()
         }
     }
 
@@ -519,5 +647,12 @@ internal class RawPhotoStore(context: Context) : Closeable {
         private val CLEANED = AtomicBoolean(false)
         private const val MAX_INPUT_BYTES = 256L * 1024L * 1024L
         private const val MIN_FREE_BYTES = 1L * 1024L * 1024L * 1024L
+        private const val CAMERA_SCHEMA = "raw-camera-v1"
+        /** Three recent frames, but never more than ~400 MB: at 24 MP one frame
+         * is 144 MB, so the byte budget usually settles on two; one 64 MP
+         * frame (384 MB) still fits and evicts the rest. Aligned with the
+         * native Bayer/64MP gate and MAX_RGB_BYTES. */
+        private const val MAX_SLOTS = 3
+        private const val MAX_BYTES = 400L * 1024L * 1024L
     }
 }

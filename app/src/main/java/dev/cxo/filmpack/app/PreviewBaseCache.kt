@@ -1,18 +1,32 @@
 package dev.cxo.filmpack.app
 
 import android.graphics.Bitmap
+import java.util.LinkedHashMap
 import java.util.concurrent.CancellationException
 import kotlin.math.roundToInt
 
 /** Worker-owned developed film/grain output, before output decorations. Never lend its buffers
- * to views or the destructive post renderer. At most one full and one small
- * base are retained. The key includes development settings; only decorations
- * may reuse an existing film output. */
-internal class PreviewBaseCache(private val interactiveEdge: Int = 640) : java.io.Closeable {
-    private var fullKey: Any? = null
-    private var full: Bitmap? = null
-    private var smallKey: Any? = null
-    private var small: Bitmap? = null
+ * to views or the destructive post renderer.
+ *
+ * The key includes the photo's content identity plus the development settings,
+ * so walking the gallery A→B→A no longer pays for A twice. A few recent bases
+ * are retained instead of only the newest: at 1280 px one base is ~4.4 MB, and
+ * a three-deep history is what turns a gallery round trip into a memcpy. Small
+ * interactive frames are kept separately and more shallowly — they are derived,
+ * and regenerating one from a retained full base costs a single downscale. */
+internal class PreviewBaseCache(private val interactiveEdge: Int = 640,
+                                private val fullSlots: Int = 3,
+                                private val smallSlots: Int = 2) : java.io.Closeable {
+    private val full = recent(fullSlots)
+    private val small = recent(smallSlots)
+
+    private fun recent(slots: Int) = object : LinkedHashMap<Any, Bitmap>(4, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Any, Bitmap>?): Boolean {
+            if (size <= slots) return false
+            eldest?.value?.recycle()
+            return true
+        }
+    }
 
     fun frame(key: Any, source: Bitmap, interactive: Boolean, preserveInputGrid: Boolean,
               cancelled: () -> Boolean, renderBase: (Bitmap) -> Bitmap,
@@ -20,16 +34,18 @@ internal class PreviewBaseCache(private val interactiveEdge: Int = 640) : java.i
         fun check() { if (cancelled()) throw CancellationException() }
         check()
         val base = if (!interactive) {
-            if (fullKey != key || full == null) {
+            full[key] ?: run {
                 val next = renderBase(source)
                 try { check() } catch (failure: Throwable) { next.recycle(); throw failure }
-                full?.recycle(); full = next; fullKey = key
-                small?.recycle(); small = null; smallKey = null
+                full[key] = next
+                // A new full base invalidates only the small frame built from the
+                // same key; other keys keep theirs.
+                small.remove(key)?.recycle()
+                next
             }
-            requireNotNull(full)
         } else {
-            if (smallKey != key || small == null) {
-                val complete = full?.takeIf { fullKey == key }
+            small[key] ?: run {
+                val complete = full[key]
                 val next = if (complete != null) shrink(complete) else if (preserveInputGrid) {
                     // Grain has an explicit native coordinate grid. Rendering a
                     // freely resized source would change its size/orientation.
@@ -40,9 +56,9 @@ internal class PreviewBaseCache(private val interactiveEdge: Int = 640) : java.i
                     try { renderBase(input) } finally { input.recycle() }
                 }
                 try { check() } catch (failure: Throwable) { next.recycle(); throw failure }
-                small?.recycle(); small = next; smallKey = key
+                small[key] = next
+                next
             }
-            requireNotNull(small)
         }
         check()
         val owned = requireNotNull(base.copy(Bitmap.Config.ARGB_8888, true))
@@ -60,7 +76,8 @@ internal class PreviewBaseCache(private val interactiveEdge: Int = 640) : java.i
     }
 
     override fun close() {
-        full?.recycle(); small?.recycle()
-        full = null; small = null; fullKey = null; smallKey = null
+        full.values.forEach { it.recycle() }
+        small.values.forEach { it.recycle() }
+        full.clear(); small.clear()
     }
 }

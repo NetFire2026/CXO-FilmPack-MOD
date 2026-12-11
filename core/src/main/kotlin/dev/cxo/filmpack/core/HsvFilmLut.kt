@@ -48,6 +48,24 @@ class HsvFilmLut(
         applyUnchecked(r, g, b, out, offset, FloatArray(9), strength)
     }
 
+    /** Immutable snapshot of validated tables for the exact native kernel:
+     *  grid + inverse + post + forward (+ R/G/B channel postcurves when present).
+     *  Layout is native-order float32; the JNI loader reads the same offsets. */
+    fun packTables(): FloatArray {
+        val count = GRID_FLOATS + 3 * CURVE_SAMPLES +
+            if (channelPost == null) 0 else 3 * CURVE_SAMPLES
+        val out = FloatArray(count)
+        System.arraycopy(nodes, 0, out, 0, GRID_FLOATS)
+        System.arraycopy(inverse, 0, out, GRID_FLOATS, CURVE_SAMPLES)
+        System.arraycopy(post, 0, out, GRID_FLOATS + CURVE_SAMPLES, CURVE_SAMPLES)
+        System.arraycopy(forward, 0, out, GRID_FLOATS + 2 * CURVE_SAMPLES, CURVE_SAMPLES)
+        if (channelPost != null) {
+            val base = GRID_FLOATS + 3 * CURVE_SAMPLES
+            for (c in 0..2) System.arraycopy(channelPost[c], 0, out, base + c * CURVE_SAMPLES, CURVE_SAMPLES)
+        }
+        return out
+    }
+
     /** Packed RGB, including in-place rendering. Validates input before changing output. */
     fun renderRgb(source: FloatArray, destination: FloatArray, strength: Float = 1f) {
         require(source.size % 3 == 0 && source.size == destination.size)

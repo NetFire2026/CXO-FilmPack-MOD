@@ -4,6 +4,9 @@ project(cxo_acceleration LANGUAGES C CXX)
 # RAW is independent of the optional ARM64-only RGB entry accelerator.
 set(RAW_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/libraw")
 file(GLOB_RECURSE RAW_SOURCES CONFIGURE_DEPENDS "${RAW_SOURCE}/src/*.cpp")
+# libraw_c_api.cpp defines the libraw_* C symbols that the FlashRaw compat
+# archive also exports; raw_bridge.cpp only uses the C++ class, so drop it.
+list(FILTER RAW_SOURCES EXCLUDE REGEX "libraw_c_api\\.cpp$")
 list(FILTER RAW_SOURCES EXCLUDE REGEX "_ph\\.cpp$")
 add_library(cxo_raw_vendor STATIC ${RAW_SOURCES})
 set_target_properties(cxo_raw_vendor PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -11,31 +14,117 @@ target_include_directories(cxo_raw_vendor PUBLIC "${RAW_SOURCE}")
 target_compile_definitions(cxo_raw_vendor PUBLIC LIBRAW_NODLL LIBRAW_USE_AUTOPTR USE_ZLIB)
 target_compile_options(cxo_raw_vendor PRIVATE -O3)
 target_link_libraries(cxo_raw_vendor PUBLIC z)
-# Minimal embedded-profile Apple Linear DNG renderer. JPEG XL deliberately excluded.
+# Minimal embedded-profile Apple Linear DNG renderer. JPEG XL (Apple ProRAW
+# 10-bit) is decoded through the vendored libjxl 0.11.2 below.
 set(DNG_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dng-sdk/source")
 file(GLOB DNG_SOURCES CONFIGURE_DEPENDS "${DNG_SOURCE}/*.cpp")
 add_library(cxo_dng_sdk STATIC ${DNG_SOURCES})
 set_target_properties(cxo_dng_sdk PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_include_directories(cxo_dng_sdk PUBLIC "${DNG_SOURCE}" "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dng-sdk/include")
+set(JXL_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/libjxl")
+target_include_directories(cxo_dng_sdk PUBLIC "${DNG_SOURCE}" "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dng-sdk/include"
+    "${JXL_SOURCE}/lib/include" "${CMAKE_CURRENT_BINARY_DIR}/jxl-build/lib/include")
 target_compile_features(cxo_dng_sdk PUBLIC cxx_std_17)
 target_compile_definitions(cxo_dng_sdk PUBLIC qAndroid=1 qMacOS=0 qWinOS=0 qLinux=0
     qDNGUseXMP=0 qDNGXMPFiles=0 qDNGXMPDocOps=0 qDNGUseLibJPEG=0 qDNGSupportVC5=0
-    qDNGThreadSafe=1 qDNGValidate=0 qDNGValidateTarget=0 qDNGUseStdInt=1)
+    qDNGThreadSafe=1 qDNGValidate=0 qDNGValidateTarget=0 qDNGUseStdInt=1
+    JXL_STATIC_DEFINE)
 target_compile_options(cxo_dng_sdk PRIVATE -O3 -Wno-multichar -ffunction-sections -fdata-sections)
 target_link_libraries(cxo_dng_sdk PUBLIC z)
+# Bundled libjxl 0.11.2 (matches DNG SDK 1.7.1) with its third_party deps
+# (highway, brotli, skcms). Static, decoder + encoder (dng_jxl.cpp uses both),
+# everything optional disabled; no network access is performed by this build.
+set(BUILD_TESTING OFF)
+set(JPEGXL_ENABLE_BENCHMARK OFF CACHE BOOL "" FORCE)
+set(JPEGXL_ENABLE_DEVTOOLS OFF CACHE BOOL "" FORCE)
+set(JPEGXL_ENABLE_TOOLS OFF CACHE BOOL "" FORCE)
+set(JPEGXL_ENABLE_JPEGLI OFF CACHE BOOL "" FORCE)
+set(JPEGXL_ENABLE_JPEGLI_LIBJPEG OFF CACHE BOOL "" FORCE)
+set(JPEGXL_ENABLE_DOXYGEN OFF CACHE BOOL "" FORCE)
+set(JPEGXL_ENABLE_MANPAGES OFF CACHE BOOL "" FORCE)
+set(JPEGXL_ENABLE_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(JPEGXL_ENABLE_JNI OFF CACHE BOOL "" FORCE)
+set(JPEGXL_ENABLE_SJPEG OFF CACHE BOOL "" FORCE)
+set(JPEGXL_ENABLE_OPENEXR OFF CACHE BOOL "" FORCE)
+set(JPEGXL_ENABLE_VIEWERS OFF CACHE BOOL "" FORCE)
+set(JPEGXL_ENABLE_TCMALLOC OFF CACHE BOOL "" FORCE)
+set(JPEGXL_ENABLE_FUZZERS OFF CACHE BOOL "" FORCE)
+set(JPEGXL_ENABLE_PLUGINS OFF CACHE BOOL "" FORCE)
+set(JPEGXL_WARNINGS_AS_ERRORS OFF CACHE BOOL "" FORCE)
+set(JPEGXL_ENABLE_TRANSCODE_JPEG ON CACHE BOOL "" FORCE)
+set(JPEGXL_ENABLE_BOXES ON CACHE BOOL "" FORCE)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+add_subdirectory(${JXL_SOURCE} jxl-build EXCLUDE_FROM_ALL)
+# armeabi-v7a + thumb2 + AGP's -mrelax-all hits the NDK clang bug
+# "out of range pc-relative fixup value" in large SIMD/table-heavy files
+# (brotli literal_cost.c, libjxl convolve_separable5.cc). Compiling the
+# vendored libjxl tree in ARM mode avoids it (last -marm wins over the
+# toolchain's -mthumb because target options follow global flags).
+if(ANDROID_ABI STREQUAL "armeabi-v7a")
+    foreach(_jxl_arm_target hwy brotlicommon brotlienc brotlidec skcms
+            jxl_dec-obj jxl_enc-obj jxl_threads jxl_cms jxl jxl_dec)
+        if(TARGET ${_jxl_arm_target})
+            target_compile_options(${_jxl_arm_target} PRIVATE -marm)
+        endif()
+    endforeach()
+endif()
+# FlashRaw fallback decoder (libraw-compat C API) for cameras outside LibRaw
+# 0.22.3's support set. Prebuilt per-ABI static archives named libraw.a; lld
+# extracts only referenced objects, so the archive size does not reach the APK.
+set(FLASHRAW_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/flashraw")
+add_library(cxo_flashraw STATIC IMPORTED)
+set_target_properties(cxo_flashraw PROPERTIES IMPORTED_LOCATION
+    "${FLASHRAW_SOURCE}/${ANDROID_ABI}/libraw.a")
+# Separate TU: the compat headers redeclare `class LibRaw` / `libraw_data_t`,
+# so they must never be visible where the vendored LibRaw headers are included.
+add_library(cxo_flashraw_fallback STATIC flashraw_fallback.cpp)
+target_compile_features(cxo_flashraw_fallback PUBLIC cxx_std_17)
+target_compile_options(cxo_flashraw_fallback PRIVATE -O3 -Wall -Wextra -Werror)
+target_include_directories(cxo_flashraw_fallback PRIVATE "${FLASHRAW_SOURCE}/include")
+target_link_libraries(cxo_flashraw_fallback PUBLIC cxo_flashraw)
+
 add_library(cxo_raw SHARED raw_bridge.cpp apple_proraw_bridge.cpp)
 target_compile_features(cxo_raw PRIVATE cxx_std_17)
 target_compile_options(cxo_raw PRIVATE -O3 -Wall -Wextra -Werror)
 target_link_options(cxo_raw PRIVATE -Wl,-z,max-page-size=16384)
-target_link_libraries(cxo_raw PRIVATE cxo_raw_vendor cxo_dng_sdk)
+target_link_libraries(cxo_raw PRIVATE cxo_raw_vendor cxo_dng_sdk cxo_flashraw_fallback jxl jxl_threads)
 
 if(NOT ANDROID_ABI STREQUAL "arm64-v8a")
+    # No exact native kernels on other ABIs: the Kotlin reference is used.
+    add_library(cxo_film SHARED unsupported.cpp)
     add_library(cxo_entry SHARED unsupported.cpp)
     add_library(cxo_jpeg SHARED unsupported.cpp)
+    add_library(cxo_pack SHARED unsupported.cpp)
+    add_library(cxo_rawhsv SHARED unsupported.cpp)
+    target_link_options(cxo_pack PRIVATE -Wl,-z,max-page-size=16384)
+    target_link_options(cxo_film PRIVATE -Wl,-z,max-page-size=16384)
     target_link_options(cxo_entry PRIVATE -Wl,-z,max-page-size=16384)
     target_link_options(cxo_jpeg PRIVATE -Wl,-z,max-page-size=16384)
+    target_link_options(cxo_rawhsv PRIVATE -Wl,-z,max-page-size=16384)
     return()
 endif()
+
+add_library(cxo_film SHARED film.cpp)
+target_compile_features(cxo_film PRIVATE cxx_std_17)
+# Exact RGB film kernel: every binary32 rounding point must survive, matching
+# the Kotlin gold reference. The scalar port uses no FMA and FE_TONEAREST.
+target_include_directories(cxo_film PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_options(cxo_film PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off -frounding-math)
+target_link_options(cxo_film PRIVATE -Wl,-z,max-page-size=16384)
+target_link_libraries(cxo_film PRIVATE m)
+
+add_library(cxo_pack SHARED pack.cpp)
+target_compile_features(cxo_pack PRIVATE cxx_std_17)
+target_compile_options(cxo_pack PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off)
+target_link_options(cxo_pack PRIVATE -Wl,-z,max-page-size=16384)
+
+# Exact RAW HSV film kernel. Same rounding discipline as cxo_film: no FMA, no
+# fast-math, ties-to-even, so the ARM64 output matches the Kotlin reference.
+add_library(cxo_rawhsv SHARED raw_hsv.cpp)
+target_compile_features(cxo_rawhsv PRIVATE cxx_std_17)
+target_include_directories(cxo_rawhsv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_options(cxo_rawhsv PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off -frounding-math -fno-math-errno)
+target_link_options(cxo_rawhsv PRIVATE -Wl,-z,max-page-size=16384)
+target_link_libraries(cxo_rawhsv PRIVATE m)
 
 add_library(cxo_entry SHARED entry.cpp)
 target_compile_features(cxo_entry PRIVATE cxx_std_17)
