@@ -21,6 +21,14 @@ extern "C" JNIEXPORT void JNICALL
 Java_dev_cxo_filmpack_app_NativeArgbPacker_quantizeF32ToArgb(
     JNIEnv* env, jobject, jfloatArray source, jintArray destination, jint pixels) {
     if (pixels <= 0) return;
+    // Both arrays must hold what the loop reads and writes. The only caller
+    // sizes them, but a JNI entry does not take that on trust.
+    if (static_cast<jlong>(pixels) * 3 > env->GetArrayLength(source) ||
+        static_cast<jlong>(pixels) > env->GetArrayLength(destination)) {
+        if (!env->ExceptionCheck())
+            env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"), "Arrays too small for the pixel count");
+        return;
+    }
     jfloat* src = env->GetFloatArrayElements(source, nullptr);
     if (src == nullptr) return;
     jint* dst = env->GetIntArrayElements(destination, nullptr);

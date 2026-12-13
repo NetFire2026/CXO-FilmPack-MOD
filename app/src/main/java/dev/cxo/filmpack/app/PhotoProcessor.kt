@@ -11,6 +11,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.provider.DocumentsContract
+import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import dev.cxo.filmpack.android.BitmapFilmAdapter
 import dev.cxo.filmpack.android.ExifOrientation
@@ -63,6 +65,14 @@ private const val BATCH_ROWS_FLOOR = 32
  * past eight. */
 private const val BATCH_PIXELS = 512 * 1024
 
+/** Rows per source strip. Every writer (TIFF, native or streaming JPEG, and the
+ * area reducer behind ExportImageWriter) pulls eight rows from the source
+ * callback at a time, and the row pipeline drops the rest of a batch once a
+ * strip no longer fits in it. A batch length that is not a whole number of
+ * strips therefore renders the overlap twice: with 55 rows the last seven are
+ * read and rendered in both of the batches they touch. */
+private const val WRITER_ROWS = 8
+
 /** Smallest preview edge served by [RawPreview16Cache]. Its grid is built for
  * the 1280 preview; smaller requests (library thumbnails at 360 px) keep their
  * own exact path rather than being resampled out of it. */
@@ -71,10 +81,17 @@ private const val CAMERA_PREVIEW_EDGE = 1024
 /** Batch geometry for the row pipeline. Rows are always whole slices of the
  * frame, so every worker stays row-aligned and the x mod 4 lanes of sampling0
  * survive whatever [workers] turns out to be. `debug.cxo.batch` overrides the
- * result for a device A/B without a rebuild. */
-private fun batchRowsFor(width: Int, workers: Int): Int =
+ * result for a device A/B without a rebuild.
+ *
+ * The pixel ceiling divides by the frame width, so for a wide sensor it lands
+ * between two strips (55 for 9504 px) unless the result is rounded down to a
+ * whole number of [WRITER_ROWS]. The rounding covers the override too. Left
+ * unrounded, 55 rows made every full-size export from such a sensor fail on an
+ * eight-core device: the strip for rows 48..55 was read past the packed pixels. */
+internal fun batchRowsFor(width: Int, workers: Int): Int =
     DebugFlags.integer("debug.cxo.batch", maxOf(BATCH_ROWS_FLOOR, ROWS_PER_WORKER * workers), 4..128)
-        .coerceAtMost((BATCH_PIXELS / width).coerceAtLeast(4))
+        .coerceAtMost((BATCH_PIXELS / width).coerceAtLeast(WRITER_ROWS))
+        .coerceAtLeast(WRITER_ROWS) / WRITER_ROWS * WRITER_ROWS
 
 /** Slices per worker for the row pipeline. Managed code cannot pin a thread to
  * a prime core, so the only available lever is granularity: with twice as many
@@ -104,7 +121,8 @@ class PhotoProcessor(context: Context,
     private val heifStoreDelegate = lazy { HeifJpegStore(this.context) }
     private val heifStore by heifStoreDelegate
     private val rawPipeline by lazy { RawRenderPipeline(this.context) }
-    private val preview16 by lazy { RawPreview16Cache(this.context) }
+    private val preview16Delegate = lazy { RawPreview16Cache(this.context) }
+    private val preview16 by preview16Delegate
     /** Set when a preview came from a RAW fallback tier; the editor surfaces it
      * once per load (toast), because the status line is immediately reused. */
     @Volatile var rawFallbackNotice: String? = null
@@ -117,7 +135,7 @@ class PhotoProcessor(context: Context,
     fun isUnusableRaw(failure: Throwable): Boolean {
         val message = failure.message ?: return false
         return listOf("缺少机身标定", "Linear or monochrome DNG", "Linear (non-Bayer) DNG",
-            "RAW exceeds supported Bayer", "Apple ProRAW exceeds the 64MP",
+            "RAW exceeds supported Bayer", "Apple ProRAW exceeds the",
             "JPEG XL Apple ProRAW", "Unsupported developed RAW format",
             "Unsupported file format or not RAW", "FlashRaw decode failed").any(message::contains)
     }
@@ -1188,28 +1206,59 @@ class PhotoProcessor(context: Context,
         }
     }
 
+    /** True when the source and the destination are the same physical file. The
+     *  URI comparison misses that: on Android 13 the photo picker and the
+     *  create-document dialog return different URIs for the user's own original,
+     *  and the export truncates its output before it has read a single row.
+     *  Identity comes from the open descriptors rather than from paths or
+     *  document ids, which depend on the provider. The device is left out on
+     *  purpose: one file shows a FUSE device through a documents provider and
+     *  the lower filesystem's through MediaStore, while inode, size and
+     *  modification time are the file's own. Also consulted by the caller's
+     *  failure path, which must not delete the refused destination either. */
+    internal fun overwritesSource(source: Uri, output: Uri): Boolean = try {
+        resolver.openFileDescriptor(output, "r")?.use { target ->
+            val t = Os.fstat(target.fileDescriptor)
+            // A fresh document is empty; that alone rules the source out, and
+            // spares a cloud source an open that would start a download.
+            OsConstants.S_ISREG(t.st_mode) && t.st_size > 0 &&
+                resolver.openFileDescriptor(source, "r")?.use { origin ->
+                    val s = Os.fstat(origin.fileDescriptor)
+                    OsConstants.S_ISREG(s.st_mode) && s.st_ino == t.st_ino && s.st_size == t.st_size &&
+                        s.st_mtim.tv_sec == t.st_mtim.tv_sec && s.st_mtim.tv_nsec == t.st_mtim.tv_nsec
+                } == true
+        } == true
+    } catch (_: Exception) { false }
+
     fun export(sourceUri: Uri, film: FilmChoice, outputUri: Uri,
                progress: (Int) -> Unit, cancelled: () -> Boolean, intensity: Int = 100,
-               grain: PhotoGrainLayer? = null, post: PostEditingSettings = PostEditingSettings(), settings: ExportSettings = ExportSettings()): ExportResult {
-        require(sourceUri != outputUri) { "请选择新的保存位置，以保留原照片" }
+               grain: PhotoGrainLayer? = null, post: PostEditingSettings = PostEditingSettings(), settings: ExportSettings = ExportSettings()): ExportResult =
+        exportInternal(sourceUri, film, outputUri, progress, cancelled, intensity, grain, post, settings,
+            ExportExif.read(context, sourceUri))
+
+    private fun exportInternal(sourceUri: Uri, film: FilmChoice, outputUri: Uri,
+               progress: (Int) -> Unit, cancelled: () -> Boolean, intensity: Int,
+               grain: PhotoGrainLayer?, post: PostEditingSettings, settings: ExportSettings,
+               attributes: Map<String, String>): ExportResult {
+        require(sourceUri != outputUri && !overwritesSource(sourceUri, outputUri)) { "请选择新的保存位置，以保留原照片" }
         require(intensity in 0..200) { "强度必须在 0 到 200 之间" }
         val start = SystemClock.elapsedRealtime()
         var decoded: Bitmap? = null; var rendered: Bitmap? = null
         try {
             checkCancelled(cancelled); progress(0)
             heifStore.normalize(sourceUri, cancelled)?.let { normalized ->
-                val result = export(normalized, film, outputUri, progress, cancelled, intensity, grain, post, settings)
+                val result = exportInternal(normalized, film, outputUri, progress, cancelled, intensity, grain, post, settings, attributes)
                 return result.copy(elapsedMillis = SystemClock.elapsedRealtime() - start)
             }
             try {
                 rawStore.openAppleProRaw(sourceUri, cancelled)?.use { source ->
                     return exportRgb16Rows(source.width, source.height, source.orientation,
                         source::readRows, dngTransform(source, film, intensity, cancelled, post.development), "Apple-ProRAW", film, outputUri,
-                        progress, cancelled, grain, start, post, settings)
+                        progress, cancelled, grain, start, post, settings, attributes)
                 }
                 rawStore.openCameraIfRaw(sourceUri, cancelled)?.use { source ->
                     rawPipeline.requireSupported(source, if (intensity == 0) null else film)
-                    return exportRawCamera(source, film, outputUri, progress, cancelled, intensity, grain, start, post, settings)
+                    return exportRawCamera(source, film, outputUri, progress, cancelled, intensity, grain, start, post, settings, attributes)
                 }
             } catch (failure: Throwable) {
                 if (failure is CancellationException || cancelled() || !isUnusableRaw(failure)) throw failure
@@ -1220,12 +1269,12 @@ class PhotoProcessor(context: Context,
                 if (srgb != null) srgb.use { source ->
                     return exportRgb16Rows(source.width, source.height, source.orientation,
                         source::readRows, developedRgbTransform(film, intensity, post.development),
-                        "RAW-srgb", film, outputUri, progress, cancelled, grain, start, post, settings)
+                        "RAW-srgb", film, outputUri, progress, cancelled, grain, start, post, settings, attributes)
                 }
                 // Tier 2: not decodable at all — export the embedded preview
                 // through the ordinary JPEG path.
                 return exportRawEmbeddedPreview(sourceUri, film, outputUri, progress, cancelled,
-                    intensity, grain, post, settings, start)
+                    intensity, grain, post, settings, start, attributes)
             }
             // JPEG/PNG can be decoded in bounded strips and encoded MCU-by-MCU.
             // Preserve EXIF orientation in the output rather than repeatedly
@@ -1297,6 +1346,7 @@ class PhotoProcessor(context: Context,
                         }
                     } ?: throw IOException("无法写入所选位置")
                 }
+                ExportExif.apply(context, outputUri, attributes, source.orientation)
                 val streamingNanos = System.nanoTime()-streamingStart
                 DiagTrace.log("CXOPerf", "${film.token} ${width}x${source.height} " +
                     "readMs=${readNanos/1_000_000} packMs=${packNanos/1_000_000} " +
@@ -1326,6 +1376,7 @@ class PhotoProcessor(context: Context,
                 }
                 stream.flush()
             } ?: throw IOException("无法写入所选位置")
+            ExportExif.apply(context, outputUri, attributes, 1)
             checkCancelled(cancelled); progress(100)
             val dimensions = settings.dimensions(processed.width,processed.height)
             return ExportResult(dimensions.first,dimensions.second,SystemClock.elapsedRealtime()-start,photo.resized)
@@ -1401,7 +1452,8 @@ class PhotoProcessor(context: Context,
     /** Prepare one immutable RAW plan and give each row worker private scratch. */
     private fun exportRawCamera(source: RawCameraLinear16Photo, film: FilmChoice, outputUri: Uri,
                                 progress: (Int) -> Unit, cancelled: () -> Boolean, intensity: Int,
-                                grain: PhotoGrainLayer?, start: Long, post: PostEditingSettings, settings: ExportSettings): ExportResult {
+                                grain: PhotoGrainLayer?, start: Long, post: PostEditingSettings, settings: ExportSettings,
+                                attributes: Map<String, String>): ExportResult {
         val apply = rawPipeline.prepareRows(source, film, intensity, post.development, cancelled)
         val scratch = ThreadLocal<RawExportScratch>()
         return exportRgb16Rows(source.width, source.height, source.orientation, source::readRows,
@@ -1413,7 +1465,7 @@ class PhotoProcessor(context: Context,
                 val encoded = local.encoded
                 for (i in output.indices) output[i] = Q15_TO_FLOAT[encoded[i].toInt().coerceIn(0, 32767)]
                 RawStageProbe.convert.add(System.nanoTime() - convertStart)
-            }, "RAW-camera", film, outputUri, progress, cancelled, grain, start, post, settings)
+            }, "RAW-camera", film, outputUri, progress, cancelled, grain, start, post, settings, attributes)
     }
 
     /** Tier 2 RAW export: stage the embedded JPEG into a cache file tagged with
@@ -1423,7 +1475,8 @@ class PhotoProcessor(context: Context,
     private fun exportRawEmbeddedPreview(sourceUri: Uri, film: FilmChoice, outputUri: Uri,
                                          progress: (Int) -> Unit, cancelled: () -> Boolean,
                                          intensity: Int, grain: PhotoGrainLayer?, post: PostEditingSettings,
-                                         settings: ExportSettings, start: Long): ExportResult {
+                                         settings: ExportSettings, start: Long,
+                                         attributes: Map<String, String>): ExportResult {
         val (flip, jpeg) = rawStore.openEmbeddedJpeg(sourceUri, cancelled)
             ?: throw IOException("该 RAW 没有内嵌 JPEG 预览，无法导出")
         val temp = File(context.cacheDir, "raw-embedded-${UUID.randomUUID()}.jpg")
@@ -1436,8 +1489,8 @@ class PhotoProcessor(context: Context,
                     saveAttributes()
                 }
             }
-            return export(Uri.fromFile(temp), film, outputUri, progress, cancelled,
-                intensity, grain, post, settings)
+            return exportInternal(Uri.fromFile(temp), film, outputUri, progress, cancelled,
+                intensity, grain, post, settings, attributes)
                 .copy(elapsedMillis = SystemClock.elapsedRealtime() - start)
         } finally {
             temp.delete()
@@ -1450,7 +1503,8 @@ class PhotoProcessor(context: Context,
                                apply: (ShortArray, FloatArray, Int, Int) -> Unit, route: String,
                                film: FilmChoice, outputUri: Uri, progress: (Int) -> Unit,
                                cancelled: () -> Boolean, grain: PhotoGrainLayer?, start: Long,
-                               post: PostEditingSettings, settings: ExportSettings): ExportResult {
+                               post: PostEditingSettings, settings: ExportSettings,
+                               attributes: Map<String, String>): ExportResult {
         grain?.requireSource(width, height, orientation)
         var readNanos = 0L; var computeNanos = 0L; var packNanos = 0L
         val grainNanos = java.util.concurrent.atomic.LongAdder()
@@ -1488,7 +1542,8 @@ class PhotoProcessor(context: Context,
                 ExportImageWriter.write(stream, width, height, orientation, settings,
                     nativeJpegEnabled = useNativeJpeg, cancelled = cancelled) { top, count, argb ->
                     checkCancelled(cancelled)
-                    if (batchTop < 0 || top >= batchTop + batchRows) {
+                    // A strip that would cross the batch end starts the next batch.
+                    if (batchTop < 0 || top + count > batchTop + batchRows) {
                         batchTop = top
                         val rows = minOf(batchRows, height - top)
                         val size = width * rows * 3
@@ -1519,6 +1574,7 @@ class PhotoProcessor(context: Context,
                 }
             } ?: throw IOException("无法写入所选位置")
         }
+        ExportExif.apply(context, outputUri, attributes, orientation)
         checkCancelled(cancelled); progress(100)
         val streamNanos = System.nanoTime() - streamStart
         val w = exportWorkers.coerceAtLeast(1)
@@ -1588,5 +1644,6 @@ class PhotoProcessor(context: Context,
     override fun close() {
         if (heifStoreDelegate.isInitialized()) heifStore.close()
         if (rawStoreDelegate.isInitialized()) rawStore.close()
+        if (preview16Delegate.isInitialized()) preview16.close()
     }
 }

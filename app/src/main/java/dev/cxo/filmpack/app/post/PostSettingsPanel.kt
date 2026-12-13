@@ -373,11 +373,12 @@ class PostSettingsPanel internal constructor(
                     }
                 })
             }
-            // Tap the value to quickly reset this single slider to its default
+            // Tap the value to quickly reset this single slider to its default.
+            // The setter reports through onProgressChanged, which renders once;
+            // a second onChange here rendered the same settings a second time.
             valueView.setOnClickListener {
                 if (this@PostSettingsPanel.isEnabled && bar.progress != defaultValue - minimum) {
                     bar.progress = defaultValue - minimum
-                    onChange(current(), false)
                 }
             }
             body.addView(headerRow, LayoutParams(-1, -2))

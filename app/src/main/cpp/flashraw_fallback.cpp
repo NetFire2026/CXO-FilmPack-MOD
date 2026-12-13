@@ -8,6 +8,7 @@
 #include <libraw/libraw.h>
 
 #include "raw_fallback.h"
+#include "raw_limits.h"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -76,10 +77,18 @@ std::string jsonSafe(const char *input) {
 // recycle_datastream() frees a datastream the rejected open already released,
 // and the double free surfaces as SIGSEGV (SEGV_ACCERR, read) inside ~LibRaw.
 // A rejected file (e.g. a three-channel linear DNG) reaches that path with
-// probability 1, so a handle that did not complete its work is abandoned
-// instead of closed. The leak is one handle per rejected file per process,
-// which is bounded and far cheaper than a crash in the zoom path.
+// probability 1, so a handle whose open was refused is abandoned instead of
+// closed. The leak is one handle per rejected file per process, which is
+// bounded and far cheaper than a crash in the zoom path.
 void abandon(LibRaw *raw) { (void)raw; }
+
+// Past a successful unpack the handle owns the decoded sensor data, and
+// abandoning it would leak that on every retry: a develop error, a cache that
+// cannot be created, an unusable white balance. From there on it is closed like
+// a successful one. open_file was accepted, so there is no released datastream
+// to free twice, and libraw_close drops the handle's own buffers exactly once.
+// A null pointer is a handle openAndUnpack() abandoned before returning.
+void discard(LibRaw *raw) { if (raw) delete raw; }
 
 struct Gate {
     int width = 0;
@@ -105,7 +114,12 @@ LibRaw *openAndUnpack(const char *in, const Cb &cb, Gate &gate) {
         const auto sizes = raw->imgdata.sizes;
         if (!raw->imgdata.idata.filters)
             throw std::runtime_error("Linear or monochrome DNG is outside the Bayer decoder's support");
-        if (uint64_t(sizes.width) * sizes.height > 64'000'000ULL)
+        // Mirrors requireFallbackEligible() in raw_bridge.cpp, so a frame above
+        // the compat admission limit is never handed to the compat library.
+        // Deliberately not the LP64 frame ceiling: what that library does with
+        // a larger frame is unverified, and a rejection inside it is the path
+        // abandon() exists for.
+        if (uint64_t(sizes.width) * sizes.height > cxo_raw::kCompatMaxPixels)
             throw std::runtime_error("RAW exceeds supported Bayer/64MP range");
         constexpr int orientationFromFlip[8] = {1, 2, 4, 3, 5, 8, 6, 7};
         gate.width = sizes.width;
@@ -231,7 +245,7 @@ Outcome decodeSrgb(const char *in, const char *out, int (*progress)(void *), voi
         check(raw->dcraw_process(), "RAW develop");
         int w = 0, h = 0, colors = 0, bps = 0;
         raw->get_mem_image_format(&w, &h, &colors, &bps);
-        if (w <= 0 || h <= 0 || colors != 3 || bps != 16 || uint64_t(w) * h > 64'000'000ULL)
+        if (w <= 0 || h <= 0 || colors != 3 || bps != 16 || uint64_t(w) * h > cxo_raw::kCompatMaxPixels)
             throw std::runtime_error("Unsupported developed RAW format");
         std::vector<uint16_t> frame(size_t(w) * h * 3);
         check(raw->copy_mem_image(frame.data(), w * 6, 0), "RAW RGB conversion");
@@ -248,18 +262,18 @@ Outcome decodeSrgb(const char *in, const char *out, int (*progress)(void *), voi
         delete raw;
         return Outcome::Decoded;
     } catch (const Cancelled &) {
-        abandon(raw);
+        discard(raw);
         ::unlink(out);
         return Outcome::Cancelled;
     } catch (const std::exception &) {
         // Any failure (unsupported format, gate, develop error) means the
         // fallback cannot produce output; raw_bridge.cpp rethrows the original
         // LibRaw diagnostic. Cancellation stays distinct.
-        abandon(raw);
+        discard(raw);
         ::unlink(out);
         return Outcome::Unsupported;
     } catch (...) {
-        abandon(raw);
+        discard(raw);
         ::unlink(out);
         return Outcome::Failed;
     }
@@ -277,7 +291,7 @@ Outcome decodeCamera(const char *in, const char *out, int (*progress)(void *), v
         check(raw->dcraw_process(), "RAW develop");
         int w = 0, h = 0, colors = 0, bps = 0;
         raw->get_mem_image_format(&w, &h, &colors, &bps);
-        if (w <= 0 || h <= 0 || colors != 3 || bps != 16 || uint64_t(w) * h > 64'000'000ULL)
+        if (w <= 0 || h <= 0 || colors != 3 || bps != 16 || uint64_t(w) * h > cxo_raw::kCompatMaxPixels)
             throw std::runtime_error("Unsupported developed RAW format");
         std::vector<uint16_t> frame(size_t(w) * h * 3);
         check(raw->copy_mem_image(frame.data(), w * 6, 0), "RAW camera RGB conversion");
@@ -288,18 +302,18 @@ Outcome decodeCamera(const char *in, const char *out, int (*progress)(void *), v
         delete raw;
         return Outcome::Decoded;
     } catch (const Cancelled &) {
-        abandon(raw);
+        discard(raw);
         ::unlink(out);
         return Outcome::Cancelled;
     } catch (const std::exception &) {
         // Any failure (unsupported format, gate, develop error) means the
         // fallback cannot produce output; raw_bridge.cpp rethrows the original
         // LibRaw diagnostic. Cancellation stays distinct.
-        abandon(raw);
+        discard(raw);
         ::unlink(out);
         return Outcome::Unsupported;
     } catch (...) {
-        abandon(raw);
+        discard(raw);
         ::unlink(out);
         return Outcome::Failed;
     }
@@ -307,10 +321,18 @@ Outcome decodeCamera(const char *in, const char *out, int (*progress)(void *), v
 
 bool probe(const char *in, int (*progress)(void *), void *progressData) {
     Cb cb{progress, progressData};
-    LibRaw raw;
-    raw.imgdata.rawparams.max_raw_memory_mb = 768;
-    raw.set_progress_handler(trampoline, &cb);
-    return raw.open_file(in) == LIBRAW_SUCCESS;
+    // Heap-allocated for the same reason as openAndUnpack(): a rejected open
+    // must not run ~LibRaw. Nothing is decoded here, so an abandoned handle is
+    // small, and an accepted one is closed like any other opened handle.
+    auto raw = new LibRaw;
+    raw->imgdata.rawparams.max_raw_memory_mb = 768;
+    raw->set_progress_handler(trampoline, &cb);
+    if (raw->open_file(in) != LIBRAW_SUCCESS) {
+        abandon(raw);
+        return false;
+    }
+    discard(raw);
+    return true;
 }
 
 }  // namespace cxo_fallback

@@ -3,6 +3,7 @@ package dev.cxo.filmpack.app.post
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.Log
 import org.json.JSONArray
 import dev.cxo.filmpack.core.NativeEdgeBlend
 import dev.cxo.filmpack.core.NativeEdgePlacement
@@ -29,8 +30,10 @@ object EdgeDefects {
     fun prepare(context:Context,settings:EdgeDefectSettings,width:Int,height:Int,orientation:Int=1):Renderer? {
         require(width>0 && height>0)
         if(settings.id.isEmpty() || settings.intensity<=0)return null
+        // An id this build does not ship is skipped: it must not fail the whole
+        // preview or export. Loading a recipe switches such an effect off.
         val choice=catalog(context).firstOrNull {it.id==settings.id}
-            ?: throw IllegalArgumentException("Unknown edge defect: ${settings.id}")
+            ?: return null.also { Log.w("CXOPerf","EDGE unknown id=${settings.id}") }
         // Keep decoding bounded regardless of photograph dimensions; original
         // texture files stay intact in assets. Both preview/export use same map.
         val bounds=BitmapFactory.Options().apply {inJustDecodeBounds=true}

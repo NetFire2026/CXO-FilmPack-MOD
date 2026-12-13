@@ -69,6 +69,19 @@ internal class LibraryPhotoTile(context: Context) : FrameLayout(context) {
     private val borderFrame = View(context).apply {
         visibility = GONE
     }
+    // Built once and re-bound, not rebuilt: every selection change rebinds the
+    // whole grid, and each bind used to make three new drawables per tile.
+    private val checkedCircle by lazy { EditorPalette.rounded(EditorPalette.accent, dp(12).toFloat()) }
+    private val uncheckedCircle by lazy {
+        EditorPalette.rounded(0x66000000, dp(12).toFloat(), 0xCCF2E6D4.toInt()).apply {
+            setStroke(dp(1), 0xCCF2E6D4.toInt())
+        }
+    }
+    private val selectionBorder by lazy {
+        EditorPalette.rounded(Color.TRANSPARENT, dp(10).toFloat(), EditorPalette.accent).apply {
+            setStroke(dp(2), EditorPalette.accent)
+        }
+    }
 
     init {
         background = EditorPalette.rounded(0xFF1A1410.toInt(), dp(10).toFloat())
@@ -128,17 +141,13 @@ internal class LibraryPhotoTile(context: Context) : FrameLayout(context) {
             if (selected) {
                 checkCircle.text = "✓"
                 checkCircle.setTextColor(EditorPalette.background)
-                checkCircle.background = EditorPalette.rounded(EditorPalette.accent, dp(12).toFloat())
+                checkCircle.background = checkedCircle
                 selectionOverlay.visibility = VISIBLE
-                borderFrame.background = EditorPalette.rounded(Color.TRANSPARENT, dp(10).toFloat(), EditorPalette.accent).apply {
-                    setStroke(dp(2), EditorPalette.accent)
-                }
+                borderFrame.background = selectionBorder
                 borderFrame.visibility = VISIBLE
             } else {
                 checkCircle.text = ""
-                checkCircle.background = EditorPalette.rounded(0x66000000, dp(12).toFloat(), 0xCCF2E6D4.toInt()).apply {
-                    setStroke(dp(1), 0xCCF2E6D4.toInt())
-                }
+                checkCircle.background = uncheckedCircle
                 selectionOverlay.visibility = GONE
                 borderFrame.visibility = GONE
             }

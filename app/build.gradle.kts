@@ -155,8 +155,8 @@ android {
         applicationId = "dev.cxo.filmpack.mod"
         minSdk = 26
         targetSdk = 37
-        versionCode = 35
-        versionName = "1.1.0"
+        versionCode = 36
+        versionName = "1.2.0"
         ndk { abiFilters += listOf("arm64-v8a","armeabi-v7a","x86","x86_64") }
         externalNativeBuild { cmake { arguments += "-DANDROID_STL=c++_static" } }
         testInstrumentationRunner = "android.test.InstrumentationTestRunner"
@@ -213,8 +213,8 @@ android {
 androidComponents.onVariants { variant ->
     if (variant.buildType == "stable" || variant.buildType == "perf") {
         variant.outputs.forEach { output ->
-            output.versionCode.set(35)
-            output.versionName.set("1.1.0")
+            output.versionCode.set(36)
+            output.versionName.set("1.2.0")
         }
     }
     variant.sources.assets?.addGeneratedSourceDirectory(stageProductFilmAssets) { it.assetsDirectory }

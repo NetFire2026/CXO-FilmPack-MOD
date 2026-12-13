@@ -263,9 +263,12 @@ class CatalogGlassButton(context: Context, environment: CatalogGlassEnvironment,
                     surfaceColor = if (accent) Color.Unspecified else Color(EditorPalette.accent).copy(alpha = .055f)
                 ) {
                     iconKind?.let { kind ->
+                        // Kept across redraws: the button animates while pressed,
+                        // and an icon built per frame is a Drawable and a Paint each time.
+                        val iconColor = if (accent) EditorPalette.background else foreground
+                        val icon = remember(kind, iconColor) { EditorIcon(kind, iconColor) }
                         androidx.compose.foundation.Canvas(Modifier.size(18.dp)) {
                             drawIntoCanvas { canvas ->
-                                val icon = EditorIcon(kind, if (accent) EditorPalette.background else foreground)
                                 icon.setBounds(0, 0, size.width.toInt(), size.height.toInt())
                                 icon.draw(canvas.nativeCanvas)
                             }

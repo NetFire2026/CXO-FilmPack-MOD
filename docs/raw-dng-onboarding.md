@@ -22,17 +22,20 @@ RAW 能被打开需要同时满足四个条件，任何一条不满足都会失�
 
 ### 1.1 C 层入口只接受 Bayer CFA
 
-`app/src/main/cpp/raw_bridge.cpp:95` 与 `:167`：
+`app/src/main/cpp/raw_bridge.cpp` 的两个 vendored LibRaw 解码函数各自检查：
 
 ```cpp
-if (!raw.imgdata.idata.filters || uint64_t(sizes.width)*sizes.height>60'000'000ULL)
-    throw std::runtime_error("RAW exceeds supported Bayer/60MP range");
+if (!raw.imgdata.idata.filters)
+    throw std::runtime_error("Linear or monochrome DNG is outside the Bayer decoder's support");
+if (uint64_t(sizes.width)*sizes.height>cxo_raw::kMaxFramePixels)
+    throw std::runtime_error(frameRangeError());
 ```
 
 - `idata.filters == 0` 表示解出来的是三通道数据，即 **Linear DNG**（多数 Pixel HDR+、Apple ProRAW）。这条路径在这里就被拒绝。
-- 顺带还有一个 60MP 上限，超出同样落到这条错误。
+- 像素上限取自 `raw_limits.h` 的 `kMaxFramePixels`：64 位构建 200MP，32 位构建 64MP，超出报 `RAW exceeds supported Bayer/<上限>MP range`。上限的存在是为了解码缓冲（`dcraw_process` 每像素 8 字节），不是解码器能力。
+- FlashRaw 兼容库那条路径仍按 64MP 预筛（`kCompatMaxPixels`），更大的画面不进兼容库，直接交给 vendored LibRaw。
 
-`:113` / `:185` 另有一层输出约束：必须有 3 通道、16 bit、像素数不超过 60MP。
+解码完成后另有一层输出约束：必须有 3 通道、16 bit，像素数不超过同一上限。Kotlin 侧的 RGB16 缓存预算（`RawSrgb16Photo.kt` 的 `MAX_RGB_BYTES`）必须覆盖同一像素数，每像素 6 字节。
 
 ### 1.2 Linear DNG 有独立入口，但只认 Apple
 
@@ -429,7 +432,7 @@ python tools/fit-luma-curve.py --source cxo.jpg --target ref.jpg \
 | --- | --- | --- |
 | `暂不支持这台相机的 RAW：Google` | 型号没条目，或资产没进白名单 | 跑生成脚本 `--install`，核对 `build.gradle.kts` 的 `include` |
 | 刚加一个机型，**所有**机型都不支持了 | `bodyId` / `id` / 别名跨两个 catalog 重复，`require` 抛错 | `grep bodyId` 两个 catalog，重新分配唯一值 |
-| 导入报 `RAW exceeds supported Bayer/60MP range` | Linear DNG 或超过 60MP | 见第 7 节 |
+| 导入报 `RAW exceeds supported Bayer/<N>MP range` | Linear DNG，或像素数超过本构建的上限（64 位 200MP，32 位 64MP） | 见第 7 节 |
 | 颜色偏洋红/粉 | fidelity 由 DNG ColorMatrix 反推 | 换回 DxO 通用矩阵均值 |
 | 色温判断明显反了（暖光当成冷光） | WB 网格温度轴方向错 | 用参考网格模板 + as-shot 锚定 |
 | 无滤镜正常，加滤镜变暗 | lift 只挂在原图分支 | 给胶片分支加 `filmLift` |

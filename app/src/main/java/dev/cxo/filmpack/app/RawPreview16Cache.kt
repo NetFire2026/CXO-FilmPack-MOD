@@ -11,6 +11,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
@@ -40,11 +41,22 @@ import kotlin.math.sqrt
  */
 internal class RawPreview16Cache(context: Context) {
     private val resolver = context.applicationContext.contentResolver
-    private val root = File(context.applicationContext.cacheDir, DIRECTORY)
+    // One directory per install: a grid is only a 1:1 render for the law that
+    // built it, so another build's entries are never read.
+    private val root = File(context.applicationContext.cacheDir, "$DIRECTORY-${DecoderGeneration.read(context)}")
     private val writer = Executors.newSingleThreadExecutor { task ->
         Thread(task, "cxo-raw-preview16").apply { isDaemon = true }
     }
     private val building = ConcurrentHashMap.newKeySet<String>()
+
+    init {
+        // A new install orphans the previous directory; drop it once in the
+        // background instead of letting up to MAX_BYTES of stale cache linger.
+        writer.execute { DecoderGeneration.retireOthers(context.applicationContext.cacheDir, DIRECTORY_PREFIX, root) }
+    }
+
+    /** Queued builds still land; the thread ends after the last of them. */
+    fun close() = writer.shutdown()
 
     /** Null on a miss, or when this build is disabled for an A/B run. */
     fun open(uri: Uri): RawCameraLinear16Photo? {
@@ -85,14 +97,20 @@ internal class RawPreview16Cache(context: Context) {
         if (!building.add(key)) return
         val sourceFile = source.cacheFile
         val metadata = JSONObject(source.metadata.toString())
-        writer.execute {
-            try {
-                build(key, sourceFile, metadata)
-            } catch (failure: Throwable) {
-                Log.w(TAG, "rawPreview16=store-failed ${failure.message}")
-            } finally {
-                building.remove(key)
+        try {
+            writer.execute {
+                try {
+                    build(key, sourceFile, metadata)
+                } catch (failure: Throwable) {
+                    Log.w(TAG, "rawPreview16=store-failed ${failure.message}")
+                } finally {
+                    building.remove(key)
+                }
             }
+        } catch (closed: RejectedExecutionException) {
+            // The owner is gone; the caller still got its decode.
+            building.remove(key)
+            Log.w(TAG, "rawPreview16=store-skipped reason=closed")
         }
     }
 
@@ -187,6 +205,8 @@ internal class RawPreview16Cache(context: Context) {
 
     private companion object {
         const val TAG = "CXOPerf"
+        /** Directories are named `<prefix>-<schema>-<DecoderGeneration>`. */
+        const val DIRECTORY_PREFIX = "raw-preview16"
         const val DIRECTORY = "raw-preview16-v1"
         const val SCHEMA = "raw-preview16-v1"
         /** The preview decode bounds; the grid must match them exactly or the

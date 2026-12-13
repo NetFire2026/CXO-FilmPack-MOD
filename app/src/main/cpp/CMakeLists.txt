@@ -1,6 +1,16 @@
 cmake_minimum_required(VERSION 3.22.1)
 project(cxo_acceleration LANGUAGES C CXX)
 
+# Every shared library here is reached only through its JNI entry points, and
+# JNIEXPORT keeps those visible. Everything else stays local, including the
+# copy of libc++ and the third-party code statically linked into each library:
+# under c++_static the process-wide symbol table would otherwise let one
+# library's copy answer another's lookup.
+function(cxo_hide_symbols target)
+    target_compile_options(${target} PRIVATE -fvisibility=hidden -fvisibility-inlines-hidden)
+    target_link_options(${target} PRIVATE -Wl,--exclude-libs,ALL)
+endfunction()
+
 # RAW is independent of the optional ARM64-only RGB entry accelerator.
 set(RAW_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/libraw")
 file(GLOB_RECURSE RAW_SOURCES CONFIGURE_DEPENDS "${RAW_SOURCE}/src/*.cpp")
@@ -85,6 +95,7 @@ target_link_libraries(cxo_flashraw_fallback PUBLIC cxo_flashraw)
 add_library(cxo_raw SHARED raw_bridge.cpp apple_proraw_bridge.cpp)
 target_compile_features(cxo_raw PRIVATE cxx_std_17)
 target_compile_options(cxo_raw PRIVATE -O3 -Wall -Wextra -Werror)
+cxo_hide_symbols(cxo_raw)
 target_link_options(cxo_raw PRIVATE -Wl,-z,max-page-size=16384)
 target_link_libraries(cxo_raw PRIVATE cxo_raw_vendor cxo_dng_sdk cxo_flashraw_fallback jxl jxl_threads)
 
@@ -95,11 +106,10 @@ if(NOT ANDROID_ABI STREQUAL "arm64-v8a")
     add_library(cxo_jpeg SHARED unsupported.cpp)
     add_library(cxo_pack SHARED unsupported.cpp)
     add_library(cxo_rawhsv SHARED unsupported.cpp)
-    target_link_options(cxo_pack PRIVATE -Wl,-z,max-page-size=16384)
-    target_link_options(cxo_film PRIVATE -Wl,-z,max-page-size=16384)
-    target_link_options(cxo_entry PRIVATE -Wl,-z,max-page-size=16384)
-    target_link_options(cxo_jpeg PRIVATE -Wl,-z,max-page-size=16384)
-    target_link_options(cxo_rawhsv PRIVATE -Wl,-z,max-page-size=16384)
+    foreach(_cxo_target cxo_pack cxo_film cxo_entry cxo_jpeg cxo_rawhsv)
+        cxo_hide_symbols(${_cxo_target})
+        target_link_options(${_cxo_target} PRIVATE -Wl,-z,max-page-size=16384)
+    endforeach()
     return()
 endif()
 
@@ -109,12 +119,14 @@ target_compile_features(cxo_film PRIVATE cxx_std_17)
 # the Kotlin gold reference. The scalar port uses no FMA and FE_TONEAREST.
 target_include_directories(cxo_film PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_options(cxo_film PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off -frounding-math)
+cxo_hide_symbols(cxo_film)
 target_link_options(cxo_film PRIVATE -Wl,-z,max-page-size=16384)
 target_link_libraries(cxo_film PRIVATE m)
 
 add_library(cxo_pack SHARED pack.cpp)
 target_compile_features(cxo_pack PRIVATE cxx_std_17)
 target_compile_options(cxo_pack PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off)
+cxo_hide_symbols(cxo_pack)
 target_link_options(cxo_pack PRIVATE -Wl,-z,max-page-size=16384)
 
 # Exact RAW HSV film kernel. Same rounding discipline as cxo_film: no FMA, no
@@ -123,6 +135,7 @@ add_library(cxo_rawhsv SHARED raw_hsv.cpp)
 target_compile_features(cxo_rawhsv PRIVATE cxx_std_17)
 target_include_directories(cxo_rawhsv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_options(cxo_rawhsv PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off -frounding-math -fno-math-errno)
+cxo_hide_symbols(cxo_rawhsv)
 target_link_options(cxo_rawhsv PRIVATE -Wl,-z,max-page-size=16384)
 target_link_libraries(cxo_rawhsv PRIVATE m)
 
@@ -130,6 +143,7 @@ add_library(cxo_entry SHARED entry.cpp)
 target_compile_features(cxo_entry PRIVATE cxx_std_17)
 # Preserve all binary32 rounding points except the explicitly recovered FMA.
 target_compile_options(cxo_entry PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off -frounding-math)
+cxo_hide_symbols(cxo_entry)
 target_link_options(cxo_entry PRIVATE -Wl,-z,max-page-size=16384)
 target_link_libraries(cxo_entry PRIVATE m)
 
@@ -164,5 +178,6 @@ add_dependencies(cxo_jpeg cxo_jpeg_vendor)
 target_compile_features(cxo_jpeg PRIVATE cxx_std_17)
 target_include_directories(cxo_jpeg PRIVATE "${JPEG_SOURCE}/src" "${JPEG_BINARY}")
 target_compile_options(cxo_jpeg PRIVATE -O3 -Wall -Wextra -Werror)
+cxo_hide_symbols(cxo_jpeg)
 target_link_options(cxo_jpeg PRIVATE -Wl,-z,max-page-size=16384)
 target_link_libraries(cxo_jpeg PRIVATE cxo_jpeg_static)

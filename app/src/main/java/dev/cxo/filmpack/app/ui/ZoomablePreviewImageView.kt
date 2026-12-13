@@ -22,6 +22,10 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.min
 
+/** A magnified viewport in drawable fractions, for a view that replaces the
+ *  one it was read from while showing the same photograph. */
+class ZoomState(val zoom: Float, val centerX: Float, val centerY: Float)
+
 /**
  * A FIT_CENTER photograph with a 500 ms, stationary hold-to-compare gesture.
  *
@@ -48,6 +52,7 @@ class ZoomablePreviewImageView @JvmOverloads constructor(
     private var detailDrawableHeight = 0
     private var lastRequest: DetailWindow? = null
     private val detailMatrix = Matrix()
+    private val paddingMatrix = Matrix()
     private val detailPaint = Paint().apply { isAntiAlias = false; isDither = false }
     private val checkDetail = Runnable { requestDetail() }
 
@@ -70,6 +75,8 @@ class ZoomablePreviewImageView @JvmOverloads constructor(
     private var viewportHeight = 0f
     private var fitScale = 1f
     private var zoom = 1f
+    /** Applied to the next image of a different size instead of a centred fit. */
+    private var pendingZoom: ZoomState? = null
     private var imageLeft = 0f
     private var imageTop = 0f
     private var comparing = false
@@ -194,9 +201,26 @@ class ZoomablePreviewImageView @JvmOverloads constructor(
 
     /** Clear a hold and return to a centred fit; also use this on a new import. */
     fun resetZoom() {
+        pendingZoom = null
         finishGesture()
         restoreFit()
     }
+
+    /** The magnified viewport, or null at fit or without an image. */
+    fun zoomState(): ZoomState? {
+        val scale = fitScale * zoom
+        if (sourceWidth <= 0 || sourceHeight <= 0 || viewportWidth <= 0f || viewportHeight <= 0f ||
+            zoom <= MIN_ZOOM + .01f || scale <= 0f) return null
+        return ZoomState(
+            zoom,
+            ((viewportWidth * 0.5f - imageLeft) / scale / sourceWidth).coerceIn(0f, 1f),
+            ((viewportHeight * 0.5f - imageTop) / scale / sourceHeight).coerceIn(0f, 1f),
+        )
+    }
+
+    /** Carry [state], read from a view that is being replaced, into the first
+     *  image this one receives. */
+    fun restoreZoom(state: ZoomState?) { pendingZoom = state }
 
     private fun restoreFit() {
         zoom = MIN_ZOOM
@@ -294,6 +318,12 @@ class ZoomablePreviewImageView @JvmOverloads constructor(
         detailMatrix.setScale(rectWidth / bitmap.width, rectHeight / bitmap.height)
         detailMatrix.postTranslate(tile.left, tile.top)
         detailMatrix.postConcat(imageMatrix)
+        // ImageView's own draw translates the canvas by the padding before it
+        // applies imageMatrix; the tile repeats that translation. With zero
+        // padding this is the identity, as it is today.
+        paddingMatrix.setTranslate(paddingLeft.toFloat(), paddingTop.toFloat())
+        detailMatrix.preConcat(paddingMatrix)
+        detailMatrix.postConcat(imageMatrix)
         // The tile was sampled at the screen's density, so this is a 1:1 blit;
         // filtering only matters when integer rounding left it slightly larger.
         detailPaint.isFilterBitmap = rectWidth * fitScale * zoom / bitmap.width < 1.005f
@@ -323,12 +353,18 @@ class ZoomablePreviewImageView @JvmOverloads constructor(
         // Import explicitly resets zoom; resolution swaps preserve normalized center.
         val sameSource = sourceWidth > 0 && sourceHeight > 0 && nextWidth > 0 && nextHeight > 0 &&
             kotlin.math.abs(nextWidth.toDouble()/nextHeight-sourceWidth.toDouble()/sourceHeight) < .005
+        // A carried viewport is spent on the first real image, not on the empty
+        // drawable a rebuild passes through first.
+        val carried = if (!sameSource && nextWidth > 0 && nextHeight > 0) pendingZoom else null
+        if (carried != null) pendingZoom = null
         val previousScale = fitScale * zoom
         val centerX = if (sameSource && viewportWidth > 0f && previousScale > 0f)
-            (viewportWidth * 0.5f - imageLeft) / previousScale * nextWidth / sourceWidth else nextWidth * 0.5f
+            (viewportWidth * 0.5f - imageLeft) / previousScale * nextWidth / sourceWidth
+            else carried?.let { it.centerX * nextWidth } ?: nextWidth * 0.5f
         val centerY = if (sameSource && viewportHeight > 0f && previousScale > 0f)
-            (viewportHeight * 0.5f - imageTop) / previousScale * nextHeight / sourceHeight else nextHeight * 0.5f
-        if (!sameSource) zoom = MIN_ZOOM
+            (viewportHeight * 0.5f - imageTop) / previousScale * nextHeight / sourceHeight
+            else carried?.let { it.centerY * nextHeight } ?: nextHeight * 0.5f
+        zoom = if (sameSource) zoom else carried?.zoom ?: MIN_ZOOM
         // A tile is only valid for the frame it was measured against; the
         // interactive 640 px frame and the 1280 px base have different sizes.
         if (nextWidth != detailDrawableWidth || nextHeight != detailDrawableHeight) clearDetail()

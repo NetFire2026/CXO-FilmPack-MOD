@@ -35,6 +35,12 @@ internal object NativeRawBridge {
     /** Apple three-channel Linear DNG, developed with its embedded profile; null for other RAWs. */
     external fun decodeAppleProRaw(inputPath: String, outputPath: String, cancellation: RawCancellationProbe): String?
 
+    /** Indigo / DNG 1.7 advanced-config route (RGBTables, ProfileGainTableMap2, semantic
+     * masks, ProfileToneCurve). Accepts CFA Bayer and LinearRaw files whose embedded
+     * profile carries masked RGBTables or the Bonsai SDR profile name; null for other
+     * RAWs. Output cache contract matches decodeAppleProRaw (prophoto_linear_q15). */
+    external fun decodeIndigoDng(inputPath: String, outputPath: String, cancellation: RawCancellationProbe): String?
+
     /** Metadata-only RAW probe for TIFF streams whose provider lost name/MIME. */
     external fun probeRaw(inputPath: String, cancellation: RawCancellationProbe): Boolean
 
@@ -46,6 +52,12 @@ internal object NativeRawBridge {
 internal class RawCancellationProbe(private val cancelled: () -> Boolean) {
     fun isCancelled(): Boolean = cancelled() || Thread.currentThread().isInterrupted
 }
+
+/** Largest frame the native decoders admit: kMaxFramePixels in raw_limits.h,
+ * which keeps 64 MP on 32-bit builds and admits 200 MP on LP64. Every pixel
+ * becomes six bytes of RGB16 cache, so both caches below are bounded by it. */
+private const val MAX_FRAME_PIXELS = 200_000_000L
+private const val MAX_RGB_BYTES = MAX_FRAME_PIXELS * 6L
 
 /** Headerless native RGB16LE cache. The source layout is unrotated; export can stream rows. */
 internal class RawSrgb16Photo private constructor(
@@ -155,7 +167,6 @@ internal class RawSrgb16Photo private constructor(
     }
 
     companion object {
-        private const val MAX_RGB_BYTES = 400_000_000L
         private fun checkCancelled(cancelled: () -> Boolean) {
             if (cancelled() || Thread.currentThread().isInterrupted) throw CancellationException("RAW 操作已取消")
         }
@@ -167,7 +178,7 @@ internal class RawSrgb16Photo private constructor(
             val rawBps = metadata.getInt("rawBps")
             require(width in 1..65535 && height in 1..65535 && rawBps in 1..16) { "RAW native metadata unsupported" }
             val expected = width.toLong() * height * 6L
-            require(expected <= MAX_RGB_BYTES) { "RAW RGB16 cache exceeds 360MB limit" }
+            require(expected <= MAX_RGB_BYTES) { "RAW RGB16 cache exceeds the ${MAX_RGB_BYTES / 1_000_000}MB limit" }
             require(rgbFile.isFile && rgbFile.length() == expected) { "RAW RGB16 cache is incomplete" }
             val domain = metadata.optString("colorDomain", "srgb_encoded")
             require(domain == "srgb_encoded" || domain == "prophoto_linear_q15") { "Unsupported RGB16 cache domain" }
@@ -250,8 +261,6 @@ internal class RawCameraLinear16Photo private constructor(
     }
 
     companion object {
-        private const val MAX_RGB_BYTES = 400_000_000L
-
         internal fun open(rgbFile: File, metadata: JSONObject): RawCameraLinear16Photo {
             require(metadata.optString("colorDomain") == "camera_linear_rgb16") {
                 "Expected camera-linear RGB16 metadata"
@@ -343,23 +352,22 @@ internal class RawPhotoStore(context: Context) : Closeable {
         } catch (failure: Throwable) {
             clearCurrent(deleteFiles = true)
             inputFile.delete(); rgbFile.delete(); metadataFile.delete()
-            throw when (failure) {
-                is UnsatisfiedLinkError, is ExceptionInInitializerError -> IllegalStateException("RAW native decoder unavailable", failure)
-                else -> failure
-            }
+            throw unavailableDecoder(failure)
         }
     }
 
-    /** Whether the resident decode of [uri] is the Apple ProRAW (profiled linear)
-     * one. Pure in-memory read: no provider access, no staging, no decode, which
-     * is what lets the zoom path ask on every tile request without paying for a
-     * metadata pass. A miss simply means the caller must go through
-     * [openAppleProRaw] once (which decides and caches) or through the Bayer route. */
+    /** Whether the resident decode of [uri] is a profiled linear DNG (Apple ProRAW
+     * or Indigo advanced-config). Pure in-memory read: no provider access, no
+     * staging, no decode, which is what lets the zoom path ask on every tile
+     * request without paying for a metadata pass. A miss simply means the caller
+     * must go through [openAppleProRaw] once (which decides and caches) or
+     * through the Bayer route. */
     @Synchronized
     fun isAppleProRaw(uri: Uri): Boolean = !closed && uri.toString() == currentUri &&
         rgbFile.isFile && currentMetadata?.optString("colorDomain") == "prophoto_linear_q15"
 
-    /** Explicit profiled Linear DNG route, separate from camera-calibrated Bayer RAW. */
+    /** Explicit profiled DNG route (Apple ProRAW, then Indigo advanced-config),
+     * separate from camera-calibrated Bayer RAW. */
     @Synchronized
     fun openAppleProRaw(uri: Uri, cancelled: () -> Boolean = { false }): RawSrgb16Photo? {
         check(!closed) { "RAW photo store is closed" }
@@ -377,6 +385,7 @@ internal class RawPhotoStore(context: Context) : Closeable {
                 stagedUri = key
             }
             val output = NativeRawBridge.decodeAppleProRaw(inputFile.absolutePath, rgbFile.absolutePath, probe)
+                ?: NativeRawBridge.decodeIndigoDng(inputFile.absolutePath, rgbFile.absolutePath, probe)
                 ?: return null // Keep the staged source for the calibrated RAW decoder.
             checkCancelled(cancelled)
             val metadata = JSONObject(output).put("decodeId", UUID.randomUUID().toString())
@@ -384,11 +393,12 @@ internal class RawPhotoStore(context: Context) : Closeable {
             metadataFile.writeText(metadata.toString())
             inputFile.delete(); stagedUri = null
             currentUri = key; currentMetadata = metadata
-            Log.i("CXOPerf", "Apple-ProRAW decoded ${photo.width}x${photo.height} embeddedProfile=true")
+            Log.i("CXOPerf", "Profiled-DNG decoded ${photo.width}x${photo.height} " +
+                "renderer=${metadata.optString("renderer", "Adobe DNG SDK 1.7.1")}")
             return photo
         } catch (failure: Throwable) {
             clearCurrent(deleteFiles = true)
-            throw failure
+            throw unavailableDecoder(failure)
         }
     }
 
@@ -434,11 +444,17 @@ internal class RawPhotoStore(context: Context) : Closeable {
         } catch (failure: Throwable) {
             tempImage.delete(); tempSidecar.delete()
             inputFile.delete(); stagedUri = null
-            throw when (failure) {
-                is UnsatisfiedLinkError, is ExceptionInInitializerError -> IllegalStateException("RAW native decoder unavailable", failure)
-                else -> failure
-            }
+            throw unavailableDecoder(failure)
         }
+    }
+
+    /** A library that failed to load surfaces as an Error from the first call
+     * into it, and as a NoClassDefFoundError from every later one. Each route
+     * reports that as a visible condition, not a crash. */
+    private fun unavailableDecoder(failure: Throwable): Throwable = when (failure) {
+        is UnsatisfiedLinkError, is ExceptionInInitializerError, is NoClassDefFoundError ->
+            IllegalStateException("RAW native decoder unavailable", failure)
+        else -> failure
     }
 
     /** Cheap identity digest; falls back to a URI-only key when the provider
@@ -474,7 +490,7 @@ internal class RawPhotoStore(context: Context) : Closeable {
             return flip.coerceIn(0, 8) to blob.copyOfRange(4, blob.size)
         } catch (failure: Throwable) {
             clearCurrent(deleteFiles = true)
-            throw failure
+            throw unavailableDecoder(failure)
         }
     }
 
@@ -650,8 +666,10 @@ internal class RawPhotoStore(context: Context) : Closeable {
         private const val CAMERA_SCHEMA = "raw-camera-v1"
         /** Three recent frames, but never more than ~400 MB: at 24 MP one frame
          * is 144 MB, so the byte budget usually settles on two; one 64 MP
-         * frame (384 MB) still fits and evicts the rest. Aligned with the
-         * native Bayer/64MP gate and MAX_RGB_BYTES. */
+         * frame (384 MB) still fits and evicts the rest. The budget applies
+         * only while more than one frame is cached, so a medium-format frame
+         * above it (600 MB at 100 MP) is kept on its own: such a frame is
+         * bounded by MAX_RGB_BYTES, not by this pool. */
         private const val MAX_SLOTS = 3
         private const val MAX_BYTES = 400L * 1024L * 1024L
     }

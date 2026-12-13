@@ -12,12 +12,16 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <vector>
+#include <cerrno>
 
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
 #endif
 
 #include "raw_fallback.h"
+#include "raw_limits.h"
+#include "raw_banded_cache.h"
 
 namespace {
 struct Cancelled : std::exception {};
@@ -126,6 +130,12 @@ void applyNoAsShotWb(libraw_output_params_t &p) {
     for (int i = 0; i < 4; ++i) p.user_mul[i] = kNoAsShotWbMul[i];
 }
 
+// Message PhotoProcessor.isUnusableRaw matches on; it also carries the ceiling
+// of this build, which differs between 32-bit and LP64.
+std::string frameRangeError() {
+    return "RAW exceeds supported Bayer/"+std::to_string(cxo_raw::kMaxFramePixels/1'000'000)+"MP range";
+}
+
 // The established LibRaw sRGB bridge. Throws Cancelled / std::exception.
 std::string decodeLibRawSrgb(const std::string &in,const std::string &out,Probe &probe) {
     probe.check();
@@ -146,8 +156,8 @@ std::string decodeLibRawSrgb(const std::string &in,const std::string &out,Probe 
     const auto sizes=raw.imgdata.sizes;
     if (!raw.imgdata.idata.filters)
         throw std::runtime_error("Linear or monochrome DNG is outside the Bayer decoder's support");
-    if (uint64_t(sizes.width)*sizes.height>64'000'000ULL)
-        throw std::runtime_error("RAW exceeds supported Bayer/64MP range");
+    if (uint64_t(sizes.width)*sizes.height>cxo_raw::kMaxFramePixels)
+        throw std::runtime_error(frameRangeError());
     const int flip=sizes.flip;
     constexpr int orientationFromFlip[8]={1,2,4,3,5,8,6,7};
     const int orientation=flip>=0 && flip<8 ? orientationFromFlip[flip] : 1;
@@ -164,7 +174,7 @@ std::string decodeLibRawSrgb(const std::string &in,const std::string &out,Probe 
     check(raw.unpack(),"RAW unpack"); probe.check();
     check(raw.dcraw_process(),"RAW develop"); probe.check();
     int w,h,colors,bps; raw.get_mem_image_format(&w,&h,&colors,&bps);
-    if(w<=0 || h<=0 || colors!=3 || bps!=16 || uint64_t(w)*h>64'000'000ULL)
+    if(w<=0 || h<=0 || colors!=3 || bps!=16 || uint64_t(w)*h>cxo_raw::kMaxFramePixels)
         throw std::runtime_error("Unsupported developed RAW format");
     {
         Mapping cache(out.c_str(),size_t(w)*h*6);
@@ -185,7 +195,7 @@ std::string decodeLibRawSrgb(const std::string &in,const std::string &out,Probe 
 // The established LibRaw camera-linear bridge (wb_max_v2). Throws likewise.
 std::string decodeLibRawCamera(const std::string &in,const std::string &out,Probe &probe) {
     probe.check();
-    LibRaw raw;
+    BandedLibRaw raw;
     raw.set_progress_handler(progress,&probe);
     raw.imgdata.rawparams.max_raw_memory_mb=768;
     auto &p=raw.imgdata.params;
@@ -203,8 +213,8 @@ std::string decodeLibRawCamera(const std::string &in,const std::string &out,Prob
     const auto sizes=raw.imgdata.sizes;
     if (!raw.imgdata.idata.filters)
         throw std::runtime_error("Linear or monochrome DNG is outside the Bayer decoder's support");
-    if (uint64_t(sizes.width)*sizes.height>64'000'000ULL)
-        throw std::runtime_error("RAW exceeds supported Bayer/64MP range");
+    if (uint64_t(sizes.width)*sizes.height>cxo_raw::kMaxFramePixels)
+        throw std::runtime_error(frameRangeError());
     const int flip=sizes.flip;
     constexpr int orientationFromFlip[8]={1,2,4,3,5,8,6,7};
     const int orientation=flip>=0 && flip<8 ? orientationFromFlip[flip] : 1;
@@ -221,9 +231,12 @@ std::string decodeLibRawCamera(const std::string &in,const std::string &out,Prob
     check(raw.unpack(),"RAW unpack"); probe.check();
     check(raw.dcraw_process(),"RAW develop"); probe.check();
     int w,h,colors,bps; raw.get_mem_image_format(&w,&h,&colors,&bps);
-    if(w<=0 || h<=0 || colors!=3 || bps!=16 || uint64_t(w)*h>64'000'000ULL)
+    if(w<=0 || h<=0 || colors!=3 || bps!=16 || uint64_t(w)*h>cxo_raw::kMaxFramePixels)
         throw std::runtime_error("Unsupported developed RAW format");
-    {
+    if (bandedCacheWrite()) {
+        CacheFile cache(out.c_str(),size_t(w)*h*6);
+        raw.writeCameraCacheBanded(cache.fd,w,h,[&]{ probe.check(); });
+    } else {
         Mapping cache(out.c_str(),size_t(w)*h*6);
         check(raw.copy_mem_image(cache.data,w*6,0),"RAW camera RGB conversion");
         probe.check();
@@ -284,11 +297,14 @@ void requireFallbackEligible(const std::string &in,Probe &probe) {
     probe.check();
     // Mirror FlashRaw's own admission gate: no CFA (three-channel LinearRaw) or
     // beyond 60MP. Those are the exact conditions under which the compat decoder
-    // throws -- and then closes a handle it already tore down.
+    // throws -- and then closes a handle it already tore down. This one does
+    // not follow kMaxFramePixels: a larger frame goes straight to the vendored
+    // LibRaw decoders rather than into the compat archive, whose behaviour
+    // above this size is unverified.
     const auto sizes = metadata.imgdata.sizes;
     if (!metadata.imgdata.idata.filters)
         throw std::runtime_error("Linear (non-Bayer) DNG is outside the Bayer decoder's support");
-    if (uint64_t(sizes.width) * sizes.height > 64'000'000ULL)
+    if (uint64_t(sizes.width) * sizes.height > cxo_raw::kCompatMaxPixels)
         throw std::runtime_error("RAW exceeds supported Bayer/64MP range");
 }
 
@@ -497,9 +513,14 @@ Java_dev_cxo_filmpack_app_NativeRawBridge_decodeEmbeddedJpeg(JNIEnv *env,jobject
         const auto &thumb=raw.imgdata.thumbnail;
         if (thumb.tformat != LIBRAW_THUMBNAIL_JPEG || thumb.tlength <= 0 || !thumb.thumb)
             throw std::runtime_error("RAW has no embedded JPEG preview");
+        if (static_cast<std::uint64_t>(thumb.tlength) > cxo_raw::kMaxEmbeddedJpegBytes)
+            throw std::runtime_error("RAW embedded JPEG preview is too large");
         const unsigned flip=raw.imgdata.sizes.flip;
         const jsize length=static_cast<jsize>(thumb.tlength);
         jbyteArray out=env->NewByteArray(static_cast<jsize>(4+length));
+        // A failed allocation leaves an OutOfMemoryError pending; return so it
+        // is thrown, rather than continue with a null array.
+        if (!out) return nullptr;
         const jbyte head[4]={static_cast<jbyte>(flip&255),static_cast<jbyte>((flip>>8)&255),
                              static_cast<jbyte>((flip>>16)&255),static_cast<jbyte>((flip>>24)&255)};
         env->SetByteArrayRegion(out,0,4,head);

@@ -46,6 +46,9 @@ class EditorIcon(private val kind: String, private val color: Int) : Drawable() 
         this.color = this@EditorIcon.color; strokeWidth = 1.6f
         style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
     }
+    // Reused across draws: a button icon is redrawn with every frame of the
+    // button's press animation.
+    private val path by lazy { Path() }
     override fun draw(canvas: Canvas) {
         canvas.save(); canvas.translate(bounds.left.toFloat(),bounds.top.toFloat())
         canvas.scale(bounds.width()/24f,bounds.height()/24f)
@@ -53,24 +56,29 @@ class EditorIcon(private val kind: String, private val color: Int) : Drawable() 
             "open" -> { canvas.drawRoundRect(3f,5f,21f,20f,3f,3f,paint);canvas.drawLine(8f,3f,13f,3f,paint)
                 canvas.drawLine(12f,9f,12f,16f,paint);canvas.drawLine(8.5f,12.5f,15.5f,12.5f,paint) }
             "export" -> { canvas.drawLine(12f,15f,12f,3f,paint);canvas.drawLine(8f,7f,12f,3f,paint)
-                canvas.drawLine(16f,7f,12f,3f,paint);canvas.drawPath(Path().apply { moveTo(4f,13f);lineTo(4f,20f);lineTo(20f,20f);lineTo(20f,13f) },paint) }
+                canvas.drawLine(16f,7f,12f,3f,paint)
+                path.rewind();path.moveTo(4f,13f);path.lineTo(4f,20f);path.lineTo(20f,20f);path.lineTo(20f,13f)
+                canvas.drawPath(path,paint) }
             "compare" -> { canvas.drawRoundRect(3f,4f,21f,20f,3f,3f,paint);canvas.drawLine(12f,2f,12f,22f,paint)
                 paint.style=Paint.Style.FILL;canvas.drawRoundRect(5f,6f,10f,18f,1f,1f,paint);paint.style=Paint.Style.STROKE }
             "grain" -> { for (y in 0..3) for (x in 0..3) canvas.drawCircle(5f+x*4.7f+(y%2)*.5f,5f+y*4.7f,if((x+y)%3==0)1.1f else .5f,paint) }
             "film" -> { canvas.drawRoundRect(3f,4f,21f,20f,2f,2f,paint);canvas.drawLine(7f,4f,7f,20f,paint);canvas.drawLine(17f,4f,17f,20f,paint)
                 for(y in 7..17 step 5) {canvas.drawLine(3f,y.toFloat(),7f,y.toFloat(),paint);canvas.drawLine(17f,y.toFloat(),21f,y.toFloat(),paint)} }
-            "reset" -> {canvas.drawArc(5f,5f,20f,20f,-100f,285f,false,paint);canvas.drawPath(Path().apply {moveTo(3f,5f);lineTo(10f,5f);lineTo(10f,11f)},paint)}
-            "back" -> {canvas.drawPath(Path().apply {moveTo(15f,5f);lineTo(8f,12f);lineTo(15f,19f)},paint)}
+            "reset" -> {canvas.drawArc(5f,5f,20f,20f,-100f,285f,false,paint)
+                path.rewind();path.moveTo(3f,5f);path.lineTo(10f,5f);path.lineTo(10f,11f);canvas.drawPath(path,paint)}
+            "back" -> {path.rewind();path.moveTo(15f,5f);path.lineTo(8f,12f);path.lineTo(15f,19f);canvas.drawPath(path,paint)}
             "grid" -> {canvas.drawRoundRect(3.5f,3.5f,10.5f,10.5f,1.8f,1.8f,paint);canvas.drawRoundRect(13.5f,3.5f,20.5f,10.5f,1.8f,1.8f,paint)
                 canvas.drawRoundRect(3.5f,13.5f,10.5f,20.5f,1.8f,1.8f,paint);canvas.drawRoundRect(13.5f,13.5f,20.5f,20.5f,1.8f,1.8f,paint)}
             "plus" -> {canvas.drawLine(12f,5f,12f,19f,paint);canvas.drawLine(5f,12f,19f,12f,paint)}
             "copy" -> {canvas.drawRoundRect(8f,8f,19f,19f,2.2f,2.2f,paint)
-                canvas.drawPath(Path().apply {moveTo(15f,8f);lineTo(15f,5.5f);lineTo(5.5f,5.5f);lineTo(5.5f,15f);lineTo(8f,15f)},paint)}
+                path.rewind();path.moveTo(15f,8f);path.lineTo(15f,5.5f);path.lineTo(5.5f,5.5f);path.lineTo(5.5f,15f);path.lineTo(8f,15f)
+                canvas.drawPath(path,paint)}
             "paste" -> {canvas.drawRoundRect(5f,6f,19f,20f,2.2f,2.2f,paint)
                 canvas.drawRoundRect(9f,3.5f,15f,7f,1.2f,1.2f,paint)}
             "more" -> {paint.style=Paint.Style.FILL;canvas.drawCircle(6f,12f,1.5f,paint);canvas.drawCircle(12f,12f,1.5f,paint);canvas.drawCircle(18f,12f,1.5f,paint);paint.style=Paint.Style.STROKE}
             "trash" -> {canvas.drawLine(4f,7f,20f,7f,paint);canvas.drawLine(9f,4f,15f,4f,paint)
-                canvas.drawPath(Path().apply {moveTo(6.5f,7f);lineTo(7.5f,20f);lineTo(16.5f,20f);lineTo(17.5f,7f)},paint)}
+                path.rewind();path.moveTo(6.5f,7f);path.lineTo(7.5f,20f);path.lineTo(16.5f,20f);path.lineTo(17.5f,7f)
+                canvas.drawPath(path,paint)}
             "light" -> {
                 canvas.drawCircle(12f, 12f, 4.2f, paint)
                 for (i in 0 until 8) {
@@ -89,10 +97,10 @@ class EditorIcon(private val kind: String, private val color: Int) : Drawable() 
             }
             "curve" -> {
                 canvas.drawRoundRect(4f, 4f, 20f, 20f, 2.5f, 2.5f, paint)
-                canvas.drawPath(Path().apply {
-                    moveTo(5.5f, 18.5f)
-                    cubicTo(9.5f, 18.5f, 14.5f, 5.5f, 18.5f, 5.5f)
-                }, paint)
+                path.rewind()
+                path.moveTo(5.5f, 18.5f)
+                path.cubicTo(9.5f, 18.5f, 14.5f, 5.5f, 18.5f, 5.5f)
+                canvas.drawPath(path, paint)
             }
             "edge" -> {
                 canvas.drawRoundRect(4f, 4f, 20f, 20f, 2.5f, 2.5f, paint)

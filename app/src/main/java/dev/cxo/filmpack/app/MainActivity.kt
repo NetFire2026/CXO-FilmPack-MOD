@@ -6,11 +6,14 @@ import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.content.res.Configuration
 import android.os.Build
+import android.os.Process
 import android.provider.DocumentsContract
 import android.view.MotionEvent
 import android.view.ViewGroup
@@ -22,6 +25,7 @@ import dev.cxo.filmpack.app.ui.CatalogGlassToggle
 import dev.cxo.filmpack.app.ui.SliderAxisScrollView
 import dev.cxo.filmpack.app.ui.CatalogGlassEnvironment
 import dev.cxo.filmpack.app.ui.ZoomablePreviewImageView
+import dev.cxo.filmpack.app.ui.ZoomState
 import dev.cxo.filmpack.app.ui.catalogWindow
 import dev.cxo.filmpack.app.ui.catalogSheet
 import dev.cxo.filmpack.app.ui.EditorIcon
@@ -64,7 +68,8 @@ class MainActivity : ComponentActivity() {
     private val previewGeneration = AtomicInteger()
     private val previewBarrier = AtomicInteger()
     private val previewBaseCache = PreviewBaseCache() // worker-owned
-    private val previewDiskCache by lazy { PreviewDiskCache(applicationContext) }
+    private val previewDiskCacheDelegate = lazy { PreviewDiskCache(applicationContext) }
+    private val previewDiskCache by previewDiskCacheDelegate
     /** Content identity of the photo currently open. Stable across reopens of
      * the same untouched file, which is what lets the developed base — and not
      * just its decoded input — survive a trip through the gallery. */
@@ -153,7 +158,25 @@ class MainActivity : ComponentActivity() {
     // Lightroom-style persistent photo library state
     private lateinit var libraryStore: PhotoLibraryStore
     private val libraryPhotos = mutableListOf<LibraryPhoto>()
-    private val libraryThumbs = linkedMapOf<String, Bitmap>()
+    // Thumbnails in order of last use. Past the byte budget the least recently
+    // shown ones are dropped, not recycled: a tile may still be drawing one,
+    // and binding that tile again reloads it from the disk cache.
+    private val libraryThumbs = object : LinkedHashMap<String, Bitmap>(16, 0.75f, true) {
+        private var bytes = 0
+        override fun put(key: String, value: Bitmap): Bitmap? {
+            val previous = super.put(key, value)
+            bytes += value.allocationByteCount - (previous?.allocationByteCount ?: 0)
+            val eldest = entries.iterator()
+            while (bytes > LIBRARY_THUMB_BYTES && eldest.hasNext()) {
+                val entry = eldest.next()
+                bytes -= entry.value.allocationByteCount
+                eldest.remove()
+            }
+            return previous
+        }
+        override fun remove(key: String): Bitmap? = super.remove(key)?.also { bytes -= it.allocationByteCount }
+        override fun clear() { super.clear(); bytes = 0 }
+    }
     private val libraryThumbLoading = mutableSetOf<String>()
     private val thumbExecutor = Executors.newSingleThreadExecutor()
     // First-paint thumbnails are cheap provider reads, so two of them can run
@@ -169,9 +192,21 @@ class MainActivity : ComponentActivity() {
     private val selectedPhotoIds = linkedSetOf<String>()
     private var copiedRecipe: PhotoRecipe? = null
     private var copiedMask = CopySettingsMask()
+    /** The sync-all sheet's ticks are kept apart from the copy sheet's: one is
+     *  written into every photo, the other is pasted onto a selection. */
+    private var syncMask = CopySettingsMask()
     private var safTreeUri: Uri? = null
     private var safTreeLabel: String = ""
+    /** A folder chosen in this session whose grant could not be persisted. It
+     *  stays the batch destination until the process goes away with the grant. */
+    private var sessionSafTree: Uri? = null
+    private var sessionSafTreeLabel: String = ""
     private var safPickerForSettingsOnly = false
+    /** The open grain sheet's starting value, and what it last published live.
+     *  A configuration change rebuilds the sheet from them; any other dismissal
+     *  rolls the live value back to the base. */
+    private var grainSheetBase: GrainSettings? = null
+    private var grainSheetLive: GrainSettings? = null
     private var safPickerLabelView: TextView? = null
     private var libraryAdapter: LibraryGridAdapter? = null
     /** Flow (waterfall) mode shows each frame whole; the square grid stays available. */
@@ -261,6 +296,17 @@ class MainActivity : ComponentActivity() {
         val restoredUri = savedInstanceState?.getString("uri")?.let(Uri::parse)
         inEditor = savedInstanceState?.getBoolean("inEditor", restoredUri != null) ?: (restoredUri != null)
         activePhotoId = savedInstanceState?.getString("activePhotoId")
+        // onPause and onSaveInstanceState persist first, so the entry holds the
+        // editor state the process died with. The preference values above are
+        // the last ones edited on any photo: left in place, the next onPause
+        // writes them into this photo whenever nothing reopens it (a cancelled
+        // or failed load), or before the startup task has finished.
+        if (activePhotoId != null) {
+            libraryPhotos.firstOrNull { it.id == activePhotoId }?.let {
+                grainSettings = it.recipe.grain
+                postSettings = it.recipe.post
+            }
+        }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
@@ -309,26 +355,30 @@ class MainActivity : ComponentActivity() {
                         startupFailure = status.text.toString().takeIf { it.isNotBlank() }
                         updateControls()
                         refreshLibraryUi()
-                        if (restoredUri != null && selectedFilm != null && libraryLoadFailure == null) {
+                        // The editor keeps its photo while the library is showing,
+                        // so the URI alone does not mean the editor was on screen.
+                        if (inEditor && restoredUri != null && selectedFilm != null && libraryLoadFailure == null) {
                             val existing = libraryPhotos.firstOrNull { it.id == activePhotoId }
                                 ?: libraryPhotos.firstOrNull { it.uriString == restoredUri.toString() }
                             if (existing != null) openLibraryPhoto(existing) else loadPhoto(restoredUri)
                         }
-                        // Debug-only: open an arbitrary path without dragging it
-                        // through SAF, so a JPEG/PNG can be exercised from adb.
+                        // Debug builds only: open an arbitrary path without dragging
+                        // it through SAF, so a JPEG/PNG can be exercised from adb.
                         // loadPhoto() adds a catalog entry; a path the sandbox
                         // cannot read (no storage permission) is pruned from the
                         // catalog at the next load, so the tile never sticks.
-                        DebugFlags.text("debug.cxo.open")?.trim()?.takeIf { it.startsWith("/") }?.let { path ->
-                            val uri = Uri.fromFile(java.io.File(path))
-                            val existing = libraryPhotos.firstOrNull { it.uriString == uri.toString() }
-                            if (existing != null) openLibraryPhoto(existing) else loadPhoto(uri)
+                        if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+                            DebugFlags.text("debug.cxo.open")?.trim()?.takeIf { it.startsWith("/") }?.let { path ->
+                                val uri = Uri.fromFile(java.io.File(path))
+                                val existing = libraryPhotos.firstOrNull { it.uriString == uri.toString() }
+                                if (existing != null) openLibraryPhoto(existing) else loadPhoto(uri)
+                            }
                         }
                     }
                 }
-            } catch (failure: Exception) {
+            } catch (failure: Throwable) {
                 runOnUiThread { if (!destroyed) {
-                    startupFailure = "胶片加载失败：${failure.message ?: "请检查可用存储空间"}"
+                    startupFailure = "胶片加载失败：${failureText(failure, "请检查可用存储空间")}"
                     status.text = startupFailure
                     updateControls()
                 } }
@@ -1052,7 +1102,13 @@ class MainActivity : ComponentActivity() {
                 val card=FilmCard(this,token,film.name,listOf(EditorPalette.accent,0xFFB7B08A.toInt(),0xFFC69D85.toInt())[index%3])
                 card.tag="film_card_$token"
                 card.thumbnail.setImageBitmap(thumbnailCache[token]);card.setOnClickListener {
-                    if(filmButton.isEnabled && selectedFilm?.token!=token) {
+                    if(!filmButton.isEnabled)return@setOnClickListener
+                    if(selectedFilm?.token==token) {
+                        // A cancelled render leaves the picture on the previous
+                        // film while the recipe already names this one. Tapping
+                        // the card again runs the render that was cancelled.
+                        if(original!=null && !loading && !rendering && pendingPreview==null && !precisePreviewReady)renderPreview()
+                    } else {
                         selectedFilm=film
                         persistActiveRecipe(true)
                         if(original!=null)renderPreview() else updateControls()
@@ -1136,10 +1192,21 @@ class MainActivity : ComponentActivity() {
     override fun onConfigurationChanged(newConfig:Configuration) {
         super.onConfigurationChanged(newConfig)
         val message=status.text
+        // The grain sheet keeps the adjustments it only previewed live: the new
+        // layout gets a sheet built around them, and the old one must not roll
+        // them back on its way out.
+        val grainSheetOpen=grainDialog!=null && grainSheetBase!=null
+        if(grainSheetOpen)grainDialog?.setOnDismissListener(null)
+        val zoom=photo.zoomState()
         postDialog?.dismiss();filmInfoDialog?.dismiss();filmDialog?.dismiss();grainDialog?.dismiss()
+        if(grainSheetOpen)grainDialog=null
         batchResultDialog?.dismiss();importSourceDialog?.dismiss();recipeMenuDialog?.dismiss();copyMaskDialog?.dismiss()
         if (!batchExporting) batchProgressDialog?.dismiss()
-        buildUi();status.text=message;updatePhoto();updateControls();refreshEditorHeaderAndFilmstrip()
+        buildUi();status.text=message
+        // buildUi() replaced the preview view; hand the magnified viewport on.
+        photo.restoreZoom(zoom)
+        updatePhoto();updateControls();refreshEditorHeaderAndFilmstrip()
+        if(grainSheetOpen)showGrainSettings()
     }
 
     private fun choosePhoto() {
@@ -1274,6 +1341,7 @@ class MainActivity : ComponentActivity() {
                         try {
                             libraryStore.resetAfterLoadFailure()
                             libraryPhotos.clear(); libraryLoadFailure = null; librarySaveFailure = null
+                            releaseUnreferencedGrants()
                             refreshLibraryUi()
                         } catch (failure: Exception) {
                             libraryLoadFailure = failure.message ?: "无法新建图库"
@@ -1433,11 +1501,14 @@ class MainActivity : ComponentActivity() {
         flow.removeAllViews()
         libraryFlowTiles.clear()
         for (photo in libraryPhotos) {
+            val id = photo.id
             val tile = LibraryPhotoTile(this).apply { preserveAspect = true }
             bindLibraryTile(tile, photo)
-            tile.setOnClickListener { onLibraryTileClick(photo) }
-            tile.setOnLongClickListener { onLibraryTileLongClick(photo) }
-            libraryFlowTiles[photo.id] = tile
+            // The tile outlives this entry: an edit replaces the list element and
+            // a later refresh only rebinds, so resolve the entry at click time.
+            tile.setOnClickListener { libraryPhotos.firstOrNull { it.id == id }?.let(::onLibraryTileClick) }
+            tile.setOnLongClickListener { libraryPhotos.firstOrNull { it.id == id }?.let(::onLibraryTileLongClick) ?: false }
+            libraryFlowTiles[id] = tile
             flow.addView(tile)
         }
         libraryFlowIds = ids
@@ -1561,10 +1632,41 @@ class MainActivity : ComponentActivity() {
         if (saved) Toast.makeText(this, "已将设置粘贴到 $applied 张照片", Toast.LENGTH_SHORT).show()
     }
 
+    /** Persisted read grants live exactly as long as a library entry references
+     * them. The system caps their number per app, and a `take` past the cap
+     * fails into the "no lasting access" notice, so a grant nothing references
+     * is given back: a removed photo, or one left behind by earlier versions
+     * that never released. The export folder is not referenced by an entry and
+     * is kept. Never while the catalog itself failed to load: the in-memory list
+     * is empty then, and this would hand back the whole library's access. */
+    private fun releaseUnreferencedGrants() {
+        if (libraryLoadFailure != null) return
+        val referenced = libraryPhotos.map { it.uriString }.toSet()
+        val exportTree = safTreeUri?.toString()
+        runCatching {
+            for (grant in contentResolver.persistedUriPermissions) {
+                val held = grant.uri.toString()
+                if (!grant.isReadPermission || held in referenced || held == exportTree) continue
+                runCatching { contentResolver.releasePersistableUriPermission(grant.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            }
+        }
+    }
+
+    /** The album picker only lends access for as long as the task lives, so a
+     * catalog entry can outlive its grant. Consulted only after a load has
+     * actually failed: this answer alone must never keep a photo from opening. */
+    private fun accessLostMessage(uri: Uri): String? {
+        if (uri.scheme != "content") return null
+        val granted = checkUriPermission(uri, Process.myPid(), Process.myUid(), Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        return if (granted == PackageManager.PERMISSION_GRANTED) null
+        else "读取授权已失效。照片选择器只授予临时访问；请重新导入这张照片，或用「从文件」导入以获得长期访问。"
+    }
+
     private fun removeSelectedFromLibrary() {
         if (selectedPhotoIds.isEmpty()) return
         val toRemove = selectedPhotoIds.toSet()
         libraryPhotos.removeAll { it.id in toRemove }
+        releaseUnreferencedGrants()
         for (id in toRemove) {
             libraryThumbs.remove(id)?.recycle()
             libraryStore.deleteThumbnail(id)
@@ -1573,11 +1675,25 @@ class MainActivity : ComponentActivity() {
                 sourceUri = null
                 original = null
                 rendered = null
+                invalidateEditorWork()
             }
         }
         val saved = saveLibrary()
         exitMultiSelect()
         if (saved) Toast.makeText(this, "已从工作台移除 ${toRemove.size} 张照片（原图保留）", Toast.LENGTH_SHORT).show()
+    }
+
+    /** Let a load, render or detail tile that was started for the photo leaving
+     *  the editor finish as a no-op instead of landing on the next one. */
+    private fun invalidateEditorWork() {
+        imageGeneration.incrementAndGet()
+        previewGeneration.incrementAndGet()
+        previewBarrier.incrementAndGet();pendingPreview=null;previewInteraction=false
+        detailGeneration.incrementAndGet();photo.setDetail(null)
+        loading=false
+        rendering=false
+        showOriginal=false
+        grainPreview=null
     }
 
     private fun startBatchExportForSelected() {
@@ -1642,13 +1758,14 @@ class MainActivity : ComponentActivity() {
                         // the fallback pixels completes (startPreviewTask).
                     } else decoded.recycle()
                 }
-            } catch (failure: Exception) {
+            } catch (failure: Throwable) {
                 runOnUiThread {
                     if (!destroyed && generation == imageGeneration.get()) {
                         loading = false
                         if (!useGrain) sourceUri = null
-                        status.text = if (useGrain) "无法生成颗粒预览：${failure.message}。可关闭颗粒后重试。"
-                            else "无法读取照片：${failure.message ?: "请检查访问权限或照片格式"}"
+                        status.text = accessLostMessage(uri)?.let { "无法读取照片：$it" }
+                            ?: (if (useGrain) "无法生成颗粒预览：${failureText(failure, "请重试")}。可关闭颗粒后重试。"
+                            else "无法读取照片：${failureText(failure, "请检查访问权限或照片格式")}")
                         updateControls()
                     }
                 }
@@ -1686,7 +1803,7 @@ class MainActivity : ComponentActivity() {
             val started=SystemClock.elapsedRealtime()
             val cancelled={destroyed || request.barrier!=previewBarrier.get() || request.key.photo!=photoToken.get()}
             var result:Bitmap?=null
-            var failure:Exception?=null
+            var failure:Throwable?=null
             try {
                 val settings=request.key.grain
                 result=previewBaseCache.frame(request.key,request.source,request.interactive,settings.enabled,cancelled,
@@ -1703,7 +1820,7 @@ class MainActivity : ComponentActivity() {
                         engine.render(input,request.film,{},cancelled,intensity=request.key.intensity,grain=layer,rawUri=request.uri,
                             post=PostEditingSettings(development=request.key.development), interactive=request.interactive)
                     },edit={ owned -> applyPostEditing(applicationContext,owned,request.post,cancelled) })
-            } catch(error:Exception) {failure=error}
+            } catch(error:Throwable) {failure=error}
             val completed=result;val error=failure
             runOnUiThread {
                 previewTaskRunning=false
@@ -1734,7 +1851,7 @@ class MainActivity : ComponentActivity() {
                         }
                     } else {
                         rendering=pendingPreview!=null
-                        status.text=if(error is CancellationException) "已取消" else "预览生成失败：${error?.message ?: "请重试"}"
+                        status.text=if(error is CancellationException) "已取消" else "预览生成失败：${error?.let { failureText(it,"请重试") } ?: "请重试"}"
                     }
                     if(!request.interactive || error!=null)updateControls()
                     if(!rendering)requestFilmThumbnails()
@@ -2075,18 +2192,34 @@ class MainActivity : ComponentActivity() {
         attachDialogOwners(dialog); dialog.show(); styleSheet(dialog)
     }
 
+    private var pendingImportFromFiles: Boolean? = null
+
     private fun launchImportPhotos(fromFiles: Boolean) {
         if (processor == null || destroyed || exporting || choosingDestination || importingPack) return
         choosingDestination = true
         updateControls()
+        // Android redacts location EXIF from other apps' media unless this
+        // runtime permission is granted; ask before the first pick so the
+        // exported photos keep their geotags. The pick proceeds either way.
+        if (Build.VERSION.SDK_INT >= 29 && pendingImportFromFiles == null &&
+            checkSelfPermission(android.Manifest.permission.ACCESS_MEDIA_LOCATION) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            pendingImportFromFiles = fromFiles
+            requestPermissions(arrayOf(android.Manifest.permission.ACCESS_MEDIA_LOCATION),
+                REQUEST_MEDIA_LOCATION)
+            return
+        }
+        startImportIntent(fromFiles)
+    }
+
+    private fun startImportIntent(fromFiles: Boolean) {
+        // SAF instead of the system photo picker, deliberately. The picker
+        // (HyperOS PickerFileProvider) serves redacted cache copies with the
+        // GPS EXIF stripped, so geotag carry-over would be impossible no
+        // matter which permissions we hold. DocumentsProvider serves the
+        // original bytes untouched, which is what EXIF preservation needs.
         try {
-            val intent = if (!fromFiles && Build.VERSION.SDK_INT >= 33) {
-                Intent(android.provider.MediaStore.ACTION_PICK_IMAGES).apply {
-                    type = "image/*"
-                    putExtra(android.provider.MediaStore.EXTRA_PICK_IMAGES_MAX,
-                        minOf(100, android.provider.MediaStore.getPickImagesMaxLimit()))
-                }
-            } else Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 type = if (fromFiles) "*/*" else "image/*"
                 addCategory(Intent.CATEGORY_OPENABLE)
                 putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
@@ -2099,6 +2232,19 @@ class MainActivity : ComponentActivity() {
             updateControls()
             Toast.makeText(this, "无法打开照片选择器，请稍后重试。", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQUEST_MEDIA_LOCATION) return
+        val fromFiles = pendingImportFromFiles
+        pendingImportFromFiles = null
+        if (fromFiles == null) return
+        val granted = grantResults.isNotEmpty() &&
+            grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED
+        Toast.makeText(this, if (granted) "已允许读取照片位置信息，导出将保留地理标签。"
+        else "未允许位置信息，导出的照片将不带地理标签。", Toast.LENGTH_LONG).show()
+        startImportIntent(fromFiles)
     }
 
     private fun showRecipeMenuSheet() {
@@ -2219,17 +2365,18 @@ class MainActivity : ComponentActivity() {
             12f, EditorPalette.muted
         ).apply { setPadding(dp(4), 0, dp(4), dp(10)) })
 
+        val initial = if (syncAll) syncMask else copiedMask
         val filmToggle = CatalogGlassToggle(this, env).apply {
             text = "胶片与强度（${selectedFilm?.name ?: "默认"} · ${source.intensity}%）"
-            isChecked = copiedMask.includeFilm; tag = "mask_film"
+            isChecked = initial.includeFilm; tag = "mask_film"
         }
         val grainToggle = CatalogGlassToggle(this, env).apply {
             text = if (source.grain.enabled) "颗粒设置（强度 ${source.grain.intensity}）" else "颗粒设置（关闭）"
-            isChecked = copiedMask.includeGrain; tag = "mask_grain"
+            isChecked = initial.includeGrain; tag = "mask_grain"
         }
         val postToggle = CatalogGlassToggle(this, env).apply {
             text = if (source.post.isIdentity) "调色与边框（默认）" else "调色与边框（已调整）"
-            isChecked = copiedMask.includePost; tag = "mask_post"
+            isChecked = initial.includePost; tag = "mask_post"
         }
         panel.addView(filmToggle, LinearLayout.LayoutParams(-1, dp(68)))
         panel.addView(grainToggle, LinearLayout.LayoutParams(-1, dp(68)))
@@ -2244,8 +2391,8 @@ class MainActivity : ComponentActivity() {
                     Toast.makeText(this@MainActivity, "请至少勾选一项设置", Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
                 }
-                copiedMask = mask
                 if (syncAll) {
+                    syncMask = mask
                     persistActiveRecipe(true)
                     for (i in libraryPhotos.indices) {
                         val item = libraryPhotos[i]
@@ -2259,6 +2406,7 @@ class MainActivity : ComponentActivity() {
                     refreshEditorFilmstrip()
                     if (saved) Toast.makeText(this@MainActivity, "已同步设置到全部 ${libraryPhotos.size} 张照片", Toast.LENGTH_SHORT).show()
                 } else {
+                    copiedMask = mask
                     copiedRecipe = source
                     refreshLibraryUi()
                     Toast.makeText(this@MainActivity, "已复制设置，可在图库多选后粘贴", Toast.LENGTH_SHORT).show()
@@ -2289,6 +2437,10 @@ class MainActivity : ComponentActivity() {
         if (uri == null) return false
         return contentResolver.persistedUriPermissions.any { it.uri == uri && it.isWritePermission }
     }
+
+    private fun hasWriteAccess(uri: Uri): Boolean =
+        checkUriPermission(uri, Process.myPid(), Process.myUid(), Intent.FLAG_GRANT_WRITE_URI_PERMISSION) ==
+            PackageManager.PERMISSION_GRANTED
 
     private fun formatSafTreeLabel(uri: Uri): String {
         val docId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull() ?: return "已选择文件夹"
@@ -2353,10 +2505,12 @@ class MainActivity : ComponentActivity() {
             }
             safPickerLabelView = folderLabel
             fun refreshSafLabel() {
-                folderLabel.text = if (hasValidPersistedSafTree(safTreeUri)) {
-                    "已记住文件夹：${safTreeLabel.ifBlank { "已授权目录" }}"
-                } else {
-                    "尚未选择文件夹，点击开始后将弹出选择"
+                folderLabel.text = when {
+                    hasValidPersistedSafTree(safTreeUri) ->
+                        "已记住文件夹：${safTreeLabel.ifBlank { "已授权目录" }}"
+                    sessionSafTree?.let(::hasWriteAccess) == true ->
+                        "本次文件夹：${sessionSafTreeLabel.ifBlank { "已授权目录" }}（重启应用后需重新选择）"
+                    else -> "尚未选择文件夹，点击开始后将弹出选择"
                 }
             }
             refreshSafLabel()
@@ -2520,12 +2674,21 @@ class MainActivity : ComponentActivity() {
                         exitMultiSelect()
                         exportBatchItems(items, MediaStoreBatchPhotoDestination(applicationContext), "系统相册 (Pictures/CXO FilmPack)")
                     } else {
+                        // A folder picked this session is used for the rest of it,
+                        // even when its grant could not be persisted.
                         val existingTree = safTreeUri
-                        if (hasValidPersistedSafTree(existingTree) && existingTree != null) {
+                        val sessionTree = sessionSafTree?.takeIf(::hasWriteAccess)
+                        val (tree, treeLabel) = when {
+                            hasValidPersistedSafTree(existingTree) && existingTree != null ->
+                                existingTree to safTreeLabel.ifBlank { "自定义目录" }
+                            sessionTree != null -> sessionTree to sessionSafTreeLabel.ifBlank { "自定义目录" }
+                            else -> null to ""
+                        }
+                        if (tree != null) {
                             choosingDestination = false
                             pendingExportTargetPhotos = emptyList()
                             exitMultiSelect()
-                            exportBatchItems(items, DocumentBatchPhotoDestination(applicationContext, existingTree), "文件夹 · ${safTreeLabel.ifBlank { "自定义目录" }}")
+                            exportBatchItems(items, DocumentBatchPhotoDestination(applicationContext, tree), "文件夹 · $treeLabel")
                         } else {
                             pendingBatchItems = items
                             safPickerForSettingsOnly = false
@@ -2621,12 +2784,12 @@ class MainActivity : ComponentActivity() {
                         if (grainSettings.enabled || rendered == null) sourceUri?.let(::loadPhoto)
                     }
                 }
-            } catch (failure: Exception) {
+            } catch (failure: Throwable) {
                 runOnUiThread {
                     if (!destroyed) {
                         importingPack=false
                         status.text=if (failure is CancellationException) "已取消资源包导入，原资源包保留"
-                            else "导入失败，原资源包保留：${failure.message}"
+                            else "导入失败，原资源包保留：${failureText(failure,"请重试")}"
                         updateControls()
                     }
                 }
@@ -2648,7 +2811,11 @@ class MainActivity : ComponentActivity() {
             return
         }
         grainDialog?.dismiss()
-        val current=grainSettings
+        // Rebuilt after a configuration change, the sheet starts from the base
+        // it opened with and the value it was previewing; otherwise both are
+        // the active settings.
+        val current=grainSheetBase ?: grainSettings
+        val initial=grainSheetLive ?: current
         var committed=false
         var ready=false
         var publishing=false
@@ -2659,7 +2826,7 @@ class MainActivity : ComponentActivity() {
             isFocusable=true;isFocusableInTouchMode=true;defaultFocusHighlightEnabled=false
             setPadding(dp(16),dp(8),dp(16),dp(8))
         }
-        val enabled=CatalogGlassToggle(this,dialogEnvironment).apply { text="启用颗粒";isChecked=current.enabled;tag="grain_enabled" }
+        val enabled=CatalogGlassToggle(this,dialogEnvironment).apply { text="启用颗粒";isChecked=initial.enabled;tag="grain_enabled" }
         panel.addView(enabled,LinearLayout.LayoutParams(-1,dp(76)))
         panel.addView(label("颗粒类型",13f,EditorPalette.muted))
         val identifiers=listOf("")+grainIdentifiers.sortedBy { grainDisplayName(it) }
@@ -2667,14 +2834,14 @@ class MainActivity : ComponentActivity() {
             tag="grain_source"
             adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,
                 identifiers.map { if (it.isEmpty()) "跟随当前胶片" else grainDisplayName(it) })
-            setSelection(identifiers.indexOf(current.identifier).coerceAtLeast(0))
+            setSelection(identifiers.indexOf(initial.identifier).coerceAtLeast(0))
         }
         panel.addView(source)
         panel.addView(label("没有跟随映射的风格，请明确选择一种颗粒。",12f,EditorPalette.muted))
-        val value=label("颗粒强度 ${current.intensity}",13f,EditorPalette.muted)
+        val value=label("颗粒强度 ${initial.intensity}",13f,EditorPalette.muted)
         panel.addView(value)
         val strength=CatalogGlassSlider(this,dialogEnvironment).apply {
-            tag="grain_intensity";max=200;progress=current.intensity;contentDescription="颗粒强度，0到200"
+            tag="grain_intensity";max=200;progress=initial.intensity;contentDescription="颗粒强度，0到200"
             var tracking=false
             setOnSeekBarChangeListener(object: CatalogGlassSlider.OnSeekBarChangeListener {
                 override fun onProgressChanged(bar: CatalogGlassSlider?,p: Int,user: Boolean) { value.text="颗粒强度 $p";publish(tracking) }
@@ -2689,13 +2856,13 @@ class MainActivity : ComponentActivity() {
             tag="grain_format"
             adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,
                 listOf("自动 · 24×36","自动 · 中画幅","自动 · 大画幅","手动"))
-            setSelection(formats.indexOf(current.format))
+            setSelection(formats.indexOf(initial.format))
         }
         panel.addView(format)
-        val manualValue=label("手动尺寸 ${current.manualSize}",13f,EditorPalette.muted)
+        val manualValue=label("手动尺寸 ${initial.manualSize}",13f,EditorPalette.muted)
         panel.addView(manualValue)
         val manual=CatalogGlassSlider(this,dialogEnvironment).apply {
-            tag="grain_manual_size";max=9;progress=(current.manualSize*2).toInt()-1
+            tag="grain_manual_size";max=9;progress=(initial.manualSize*2).toInt()-1
             contentDescription="手动颗粒尺寸，0.5到5"
             var tracking=false
             setOnSeekBarChangeListener(object: CatalogGlassSlider.OnSeekBarChangeListener {
@@ -2705,7 +2872,7 @@ class MainActivity : ComponentActivity() {
             })
         }
         panel.addView(manual,LinearLayout.LayoutParams(-1,dp(64)))
-        manual.isEnabled=current.format==NativeGrain8Geometry.Format.MANUAL
+        manual.isEnabled=initial.format==NativeGrain8Geometry.Format.MANUAL
         manualValue.alpha=if(manual.isEnabled)1f else .45f
         format.onItemSelectedListener=object: AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?,view: View?,position: Int,id: Long) {
@@ -2715,8 +2882,8 @@ class MainActivity : ComponentActivity() {
             }
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
         }
-        var seed=current.seed
-        val shuffle=button("重新随机", "grain_shuffle",dialogEnvironment) { }
+        var seed=initial.seed
+        val shuffle=button(if(initial.seed!=current.seed) "已重新随机" else "重新随机", "grain_shuffle",dialogEnvironment) { }
         shuffle.setOnClickListener {
             seed=java.security.SecureRandom().nextInt().toLong() and 0xFFFFFFFFL
             shuffle.text="已重新随机";publish(false)
@@ -2729,7 +2896,7 @@ class MainActivity : ComponentActivity() {
             else if(original!=null)renderPreview(tracking)
             else sourceUri?.let(::loadPhoto)
         }
-        var lastPublished=current
+        var lastPublished=initial
         publish=publish@ {tracking ->
             if(!ready || publishing)return@publish false
             val candidate=GrainSettings(enabled.isChecked,identifiers[source.selectedItemPosition.coerceAtLeast(0)],strength.progress,
@@ -2741,7 +2908,7 @@ class MainActivity : ComponentActivity() {
                 return@publish false
             }
             if(candidate!=lastPublished || !tracking) {
-                grainSettings=candidate;lastPublished=candidate
+                grainSettings=candidate;lastPublished=candidate;grainSheetLive=candidate
                 updatePreview(tracking);updateControls()
             }
             true
@@ -2771,8 +2938,10 @@ class MainActivity : ComponentActivity() {
         val dialog=AlertDialog.Builder(this).setTitle("颗粒设置")
             .setView(catalogSheet(this,dialogEnvironment,grainSheet)).create()
         grainDialog=dialog
+        grainSheetBase=current;grainSheetLive=initial
         dialog.setOnDismissListener {
             ready=false;grainDialog=null
+            grainSheetBase=null;grainSheetLive=null
             if(!committed && grainSettings!=current) {
                 grainSettings=current
                 if(!destroyed) {updateControls();updatePreview(false)}
@@ -2819,6 +2988,9 @@ class MainActivity : ComponentActivity() {
                 val added = mutableListOf<LibraryPhoto>()
                 var temporaryAccess = 0
                 val wasEmpty = libraryPhotos.isEmpty()
+                // Free the quota first: a `take` past the per-app cap fails into
+                // the notice below and leaves an entry that cannot be reopened.
+                releaseUnreferencedGrants()
                 for (uri in selected) {
                     if (uri.scheme == "content") {
                         runCatching {
@@ -2849,6 +3021,7 @@ class MainActivity : ComponentActivity() {
         } else if (requestCode == REQUEST_BATCH_DESTINATION) {
             val directory = data?.data
             if (resultCode == RESULT_OK && directory != null) {
+                val previousTree = safTreeUri
                 runCatching {
                     when (data.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)) {
                         Intent.FLAG_GRANT_READ_URI_PERMISSION -> contentResolver.takePersistableUriPermission(directory, Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -2860,13 +3033,24 @@ class MainActivity : ComponentActivity() {
                 val labelText = formatSafTreeLabel(directory)
                 val remembered = hasValidPersistedSafTree(directory)
                 safTreeUri = directory.takeIf { remembered }
+                // One folder is remembered at a time. Until now the previous
+                // one's grant stayed behind for good, counting against the
+                // per-app limit that the library's photo grants share.
+                if (previousTree != null && previousTree != safTreeUri) {
+                    for (mode in intArrayOf(Intent.FLAG_GRANT_READ_URI_PERMISSION, Intent.FLAG_GRANT_WRITE_URI_PERMISSION)) {
+                        runCatching { contentResolver.releasePersistableUriPermission(previousTree, mode) }
+                    }
+                }
                 safTreeLabel = if (remembered) labelText else ""
+                // Kept for this session only: the grant ends with the process.
+                sessionSafTree = if (remembered) null else directory.takeIf(::hasWriteAccess)
+                sessionSafTreeLabel = if (sessionSafTree != null) labelText else ""
                 preferences.edit()
                     .putString("export.safTreeUri", safTreeUri?.toString())
                     .putString("export.safTreeLabel", safTreeLabel)
                     .apply()
-                safPickerLabelView?.text = if (remembered) "已记住文件夹：$labelText" else "本次文件夹：$labelText（下次需重新选择）"
-                if (!remembered) Toast.makeText(this, "文件夹未获长期写入授权，下次导出需重新选择。", Toast.LENGTH_LONG).show()
+                safPickerLabelView?.text = if (remembered) "已记住文件夹：$labelText" else "本次文件夹：$labelText（重启应用后需重新选择）"
+                if (!remembered) Toast.makeText(this, "文件夹未获长期写入授权，本次运行内继续使用，重启应用后需重新选择。", Toast.LENGTH_LONG).show()
                 if (safPickerForSettingsOnly) {
                     safPickerForSettingsOnly = false
                 } else {
@@ -2956,12 +3140,14 @@ class MainActivity : ComponentActivity() {
                         updateControls()
                     }
                 }
-            } catch (error: Exception) {
-                if (destination != uri) engine.deleteOutput(destination)
+            } catch (error: Throwable) {
+                // The same test that refused the export: under another URI the
+                // destination can be the original itself.
+                if (destination != uri && !engine.overwritesSource(uri, destination)) engine.deleteOutput(destination)
                 runOnUiThread {
                     if (!destroyed) {
                         exporting = false
-                        status.text = if (exportCancelled.get() || error is CancellationException) "已取消保存" else "保存失败：${error.message}"
+                        status.text = if (exportCancelled.get() || error is CancellationException) "已取消保存" else "保存失败：${failureText(error,"请重试")}"
                         updateControls()
                     }
                 }
@@ -3117,11 +3303,11 @@ class MainActivity : ComponentActivity() {
                         updateControls()
                     }
                 }
-            } catch (failure: Exception) {
+            } catch (failure: Throwable) {
                 runOnUiThread {
                     if (!destroyed) {
                         exporting = false; batchExporting = false
-                        val msg = failure.message ?: "请重新选择保存位置"
+                        val msg = failureText(failure,"请重新选择保存位置")
                         status.text = "批量导出失败：$msg"
                         batchProgressTitle?.text = "导出失败"
                         batchProgressDetail?.text = msg
@@ -3265,6 +3451,9 @@ class MainActivity : ComponentActivity() {
         thumbExecutor.shutdownNow()
         quickThumbExecutor.shutdownNow()
         histogramExecutor.shutdownNow()
+        detailWorker.shutdownNow()
+        // Lets queued cache writes finish; its thread ends with them.
+        if (previewDiskCacheDelegate.isInitialized()) previewDiskCache.close()
         libraryThumbs.values.forEach { it.recycle() }
         libraryThumbs.clear()
         // Queued work observes destroyed/generation flags, then the same worker
@@ -3303,8 +3492,11 @@ class MainActivity : ComponentActivity() {
         private const val REQUEST_GRAIN_PACK = 103
         private const val REQUEST_IMPORT_PHOTOS = 104
         private const val REQUEST_BATCH_DESTINATION = 105
+        private const val REQUEST_MEDIA_LOCATION = 106
         /** Shown only when a tile takes long enough to be noticed: the first
          * zoom after an open may have to decode the full frame. */
         private const val DETAIL_STATUS = "正在读取 1:1 细节…"
+        /** Memory held by library thumbnails at once; a 360 px cell is under 0.5 MB. */
+        private const val LIBRARY_THUMB_BYTES = 64 shl 20
     }
 }

@@ -13,6 +13,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import kotlin.math.abs
 
 /**
@@ -35,19 +36,22 @@ import kotlin.math.abs
  */
 internal class PreviewDiskCache(context: Context) {
     private val resolver = context.applicationContext.contentResolver
-    private val root = File(context.applicationContext.cacheDir, DIRECTORY)
+    // One directory per install: entries written by another build are never
+    // read, and are deleted below instead of being aged out.
+    private val root = File(context.applicationContext.cacheDir, "$DIRECTORY-${DecoderGeneration.read(context)}")
     private val lock = Any()
     private val writer = Executors.newSingleThreadExecutor { task ->
         Thread(task, "cxo-preview-cache").apply { isDaemon = true }
     }
 
     init {
-        // A schema bump orphans the previous directory; drop it once in the
+        // A new install orphans the previous directory; drop it once in the
         // background instead of letting up to MAX_BYTES of stale cache linger.
-        writer.execute {
-            File(context.applicationContext.cacheDir, "preview-base-v1").deleteRecursively()
-        }
+        writer.execute { DecoderGeneration.retireOthers(context.applicationContext.cacheDir, DIRECTORY_PREFIX, root) }
     }
+
+    /** Queued writes still land; the thread ends after the last of them. */
+    fun close() = writer.shutdown()
 
     /** Returns the base for [uri] and its grain metadata when [grain] is set.
      * [decode] is only invoked on a miss; the returned bitmap is always fresh
@@ -91,14 +95,20 @@ internal class PreviewDiskCache(context: Context) {
                         JSONObject().put("sw", it.sourceWidth).put("sh", it.sourceHeight)
                             .put("scale", it.invocationScale).put("orient", it.sourceExifOrientation)
                     }
-                    writer.execute {
-                        val wrote = try { write(key, snapshot, grainMeta, colorLabel) } catch (failure: Throwable) {
-                            Log.w(TAG, "previewCache=write-failed ${failure.message}"); -1L
-                        } finally { snapshot.recycle() }
-                        if (wrote >= 0) {
-                            Log.i(TAG, "previewCache=wrote=${key.take(8)} bytes=${File(root, "$key.png").length()} ms=$wrote grain=$grain")
-                            trim()
+                    try {
+                        writer.execute {
+                            val wrote = try { write(key, snapshot, grainMeta, colorLabel) } catch (failure: Throwable) {
+                                Log.w(TAG, "previewCache=write-failed ${failure.message}"); -1L
+                            } finally { snapshot.recycle() }
+                            if (wrote >= 0) {
+                                Log.i(TAG, "previewCache=wrote=${key.take(8)} bytes=${File(root, "$key.png").length()} ms=$wrote grain=$grain")
+                                trim()
+                            }
                         }
+                    } catch (closed: RejectedExecutionException) {
+                        // The owner is gone; the caller still got its decode.
+                        snapshot.recycle()
+                        Log.w(TAG, "previewCache=skip reason=closed")
                     }
                 }
             }
@@ -246,6 +256,8 @@ internal class PreviewDiskCache(context: Context) {
 
     private companion object {
         const val TAG = "CXOPerf"
+        /** Directories are named `<prefix>-<schema>-<DecoderGeneration>`. */
+        const val DIRECTORY_PREFIX = "preview-base"
         const val DIRECTORY = "preview-base-v2"
         // v2: the grain fallback now mints grain metadata for previously
         // unsupported RAWs. Entries written before it cache grainMeta=null,

@@ -141,4 +141,61 @@ class PhotoLibraryStoreTest : InstrumentationTestCase() {
         File(directory, "photo-library-v1.json.tmp").writeText("half-written next state")
         assertEquals(photos, store().load())
     }
+
+    fun testOversizedCatalogIsRefusedByLengthAndKeptAside() {
+        val huge = ByteArray(16 * 1024 * 1024 + 1) { 'x'.code.toByte() }
+        catalog.writeBytes(huge)
+        val s = store()
+        expectIo { s.load() }
+        assertTrue("A refused index must still allow a fresh start", s.canResetAfterLoadFailure())
+        val archive = directory.listFiles()!!.single { it.name.startsWith("photo-library-v1.corrupt-") }
+        assertTrue("Preserved unread, byte for byte", archive.readBytes().contentEquals(huge))
+        s.resetAfterLoadFailure()
+        assertEquals(emptyList<LibraryPhoto>(), store().load())
+    }
+
+    fun testDeeplyNestedCatalogIsArchivedInsteadOfCrashing() {
+        val first = listOf(photo())
+        val s = store()
+        s.save(first)
+        s.save(listOf(photo("second")))
+        // The JSON reader recurses per nesting level, so this fails with an
+        // Error rather than an Exception.
+        catalog.writeBytes(("[".repeat(200_000) + "]".repeat(200_000)).toByteArray())
+        val reopened = store()
+        assertEquals(first, reopened.load())
+        assertNotNull(reopened.takeLoadWarning())
+    }
+
+    fun testPathLikeIdIsDamageNotAThumbnailFileName() {
+        val first = listOf(photo())
+        val s = store()
+        s.save(first)
+        s.save(listOf(photo("second")))
+        catalog.writeBytes("{\"version\":1,\"photos\":[{\"id\":\"../../escape\",\"uri\":\"content://x/1\"}]}".toByteArray())
+        val reopened = store()
+        assertEquals(first, reopened.load())
+        assertNotNull(reopened.takeLoadWarning())
+    }
+
+    fun testThumbnailWithoutItsPhotoIsCollectedOnLoad() {
+        val photos = listOf(photo(), photo("second"))
+        val s = store()
+        s.save(photos)
+        val kept = s.thumbnailFile("first").apply { writeBytes(ByteArray(16)) }
+        val orphan = s.thumbnailFile("gone").apply { writeBytes(ByteArray(16)) }
+        assertTrue(orphan.isFile)
+        assertEquals(photos, store().load())
+        assertTrue(kept.isFile)
+        assertFalse(orphan.isFile)
+    }
+
+    fun testEdgeEffectThisBuildDoesNotShipComesBackSwitchedOff() {
+        val retired = PostEditingSettings(PostProcessSettings(), EdgeDefectSettings("retired-effect", 60, EdgePosition.LEFT, 7L))
+        val photos = listOf(photo().copy(recipe = photo().recipe.copy(post = retired)))
+        store().save(photos)
+        val loaded = store().load().single()
+        assertEquals("", loaded.recipe.post.edge.id)
+        assertEquals(60, loaded.recipe.post.edge.intensity)
+    }
 }

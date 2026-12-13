@@ -11,6 +11,7 @@ import android.provider.OpenableColumns
 import android.util.Size
 import android.system.Os
 import dev.cxo.filmpack.app.post.EdgeDefectSettings
+import dev.cxo.filmpack.app.post.EdgeDefects
 import dev.cxo.filmpack.app.post.EdgePosition
 import dev.cxo.filmpack.app.post.PostEditingSettings
 import dev.cxo.filmpack.core.NativeGrain8Geometry
@@ -100,6 +101,25 @@ internal class PhotoLibraryStore(
     private var damagedCatalogArchived = false
     private var loadWarning: String? = null
 
+    /** The catalog bytes this instance last loaded or wrote, with the file's
+     *  length and time at that moment. A save that encodes to the same bytes
+     *  while the file is untouched rewrites nothing: onPause, onSaveInstanceState
+     *  and every photo switch save whether or not anything changed. */
+    private var committed: ByteArray? = null
+    private var committedLength = -1L
+    private var committedTime = -1L
+
+    private fun recordCommitted(bytes: ByteArray) {
+        committed = bytes
+        committedLength = catalogFile.length()
+        committedTime = catalogFile.lastModified()
+    }
+
+    /** False once another writer or a failure has touched the catalog, which
+     *  sends the next save through the full validation again. */
+    private fun committedIsOnDisk(): Boolean = committedLength >= 0 &&
+        catalogFile.length() == committedLength && catalogFile.lastModified() == committedTime
+
     /** A recovered catalog is usable, but the user must be told which data was restored. */
     @Synchronized
     fun takeLoadWarning(): String? = loadWarning.also { loadWarning = null }
@@ -123,41 +143,77 @@ internal class PhotoLibraryStore(
     @Synchronized
     @Throws(IOException::class)
     fun load(): List<LibraryPhoto> {
+        val photos = loadCatalog()
+        // A thumbnail outlives its photo when a build finishes after the photo
+        // was removed, or when unreadable entries are dropped. filesDir is never
+        // reclaimed by the system, so they are collected here, once per load.
+        runCatching { pruneOrphanThumbnails(photos) }
+            .onFailure { DiagTrace.log(TAG, "THUMB_SWEEP failed", it) }
+        return photos
+    }
+
+    private fun loadCatalog(): List<LibraryPhoto> {
         loadWarning = null
         loaded = true
         blockedFailure = null
         damagedCatalogArchived = false
+        committed = null; committedLength = -1
         try {
             if (!catalogFile.exists()) {
                 if (!lastGoodFile.exists()) return emptyList()
-                val bytes = lastGoodFile.readBytes()
+                val bytes = readCatalog(lastGoodFile)
                 val photos = decodeCatalog(bytes)
                 atomicWrite(catalogFile, bytes)
+                recordCommitted(bytes)
                 loadWarning = "图库索引缺失，已从上次保存的备份恢复。"
                 return photos
             }
-            val bytes = catalogFile.readBytes()
+            // Refused by length, the index is still kept: copied aside unread,
+            // so that a new library can be started without clearing app data.
+            val bytes = try {
+                readCatalog(catalogFile)
+            } catch (oversized: IOException) {
+                val archived = copyAside(catalogFile)
+                damagedCatalogArchived = true
+                throw IOException("图库索引异常庞大，已保留为 ${archived.name}。", oversized)
+            }
             try {
-                return pruneUnreadable(decodeCatalog(bytes))
+                val photos = pruneUnreadable(decodeCatalog(bytes))
+                // pruneUnreadable saved and recorded by itself if it dropped entries.
+                if (committed == null) recordCommitted(bytes)
+                return photos
             } catch (unsupported: UnsupportedCatalogException) {
                 // Never reinterpret a newer schema as an empty library and overwrite it.
                 throw unsupported
-            } catch (invalid: Exception) {
+            } catch (invalid: Throwable) {
+                // Throwable: deeply nested JSON fails with StackOverflowError, and
+                // an index that fails like that must still be archived and replaced.
                 val archived = archiveDamagedCatalog(bytes)
                 damagedCatalogArchived = true
-                val backup = runCatching { lastGoodFile.readBytes().let { it to decodeCatalog(it) } }.getOrNull()
+                val backup = runCatching { readCatalog(lastGoodFile).let { it to decodeCatalog(it) } }.getOrNull()
                 if (backup != null) {
                     atomicWrite(catalogFile, backup.first)
+                    recordCommitted(backup.first)
                     loadWarning = "图库索引损坏，已恢复上次保存的备份；损坏文件已保留为 ${archived.name}。最近一次修改可能需要重新调整。"
                     return pruneUnreadable(backup.second)
                 }
                 throw IOException("图库索引损坏且没有可用备份，损坏文件已保留为 ${archived.name}。", invalid)
             }
-        } catch (failure: Exception) {
+        } catch (failure: Throwable) {
             val error = if (failure is IOException) failure else IOException("无法读取图库索引", failure)
             blockedFailure = error
             throw error
         }
+    }
+
+    /** The whole index, or an [IOException] when it is too large to be one.
+     *  A corrupt file of hundreds of megabytes is refused by its length, before
+     *  reading it whole runs out of memory. */
+    private fun readCatalog(file: File): ByteArray {
+        val length = file.length()
+        if (length > MAX_CATALOG_BYTES) throw IOException(
+            "图库索引异常庞大（${length / 1_048_576} MB，上限 ${MAX_CATALOG_BYTES / 1_048_576} MB），未读取")
+        return file.readBytes()
     }
 
     @Synchronized
@@ -169,7 +225,9 @@ internal class PhotoLibraryStore(
     @Throws(IOException::class)
     fun resetAfterLoadFailure() {
         check(blockedFailure != null && damagedCatalogArchived) { "当前图库不能重建，请先重试读取" }
-        atomicWrite(catalogFile, encodeCatalog(emptyList()))
+        val empty = encodeCatalog(emptyList())
+        atomicWrite(catalogFile, empty)
+        recordCommitted(empty)
         blockedFailure = null
         damagedCatalogArchived = false
         loadWarning = null
@@ -183,15 +241,20 @@ internal class PhotoLibraryStore(
         blockedFailure?.let { throw IOException("图库尚未恢复，未覆盖现有索引", it) }
         try {
             val bytes = encodeCatalog(photos)
+            // Nothing to commit when the bytes are the ones already on disk. The
+            // first save still runs so that the last-good backup comes to exist.
+            val previous = committed
+            if (previous != null && previous.size == bytes.size && previous.contentEquals(bytes) &&
+                committedIsOnDisk() && lastGoodFile.isFile) return
             // Keep the last committed, valid catalog independently of the in-progress write.
             if (catalogFile.exists()) {
-                val old = catalogFile.readBytes()
+                val old = readCatalog(catalogFile)
                 try {
                     decodeCatalog(old)
                 } catch (unsupported: UnsupportedCatalogException) {
                     blockedFailure = unsupported
                     throw unsupported
-                } catch (invalid: Exception) {
+                } catch (invalid: Throwable) {
                     val archived = archiveDamagedCatalog(old)
                     damagedCatalogArchived = true
                     val error = IOException("图库索引已损坏，未覆盖；原文件已保留为 ${archived.name}。请重新读取图库。", invalid)
@@ -201,7 +264,8 @@ internal class PhotoLibraryStore(
                 atomicWrite(lastGoodFile, old)
             }
             atomicWrite(catalogFile, bytes)
-        } catch (failure: Exception) {
+            recordCommitted(bytes)
+        } catch (failure: Throwable) {
             throw if (failure is IOException) failure else IOException("无法保存图库，请检查可用存储空间后重试", failure)
         }
     }
@@ -233,11 +297,38 @@ internal class PhotoLibraryStore(
         return archive
     }
 
+    /** The same evidence for an index that was never loaded into memory. */
+    private fun copyAside(source: File): File {
+        val archive = File(directory, "photo-library-v1.corrupt-${System.currentTimeMillis()}-${UUID.randomUUID()}.json")
+        try {
+            source.copyTo(archive)
+        } catch (failure: Exception) {
+            throw IOException("无法归档图库索引", failure)
+        }
+        return archive
+    }
+
+    private fun pruneOrphanThumbnails(photos: List<LibraryPhoto>) {
+        val kept = photos.mapTo(HashSet()) { it.id }
+        var removed = 0
+        thumbsDir.listFiles()?.forEach { file ->
+            val name = file.name
+            val stale = when {
+                name.endsWith(THUMB_SUFFIX) -> name.removeSuffix(THUMB_SUFFIX) !in kept
+                // A thumbnail still being written has a recent .tmp next to it.
+                name.endsWith(".tmp") -> System.currentTimeMillis() - file.lastModified() > THUMB_TMP_STALE_MS
+                else -> true
+            }
+            if (file.isFile && stale && file.delete()) removed++
+        }
+        if (removed > 0) DiagTrace.log(TAG, "THUMB_SWEEP orphans=$removed kept=${kept.size}")
+    }
+
     private fun encodeCatalog(photos: List<LibraryPhoto>): ByteArray {
         require(photos.map { it.id }.distinct().size == photos.size) { "图库照片ID重复" }
         val array = JSONArray()
         for (photo in photos) {
-            require(photo.id.isNotBlank() && photo.uriString.isNotBlank()) { "图库照片缺少ID或URI" }
+            require(isSafeId(photo.id) && photo.uriString.isNotBlank()) { "图库照片缺少ID或URI" }
             array.put(JSONObject().apply {
                 put("id", photo.id)
                 put("uri", photo.uriString)
@@ -262,7 +353,8 @@ internal class PhotoLibraryStore(
         val ids = mutableSetOf<String>()
         return List(items.length()) { i ->
             val obj = items.getJSONObject(i)
-            val id = obj.getString("id").also { require(it.isNotBlank() && ids.add(it)) }
+            // The id is also a thumbnail file name, so it may not carry a path.
+            val id = obj.getString("id").also { require(isSafeId(it) && ids.add(it)) }
             val uri = obj.getString("uri").also { require(it.isNotBlank()) }
             val name = obj.optString("displayName").ifBlank { "照片" }
             LibraryPhoto(id, uri, name, obj.optBoolean("isRaw", isRawName(name)),
@@ -543,13 +635,7 @@ internal class PhotoLibraryStore(
                     curve = ToneCurvePreset.entries.firstOrNull { it.name == pObj.optString("curve", "") }
                         ?: ToneCurvePreset.LINEAR,
                 ),
-                edge = EdgeDefectSettings(
-                    id = pObj.optString("edgeId", ""),
-                    intensity = pObj.optInt("edgeIntensity", 50).coerceIn(0, 100),
-                    position = EdgePosition.entries.firstOrNull { it.name == pObj.optString("edgePosition", "") }
-                        ?: EdgePosition.ALL,
-                    seed = pObj.optLong("edgeSeed", 0L),
-                ),
+                edge = decodeEdge(pObj),
             )
         } else PostEditingSettings()
 
@@ -561,10 +647,36 @@ internal class PhotoLibraryStore(
         )
     }
 
+    /** An edge effect this build no longer ships would fail every preview of the
+     *  photo, so it comes back switched off. An unreadable catalog keeps the
+     *  setting: a failed read must not erase it. */
+    private fun decodeEdge(obj: JSONObject): EdgeDefectSettings {
+        val edge = EdgeDefectSettings(
+            id = obj.optString("edgeId", ""),
+            intensity = obj.optInt("edgeIntensity", 50).coerceIn(0, 100),
+            position = EdgePosition.entries.firstOrNull { it.name == obj.optString("edgePosition", "") }
+                ?: EdgePosition.ALL,
+            seed = obj.optLong("edgeSeed", 0L),
+        )
+        if (edge.id.isEmpty()) return edge
+        val known = runCatching { EdgeDefects.catalog(appContext).any { it.id == edge.id } }.getOrDefault(true)
+        if (known) return edge
+        DiagTrace.log(TAG, "CATALOG drop-unknown-edge id=${edge.id}")
+        return edge.copy(id = "")
+    }
+
     companion object {
         private const val TAG = "CXOPerf"
         /** Current thumbnail cache generation written by [thumbnailFile]. */
         private const val THUMB_SUFFIX = "-v3.jpg"
+        /** An entry is well under a kilobyte; this is a library of tens of
+         *  thousands of photos, and anything past it is not a catalog. */
+        private const val MAX_CATALOG_BYTES = 16L * 1024L * 1024L
+        private const val THUMB_TMP_STALE_MS = 60L * 60L * 1000L
+        /** Entries are UUIDs. Anything else is tolerated only while it stays a
+         *  single, ordinary file name. */
+        private fun isSafeId(id: String): Boolean =
+            id.length in 1..128 && id.all { it.isLetterOrDigit() || it == '.' || it == '_' || it == '-' }
         private val RAW_EXTENSIONS = setOf(
             "dng", "rw2", "arw", "cr2", "cr3", "nef", "nrw", "orf", "raf", "pef", "srw", "raw", "iiq", "3fr"
         )

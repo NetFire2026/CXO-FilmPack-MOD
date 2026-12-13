@@ -20,16 +20,34 @@ class GrainPackStore(context: Context) : Closeable {
     private val context = context.applicationContext
     private val directory = File(this.context.filesDir,"grain").apply { mkdirs() }
     private val installed = File(directory,"native-grain8-v1.cxograinpack")
+    /** Fixed names, not createTempFile: a process killed mid-copy leaves one
+     * behind, and the next attempt overwrites it instead of writing another
+     * 130 MB beside it until the device runs out of space. */
+    private val importPart = File(directory,"import.part")
+    private val bundledPart = File(directory,"bundled.part")
     private var resources: NativeGrain8Resources? = null
     private var loader: PhotoGrainLoader? = null
 
+    init {
+        // Earlier versions used unique temp names, so a kill mid-copy could
+        // leave several of those behind for good.
+        directory.listFiles { file, _ -> file.name.endsWith(".part") }?.forEach {
+            if (it != importPart && it != bundledPart) it.delete()
+        }
+    }
+
+    // install, import, close and prepare all take the store's monitor: prepare
+    // is called from the render worker and the detail worker, and an import or
+    // a close must not swap the loader out from under either of them.
+    @Synchronized
     fun openInstalled(): List<String> {
         ensureInstalled()
         return openResources().catalog.definitions().map { it.identifier }
     }
 
+    @Synchronized
     fun importPack(uri: Uri, progress: (Int) -> Unit, cancelled: () -> Boolean): List<String> {
-        val temporary = File.createTempFile("import-", ".part",directory)
+        val temporary = importPart
         var candidate: NativeGrain8Resources? = null
         try {
             fun checkCancellation() {
@@ -110,7 +128,7 @@ class GrainPackStore(context: Context) : Closeable {
             }
             if (verified) return
         }
-        val temporary = File.createTempFile("bundled-", ".part", directory)
+        val temporary = bundledPart
         var candidate: NativeGrain8Resources? = null
         try {
             copyAndVerify(context.assets, BUNDLED_ASSET, temporary)
@@ -161,6 +179,7 @@ class GrainPackStore(context: Context) : Closeable {
         }
     }
 
+    @Synchronized
     override fun close() {
         loader?.clear(); loader=null; resources?.close(); resources=null
     }
