@@ -11,7 +11,7 @@ Android 胶片照片编辑器 · RAW 显影 · 颗粒 · 后处理
 ![Kotlin](https://img.shields.io/badge/Kotlin-NDK-967db4)
 [![License](https://img.shields.io/badge/许可-禁止商用-a57762)](LICENSE)
 
-**[下载 MOD 1.1.0](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/tag/v1.1.0-mod-jxl)** · [English](README.en.md) · [更新记录](docs/releases/1.1.0.md) · [反馈问题](https://github.com/NetFire2026/CXO-FilmPack-MOD/issues)
+**[下载 MOD 1.1.0](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/tag/v1.2.0-mod)** · [English](README.en.md) · [更新记录](docs/releases/1.1.0.md) · [反馈问题](https://github.com/NetFire2026/CXO-FilmPack-MOD/issues)
 
 </div>
 
@@ -59,7 +59,7 @@ Android 胶片照片编辑器 · RAW 显影 · 颗粒 · 后处理
 
 ## 安装
 
-在 [MOD Releases](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/tag/v1.1.0-mod-jxl) 下载 **CXO-FilmPack-MOD-1.1.0-jxl-fallback.apk**，允许安装来自该来源的应用后打开。MOD 版签名与官方版不同，无法直接覆盖安装官方版，可与官方版本共存。
+在 [MOD Releases](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/tag/v1.2.0-mod) 下载 **CXO-FilmPack-MOD-1.2.0-gps-indigo.apk**，允许安装来自该来源的应用后打开。MOD 版签名与官方版不同，无法直接覆盖安装官方版，可与官方版本共存。
 
 APK 已内置颗粒资源，日常使用无需另装资源包。图库记录原图位置和编辑配方，原文件需保留在授权位置；它不会复制或备份原图。
 
