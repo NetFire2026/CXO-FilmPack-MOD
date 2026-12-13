@@ -11,7 +11,7 @@ An Android photo editor for RAW development, film color, grain and finishing.
 ![Kotlin](https://img.shields.io/badge/Kotlin-NDK-967db4)
 [![License](https://img.shields.io/badge/License-Non--commercial-a57762)](LICENSE)
 
-**[Download MOD 1.1.0](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/tag/v1.1.0-mod-jxl)** · [简体中文](README.md) · [Release notes](docs/releases/1.1.0.md) · [Report an issue](https://github.com/NetFire2026/CXO-FilmPack-MOD/issues)
+**[Download MOD 1.1.0](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/tag/v1.2.0-mod)** · [简体中文](README.md) · [Release notes](docs/releases/1.1.0.md) · [Report an issue](https://github.com/NetFire2026/CXO-FilmPack-MOD/issues)
 
 </div>
 
@@ -57,7 +57,7 @@ Photos are processed on the device and do not need to be uploaded to a server.
 
 ## Install
 
-Download **CXO-FilmPack-MOD-1.1.0-jxl-fallback.apk** from the [MOD Release](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/tag/v1.1.0-mod-jxl) and allow installation from your chosen source. The MOD build uses a different package name (`dev.cxo.filmpack.mod`) and signing certificate from the official build, so it can be installed side by side with the official app.
+Download **CXO-FilmPack-MOD-1.2.0-gps-indigo.apk** from the [MOD Release](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/tag/v1.2.0-mod) and allow installation from your chosen source. The MOD build uses a different package name (`dev.cxo.filmpack.mod`) and signing certificate from the official build, so it can be installed side by side with the official app.
 
 The APK includes the grain resources; no separate pack is needed to use the app. The library stores source locations and editing recipes. Keep the original files at their authorized locations: the library does not copy or back them up.
 
