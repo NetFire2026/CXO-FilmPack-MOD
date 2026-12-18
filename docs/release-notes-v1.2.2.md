@@ -56,7 +56,7 @@
 
 ## 安装与资源包说明
 
-- **真机安装**：下载本 Release 附件 `CXO-FilmPack-MOD-1.2.2-perf.apk`（293.8 MiB，308,052,473 字节，SHA-256: `14bbc8d40bedf54c8a4ee818b31aae178e952d76e92e2695450e806e003f1c01`），直接安装到 Android 8.0+ 设备；颗粒包已内置，普通用户无需额外下载。
+- **真机安装**：下载本 Release 附件 `CXO-FilmPack-MOD-1.2.2-perf.apk`（293.8 MiB，308,052,473 字节，SHA-256: `fbda8c8284f558d4216806b871472d17c52712eb5dbcc120f50c43eded39a084`），直接安装到 Android 8.0+ 设备；颗粒包已内置，普通用户无需额外下载。
 - **源码构建大体积资源包**：`native-grain8-v1.cxograinpack` 与 FlashRaw 各 ABI 静态库托管在 [prebuilt-libraw Release](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/tag/prebuilt-libraw)，长期不变；构建方式见仓库 README。
 
 本项目采用非商业使用许可，详见仓库 LICENSE。
