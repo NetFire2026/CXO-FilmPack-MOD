@@ -12,7 +12,38 @@ function(cxo_hide_symbols target)
 endfunction()
 
 # RAW is independent of the optional ARM64-only RGB entry accelerator.
-set(RAW_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/libraw")
+#
+# The vendored LibRaw is compiled from a *patched copy* under the build tree, not
+# from vendor/libraw: local camera fixes go through cmake/patch-libraw.cmake so the
+# vendored tree keeps matching upstream, and so an upstream upgrade fails at
+# configure time instead of silently dropping a fix. The copy is keyed by a hash of
+# the patch inputs, so editing a patch re-stages it and nothing stale is reused.
+set(LIBRAW_VENDOR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/libraw")
+# replace_libraw() targets this directory; everything below compiles from it.
+set(LIBRAW_PATCH_DIR "${CMAKE_CURRENT_BINARY_DIR}/libraw-patched")
+set(RAW_SOURCE "${LIBRAW_PATCH_DIR}")
+file(GLOB LIBRAW_PATCH_INPUTS CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/libraw_patch.cmake"
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patch-libraw.cmake")
+set(_libraw_patch_fingerprint "")
+foreach(_patch_input ${LIBRAW_PATCH_INPUTS})
+    file(SHA256 "${_patch_input}" _patch_hash)
+    string(APPEND _libraw_patch_fingerprint "${_patch_hash}")
+endforeach()
+string(SHA256 LIBRAW_PATCH_HASH "${_libraw_patch_fingerprint}")
+set(LIBRAW_PATCH_STAMP "${RAW_SOURCE}/.patch-${LIBRAW_PATCH_HASH}")
+if(NOT EXISTS "${LIBRAW_PATCH_STAMP}")
+    message(STATUS "LibRaw: staging patched copy ${LIBRAW_PATCH_HASH}")
+    file(REMOVE_RECURSE "${RAW_SOURCE}")
+    foreach(_libraw_dir libraw src internal)
+        file(COPY "${LIBRAW_VENDOR}/${_libraw_dir}" DESTINATION "${RAW_SOURCE}")
+    endforeach()
+    foreach(_libraw_notice LICENSE.LGPL LICENSE.CDDL COPYRIGHT Changelog.txt)
+        file(COPY "${LIBRAW_VENDOR}/${_libraw_notice}" DESTINATION "${RAW_SOURCE}")
+    endforeach()
+    include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/patch-libraw.cmake")
+    file(WRITE "${LIBRAW_PATCH_STAMP}" "${LIBRAW_PATCH_HASH}")
+endif()
 file(GLOB_RECURSE RAW_SOURCES CONFIGURE_DEPENDS "${RAW_SOURCE}/src/*.cpp")
 # libraw_c_api.cpp defines the libraw_* C symbols that the FlashRaw compat
 # archive also exports; raw_bridge.cpp only uses the C++ class, so drop it.
@@ -24,6 +55,33 @@ target_include_directories(cxo_raw_vendor PUBLIC "${RAW_SOURCE}")
 target_compile_definitions(cxo_raw_vendor PUBLIC LIBRAW_NODLL LIBRAW_USE_AUTOPTR USE_ZLIB)
 target_compile_options(cxo_raw_vendor PRIVATE -O3)
 target_link_libraries(cxo_raw_vendor PUBLIC z)
+# Upstream libjpeg-turbo explicitly forbids add_subdirectory(). Build its pinned,
+# local source separately; no network access is performed by this build.
+include(ExternalProject)
+set(JPEG_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/libjpeg-turbo")
+set(JPEG_BINARY "${CMAKE_CURRENT_BINARY_DIR}/jpeg-build")
+file(MAKE_DIRECTORY "${JPEG_BINARY}")
+ExternalProject_Add(cxo_jpeg_vendor
+    SOURCE_DIR "${JPEG_SOURCE}"
+    BINARY_DIR "${JPEG_BINARY}"
+    CMAKE_ARGS
+        "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}"
+        "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
+        "-DCMAKE_BUILD_TYPE=Release"
+        "-DCMAKE_POSITION_INDEPENDENT_CODE=ON"
+        "-DANDROID_ABI=${ANDROID_ABI}"
+        "-DANDROID_PLATFORM=android-26"
+        "-DANDROID_STL=c++_static"
+        "-DENABLE_SHARED=OFF" "-DENABLE_STATIC=ON"
+        "-DWITH_TURBOJPEG=OFF" "-DWITH_TOOLS=OFF" "-DWITH_TESTS=OFF"
+        "-DWITH_SIMD=ON" "-DREQUIRE_SIMD=ON"
+    BUILD_COMMAND "${CMAKE_COMMAND}" --build <BINARY_DIR> --target jpeg-static --parallel 4
+    INSTALL_COMMAND ""
+    BUILD_BYPRODUCTS "${JPEG_BINARY}/libjpeg.a"
+)
+add_library(cxo_jpeg_static STATIC IMPORTED)
+set_target_properties(cxo_jpeg_static PROPERTIES IMPORTED_LOCATION "${JPEG_BINARY}/libjpeg.a")
+
 # Minimal embedded-profile Apple Linear DNG renderer. JPEG XL (Apple ProRAW
 # 10-bit) is decoded through the vendored libjxl 0.11.2 below.
 set(DNG_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dng-sdk/source")
@@ -35,11 +93,18 @@ target_include_directories(cxo_dng_sdk PUBLIC "${DNG_SOURCE}" "${CMAKE_CURRENT_S
     "${JXL_SOURCE}/lib/include" "${CMAKE_CURRENT_BINARY_DIR}/jxl-build/lib/include")
 target_compile_features(cxo_dng_sdk PUBLIC cxx_std_17)
 target_compile_definitions(cxo_dng_sdk PUBLIC qAndroid=1 qMacOS=0 qWinOS=0 qLinux=0
-    qDNGUseXMP=0 qDNGXMPFiles=0 qDNGXMPDocOps=0 qDNGUseLibJPEG=0 qDNGSupportVC5=0
+    qDNGUseXMP=0 qDNGXMPFiles=0 qDNGXMPDocOps=0 qDNGUseLibJPEG=1 qDNGSupportVC5=0
     qDNGThreadSafe=1 qDNGValidate=0 qDNGValidateTarget=0 qDNGUseStdInt=1
     JXL_STATIC_DEFINE)
 target_compile_options(cxo_dng_sdk PRIVATE -O3 -Wno-multichar -ffunction-sections -fdata-sections)
 target_link_libraries(cxo_dng_sdk PUBLIC z)
+# Lossy-JPEG LinearRaw tiles (DNG Compression=34892) are decoded by the SDK's
+# own DecodeLossyJPEG, which only exists when qDNGUseLibJPEG is on. Same pinned
+# libjpeg-turbo source as the JPEG writer bridge further down; jconfig.h lives
+# in the ExternalProject build tree, hence the dependency.
+target_include_directories(cxo_dng_sdk PUBLIC "${JPEG_SOURCE}/src" "${JPEG_BINARY}")
+target_link_libraries(cxo_dng_sdk PUBLIC cxo_jpeg_static)
+add_dependencies(cxo_dng_sdk cxo_jpeg_vendor)
 # Bundled libjxl 0.11.2 (matches DNG SDK 1.7.1) with its third_party deps
 # (highway, brotli, skcms). Static, decoder + encoder (dng_jxl.cpp uses both),
 # everything optional disabled; no network access is performed by this build.
@@ -78,8 +143,10 @@ if(ANDROID_ABI STREQUAL "armeabi-v7a")
     endforeach()
 endif()
 # FlashRaw fallback decoder (libraw-compat C API) for cameras outside LibRaw
-# 0.22.3's support set. Prebuilt per-ABI static archives named libraw.a; lld
-# extracts only referenced objects, so the archive size does not reach the APK.
+# 0.22.3's support set. Per-ABI static archives named libraw.a are built from
+# the vendored v0.7.0 source (vendor/flashraw-src) via
+# vendor/flashraw/build-from-source.sh; lld extracts only referenced objects,
+# so the archive size does not reach the APK.
 set(FLASHRAW_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/flashraw")
 add_library(cxo_flashraw STATIC IMPORTED)
 set_target_properties(cxo_flashraw PROPERTIES IMPORTED_LOCATION
@@ -92,7 +159,7 @@ target_compile_options(cxo_flashraw_fallback PRIVATE -O3 -Wall -Wextra -Werror)
 target_include_directories(cxo_flashraw_fallback PRIVATE "${FLASHRAW_SOURCE}/include")
 target_link_libraries(cxo_flashraw_fallback PUBLIC cxo_flashraw)
 
-add_library(cxo_raw SHARED raw_bridge.cpp apple_proraw_bridge.cpp)
+add_library(cxo_raw SHARED raw_bridge.cpp apple_proraw_bridge.cpp dng_shape.cpp)
 target_compile_features(cxo_raw PRIVATE cxx_std_17)
 target_compile_options(cxo_raw PRIVATE -O3 -Wall -Wextra -Werror)
 cxo_hide_symbols(cxo_raw)
@@ -106,7 +173,9 @@ if(NOT ANDROID_ABI STREQUAL "arm64-v8a")
     add_library(cxo_jpeg SHARED unsupported.cpp)
     add_library(cxo_pack SHARED unsupported.cpp)
     add_library(cxo_rawhsv SHARED unsupported.cpp)
-    foreach(_cxo_target cxo_pack cxo_film cxo_entry cxo_jpeg cxo_rawhsv)
+    add_library(cxo_cmm SHARED unsupported.cpp)
+    add_library(cxo_resample SHARED unsupported.cpp)
+    foreach(_cxo_target cxo_pack cxo_film cxo_entry cxo_jpeg cxo_rawhsv cxo_cmm cxo_resample)
         cxo_hide_symbols(${_cxo_target})
         target_link_options(${_cxo_target} PRIVATE -Wl,-z,max-page-size=16384)
     endforeach()
@@ -118,7 +187,7 @@ target_compile_features(cxo_film PRIVATE cxx_std_17)
 # Exact RGB film kernel: every binary32 rounding point must survive, matching
 # the Kotlin gold reference. The scalar port uses no FMA and FE_TONEAREST.
 target_include_directories(cxo_film PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-target_compile_options(cxo_film PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off -frounding-math)
+target_compile_options(cxo_film PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off -frounding-math -fno-math-errno)
 cxo_hide_symbols(cxo_film)
 target_link_options(cxo_film PRIVATE -Wl,-z,max-page-size=16384)
 target_link_libraries(cxo_film PRIVATE m)
@@ -147,33 +216,7 @@ cxo_hide_symbols(cxo_entry)
 target_link_options(cxo_entry PRIVATE -Wl,-z,max-page-size=16384)
 target_link_libraries(cxo_entry PRIVATE m)
 
-# Upstream libjpeg-turbo explicitly forbids add_subdirectory(). Build its pinned,
-# local source separately; no network access is performed by this build.
-include(ExternalProject)
-set(JPEG_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/libjpeg-turbo")
-set(JPEG_BINARY "${CMAKE_CURRENT_BINARY_DIR}/jpeg-build")
-file(MAKE_DIRECTORY "${JPEG_BINARY}")
-ExternalProject_Add(cxo_jpeg_vendor
-    SOURCE_DIR "${JPEG_SOURCE}"
-    BINARY_DIR "${JPEG_BINARY}"
-    CMAKE_ARGS
-        "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}"
-        "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
-        "-DCMAKE_BUILD_TYPE=Release"
-        "-DCMAKE_POSITION_INDEPENDENT_CODE=ON"
-        "-DANDROID_ABI=${ANDROID_ABI}"
-        "-DANDROID_PLATFORM=android-26"
-        "-DANDROID_STL=c++_static"
-        "-DENABLE_SHARED=OFF" "-DENABLE_STATIC=ON"
-        "-DWITH_TURBOJPEG=OFF" "-DWITH_TOOLS=OFF" "-DWITH_TESTS=OFF"
-        "-DWITH_SIMD=ON" "-DREQUIRE_SIMD=ON"
-    BUILD_COMMAND "${CMAKE_COMMAND}" --build <BINARY_DIR> --target jpeg-static --parallel 4
-    INSTALL_COMMAND ""
-    BUILD_BYPRODUCTS "${JPEG_BINARY}/libjpeg.a"
-)
-add_library(cxo_jpeg_static STATIC IMPORTED)
-set_target_properties(cxo_jpeg_static PROPERTIES IMPORTED_LOCATION "${JPEG_BINARY}/libjpeg.a")
-add_library(cxo_jpeg SHARED jpeg_bridge.cpp)
+add_library(cxo_jpeg SHARED jpeg_bridge.cpp jpeg_source.cpp)
 add_dependencies(cxo_jpeg cxo_jpeg_vendor)
 target_compile_features(cxo_jpeg PRIVATE cxx_std_17)
 target_include_directories(cxo_jpeg PRIVATE "${JPEG_SOURCE}/src" "${JPEG_BINARY}")
@@ -181,3 +224,24 @@ target_compile_options(cxo_jpeg PRIVATE -O3 -Wall -Wextra -Werror)
 cxo_hide_symbols(cxo_jpeg)
 target_link_options(cxo_jpeg PRIVATE -Wl,-z,max-page-size=16384)
 target_link_libraries(cxo_jpeg PRIVATE cxo_jpeg_static)
+
+# Exact output CMM tetrahedral interpolation: the LittleCMS TetrahedralInterp16
+# integer evaluator behind FixedWideGamutToSrgb (see cmm.cpp). Same rounding
+# discipline as cxo_film: no FMA, no fast-math, ties-to-even, so the ARM64
+# output matches the Kotlin reference bit for bit.
+add_library(cxo_cmm SHARED cmm.cpp)
+target_compile_features(cxo_cmm PRIVATE cxx_std_17)
+target_compile_options(cxo_cmm PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off -frounding-math)
+cxo_hide_symbols(cxo_cmm)
+target_link_options(cxo_cmm PRIVATE -Wl,-z,max-page-size=16384)
+
+# Exact area downscale kernel behind ExportImageWriter.AreaRows (see
+# resample.cpp). The vertical pass runs in int32: 16 source pixels per NEON
+# iteration, scalar tail; the horizontal pass is scalar with exact int64
+# rounding. Output matches the Kotlin reference bit for bit.
+add_library(cxo_resample SHARED resample.cpp)
+target_compile_features(cxo_resample PRIVATE cxx_std_17)
+target_compile_options(cxo_resample PRIVATE -O3 -Wall -Wextra -Werror)
+cxo_hide_symbols(cxo_resample)
+target_link_options(cxo_resample PRIVATE -Wl,-z,max-page-size=16384)
+

@@ -5,6 +5,13 @@ plugins { id("org.jetbrains.kotlin.jvm") }
 kotlin { compilerOptions { jvmTarget.set(JvmTarget.JVM_17) } }
 tasks.withType<JavaExec>().configureEach { workingDir(rootProject.projectDir) }
 
+// Local verification fixtures are machine-specific. Override with
+// -PcxoEvidenceRoot=... or CXO_EVIDENCE_ROOT so CI/other machines can build
+// without editing this script.
+val evidenceRoot = providers.gradleProperty("cxoEvidenceRoot")
+    .orElse(providers.environmentVariable("CXO_EVIDENCE_ROOT"))
+    .orElse("/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence").get()
+
 java {
     sourceCompatibility = JavaVersion.VERSION_17
     targetCompatibility = JavaVersion.VERSION_17
@@ -62,9 +69,9 @@ val verifyEntryExact = tasks.register<JavaExec>("verifyEntryExact") {
     classpath = verification.runtimeClasspath
     mainClass.set("dev.cxo.filmpack.core.EntryExactVerificationKt")
     args(
-        "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/eir-interface-20261101/native-render-widegamut-application.tif.after.actual-entry-grid.bin",
-        "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/eir-interface-20261101/native-render-widegamut-application.tif.after.root.q15-rgb.bin",
-        "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/eir-interface-20261101/native-render-widegamut-application.tif.after.entry.q15-rgb.bin",
+        "${evidenceRoot}/eir-interface-20261101/native-render-widegamut-application.tif.after.actual-entry-grid.bin",
+        "${evidenceRoot}/eir-interface-20261101/native-render-widegamut-application.tif.after.root.q15-rgb.bin",
+        "${evidenceRoot}/eir-interface-20261101/native-render-widegamut-application.tif.after.entry.q15-rgb.bin",
         "1024",
     )
 }
@@ -168,9 +175,9 @@ val verifyStreamingJpeg = tasks.register<JavaExec>("verifyStreamingJpeg") {
     mainClass.set("dev.cxo.filmpack.core.StreamingJpegVerificationKt")
     args(
         project.findProperty("jpegOutput")?.toString()
-            ?: "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/product-intensity-export-20261101/encoder-fixtures",
-        "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/product-delivery-20261101/photos/photo-mosaic.png",
-        "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/product-intensity-export-20261101/vendor/jpeg-js-encoder.js",
+            ?: "${evidenceRoot}/product-intensity-export-20261101/encoder-fixtures",
+        "${evidenceRoot}/product-delivery-20261101/photos/photo-mosaic.png",
+        "${evidenceRoot}/product-intensity-export-20261101/vendor/jpeg-js-encoder.js",
     )
 }
 tasks.check { dependsOn(verifyStreamingJpeg) }
@@ -225,7 +232,7 @@ val verifyNativeGrainPreparation = tasks.register<JavaExec>("verifyNativeGrainPr
     mainClass.set("dev.cxo.filmpack.core.GrainPreparationVerificationKt")
     args(
         "core/local-data/grain/adobe-to-widegamut.lcmsbin",
-        "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/grain-20261101/cmm-isolation/native-render-native-q15-grid-apply.tif.q15-lut-grid.bin",
+        "${evidenceRoot}/grain-20261101/cmm-isolation/native-render-native-q15-grid-apply.tif.q15-lut-grid.bin",
         "core/local-data/grain/portra400-preparation.golden",
         "core/local-data/grain/portra400-end-to-end.golden",
         "core/local-data/grain/multifilm-preparation.golden",
@@ -251,7 +258,7 @@ val verifyNativeGrainCatalog = tasks.register<JavaExec>("verifyNativeGrainCatalo
         "core/local-data/grain",
         "core/local-data/grain/adobe-to-widegamut.lcmsbin",
         "core/local-data/grain/catalog-validation.golden",
-        "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/grain-20261101/catalog-validation",
+        "${evidenceRoot}/grain-20261101/catalog-validation",
     )
 }
 
@@ -279,7 +286,7 @@ val verifyNativeGrainGeometry = tasks.register<JavaExec>("verifyNativeGrainGeome
     dependsOn(verification.classesTaskName)
     classpath = verification.runtimeClasspath
     mainClass.set("dev.cxo.filmpack.core.GrainGeometryVerificationKt")
-    args("core/local-data/grain", "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/grain-20261101")
+    args("core/local-data/grain", "${evidenceRoot}/grain-20261101")
 }
 
 tasks.check { dependsOn(verifyNativeGrainGeometry) }
@@ -379,7 +386,7 @@ val verifyRawFidelityProfile = tasks.register<JavaExec>("verifyRawFidelityProfil
     dependsOn(verification.classesTaskName)
     classpath = verification.runtimeClasspath
     mainClass.set("dev.cxo.filmpack.core.RawFidelityProfileVerificationKt")
-    args("/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/raw-fidelity-20261103")
+    args("${evidenceRoot}/raw-fidelity-20261103")
 }
 tasks.named("check") { dependsOn(verifyRawFidelityProfile) }
 
@@ -429,7 +436,7 @@ val verifyRawPostCurveConstruction = tasks.register<JavaExec>("verifyRawPostCurv
     dependsOn(verification.classesTaskName)
     classpath = verification.runtimeClasspath
     mainClass.set("dev.cxo.filmpack.core.RawPostCurveConstructionVerificationKt")
-    args("/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/raw-fidelity-20261103")
+    args("${evidenceRoot}/raw-fidelity-20261103")
 }
 tasks.named("check") { dependsOn(verifyRawPostCurveConstruction) }
 
@@ -445,7 +452,7 @@ val verifyRawFixedNative = tasks.register<JavaExec>("verifyRawFixedNative") {
     dependsOn(verification.classesTaskName)
     classpath = verification.runtimeClasspath
     mainClass.set("dev.cxo.filmpack.core.RawFixedNativeVerificationKt")
-    args("core/local-data", "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/raw-fidelity-20261103/native")
+    args("core/local-data", "${evidenceRoot}/raw-fidelity-20261103/native")
 }
 tasks.named("check") { dependsOn(verifyRawFixedNative) }
 
@@ -453,7 +460,7 @@ val verifyRawRgb = tasks.register<JavaExec>("verifyRawRgb") {
     dependsOn(verification.classesTaskName)
     classpath = verification.runtimeClasspath
     mainClass.set("dev.cxo.filmpack.core.RawRgbFilmVerificationKt")
-    val nativeDir = "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/raw-fidelity-20261103/native"
+    val nativeDir = "${evidenceRoot}/raw-fidelity-20261103/native"
     args(listOf("eir", "hie", "tealandpink").flatMap { film ->
         listOf("p1040758", "p1176257").map { photo -> "$nativeDir/small-grid-s1rii-$photo-$film-raw-grid17-v1" }
     })
@@ -465,7 +472,7 @@ val verifyRawRgbContext = tasks.register<JavaExec>("verifyRawRgbContext") {
     classpath = verification.runtimeClasspath
     mainClass.set("dev.cxo.filmpack.core.RawRgbContextVerificationKt")
     args("core/local-data/raw-rgb-contexts",
-        "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/raw-fidelity-20261103/native")
+        "${evidenceRoot}/raw-fidelity-20261103/native")
 }
 tasks.named("check") { dependsOn(verifyRawRgbContext) }
 
@@ -473,7 +480,7 @@ val verifyRawProviderBw = tasks.register<JavaExec>("verifyRawProviderBw") {
     dependsOn(verification.classesTaskName)
     classpath = verification.runtimeClasspath
     mainClass.set("dev.cxo.filmpack.core.RawProviderBwVerificationKt")
-    args("/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/raw-fidelity-20261103/native",
+    args("${evidenceRoot}/raw-fidelity-20261103/native",
         "core/local-data/raw-provider-bw-staging")
 }
 tasks.named("check") { dependsOn(verifyRawProviderBw) }
@@ -482,10 +489,10 @@ val verifyRawNegativeProvider = tasks.register<JavaExec>("verifyRawNegativeProvi
     dependsOn(verification.classesTaskName)
     classpath = verification.runtimeClasspath
     mainClass.set("dev.cxo.filmpack.core.RawNegativeProviderVerificationKt")
-    args("core/local-data", "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/raw-fidelity-20261103/native",
-        "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/raw-fidelity-20261103/reference/raw-negative-provider-index.tsv",
+    args("core/local-data", "${evidenceRoot}/raw-fidelity-20261103/native",
+        "${evidenceRoot}/raw-fidelity-20261103/reference/raw-negative-provider-index.tsv",
         "core/build/verification/raw-negative-provider-batch.json",
-        "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/raw-fidelity-20261103/reference/raw-provider-static-curves")
+        "${evidenceRoot}/raw-fidelity-20261103/reference/raw-provider-static-curves")
 }
 
 val verifyRawRenderingParameters = tasks.register<JavaExec>("verifyRawRenderingParameters") {
@@ -501,7 +508,7 @@ val verifyRawTargetFidelity = tasks.register<JavaExec>("verifyRawTargetFidelity"
     classpath = verification.runtimeClasspath
     mainClass.set("dev.cxo.filmpack.core.RawTargetFidelityVerificationKt")
     args("core/local-data/raw-target-fidelity.golden", "core/local-data/raw-negative-providers/catalog.cxornp",
-        "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/raw-fidelity-20261103/reference/raw-negative-provider-index.tsv")
+        "${evidenceRoot}/raw-fidelity-20261103/reference/raw-negative-provider-index.tsv")
 }
 tasks.named("check") { dependsOn(verifyRawTargetFidelity) }
 
@@ -509,18 +516,18 @@ val verifyRawNegativeProviderLifecycle = tasks.register<JavaExec>("verifyRawNega
     dependsOn(verification.classesTaskName)
     classpath = verification.runtimeClasspath
     mainClass.set("dev.cxo.filmpack.core.RawNegativeProviderVerificationKt")
-    args("core/local-data", "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/raw-fidelity-20261103/native",
-        "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/raw-fidelity-20261103/reference/raw-negative-provider-lifecycle-index.tsv",
+    args("core/local-data", "${evidenceRoot}/raw-fidelity-20261103/native",
+        "${evidenceRoot}/raw-fidelity-20261103/reference/raw-negative-provider-lifecycle-index.tsv",
         "core/build/verification/raw-negative-provider-lifecycle.json",
-        "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/raw-fidelity-20261103/reference/raw-provider-static-curves", "136")
+        "${evidenceRoot}/raw-fidelity-20261103/reference/raw-provider-static-curves", "136")
 }
 
 val verifyRawScaleFilterStage = tasks.register<JavaExec>("verifyRawScaleFilterStage") {
     dependsOn(verification.classesTaskName)
     classpath = verification.runtimeClasspath
     mainClass.set("dev.cxo.filmpack.core.RawScaleFilterStageVerificationKt")
-    args("/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/raw-fidelity-20261103/native",
-        "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/raw-fidelity-20261103/reference/negative-stage-oracle-index.tsv",
+    args("${evidenceRoot}/raw-fidelity-20261103/native",
+        "${evidenceRoot}/raw-fidelity-20261103/reference/negative-stage-oracle-index.tsv",
         "core/build/verification/raw-scale-filter-stage.json")
 }
 tasks.named("check") { dependsOn(verifyRawScaleFilterStage) }
@@ -529,7 +536,7 @@ val verifyRawRenderingScales = tasks.register<JavaExec>("verifyRawRenderingScale
     dependsOn(verification.classesTaskName)
     classpath = verification.runtimeClasspath
     mainClass.set("dev.cxo.filmpack.core.RawRenderingScalesVerificationKt")
-    args("/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/raw-fidelity-20261103/reference/raw-rendering-scales-oracle.tsv",
+    args("${evidenceRoot}/raw-fidelity-20261103/reference/raw-rendering-scales-oracle.tsv",
         "core/build/verification/raw-rendering-scales.json")
 }
 tasks.named("check") { dependsOn(verifyRawRenderingScales) }
@@ -538,8 +545,8 @@ val verifyRawColorIntentEstimator = tasks.register<JavaExec>("verifyRawColorInte
     dependsOn(verification.classesTaskName)
     classpath = verification.runtimeClasspath
     mainClass.set("dev.cxo.filmpack.core.RawColorIntentEstimatorVerificationKt")
-    val reference = "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/raw-fidelity-20261103/reference"
-    args("/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/raw-fidelity-20261103/native",
+    val reference = "${evidenceRoot}/raw-fidelity-20261103/reference"
+    args("${evidenceRoot}/raw-fidelity-20261103/native",
         "$reference/negative-intent-general-oracle-index.tsv",
         "$reference/negative-subsample-oracle-index.tsv",
         "core/build/verification/raw-color-intent.json",
@@ -555,7 +562,7 @@ val verifyRawS9Profile = tasks.register<JavaExec>("verifyRawS9Profile") {
     dependsOn(verification.classesTaskName)
     classpath = verification.runtimeClasspath
     mainClass.set("dev.cxo.filmpack.core.RawS9ProfileVerificationKt")
-    val reference = "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/raw-fidelity-20261103/reference"
+    val reference = "${evidenceRoot}/raw-fidelity-20261103/reference"
     args("core/local-data", "$reference/s9-native-fidelity-oracle.tsv", "$reference/s9-native-wb-oracle.tsv",
         "core/build/verification/raw-s9-profile.json")
 }
@@ -565,7 +572,7 @@ val verifyRawStaticProviders = tasks.register<JavaExec>("verifyRawStaticProvider
     dependsOn(verification.classesTaskName)
     classpath = verification.runtimeClasspath
     mainClass.set("dev.cxo.filmpack.core.RawStaticProviderVerificationKt")
-    val evidence = "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/raw-fidelity-20261103"
+    val evidence = "${evidenceRoot}/raw-fidelity-20261103"
     args("core/local-data", "$evidence/native", "$evidence/reference/raw-static-provider-oracle-index.tsv",
         "core/build/verification/raw-static-providers.json")
 }
@@ -575,7 +582,7 @@ val verifyRawRenderingIntent = tasks.register<JavaExec>("verifyRawRenderingInten
     dependsOn(verification.classesTaskName)
     classpath = verification.runtimeClasspath
     mainClass.set("dev.cxo.filmpack.core.RawRenderingIntentVerificationKt")
-    val evidence = "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/raw-fidelity-20261103"
+    val evidence = "${evidenceRoot}/raw-fidelity-20261103"
     args("$evidence/native", "$evidence/reference/rendering-intent-oracle-index.tsv",
         "core/build/verification/raw-rendering-intent.json")
 }
@@ -585,7 +592,7 @@ val verifyRawCameraBwProviders = tasks.register<JavaExec>("verifyRawCameraBwProv
     dependsOn(verification.classesTaskName)
     classpath = verification.runtimeClasspath
     mainClass.set("dev.cxo.filmpack.core.RawCameraBwProviderVerificationKt")
-    val evidence = "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/raw-fidelity-20261103"
+    val evidence = "${evidenceRoot}/raw-fidelity-20261103"
     args("$evidence/reference/camera-bw-static-fixture-v1.bin", "$evidence/native",
         "core/build/verification/raw-camera-bw-providers.json")
 }
@@ -595,7 +602,7 @@ val verifyRawSpecialStaticProviders = tasks.register<JavaExec>("verifyRawSpecial
     dependsOn(verification.classesTaskName)
     classpath = verification.runtimeClasspath
     mainClass.set("dev.cxo.filmpack.core.RawSpecialStaticProviderVerificationKt")
-    val evidence = "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/raw-fidelity-20261103"
+    val evidence = "${evidenceRoot}/raw-fidelity-20261103"
     args("core/local-data", "$evidence/native", "$evidence/reference/specialized-hsv-bw-native-oracle-index.tsv",
         "$evidence/reference/rgb-specialized-native-oracle-index.tsv",
         "core/build/verification/raw-special-static-providers.json")
@@ -606,7 +613,7 @@ val verifyRawStrength = tasks.register<JavaExec>("verifyRawStrength") {
     dependsOn(verification.classesTaskName)
     classpath = verification.runtimeClasspath
     mainClass.set("dev.cxo.filmpack.core.RawStrengthVerificationKt")
-    args("core/local-data", "/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/raw-fidelity-20261103/native",
+    args("core/local-data", "${evidenceRoot}/raw-fidelity-20261103/native",
         "core/build/verification/raw-strength.json")
 }
 tasks.named("check") { dependsOn(verifyRawStrength) }
@@ -637,7 +644,7 @@ val verifyDngColorStage = tasks.register<JavaExec>("verifyDngColorStage") {
     dependsOn(verification.classesTaskName)
     classpath = verification.runtimeClasspath
     mainClass.set("dev.cxo.filmpack.core.DngColorStageVerificationKt")
-    args("/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence/apple-proraw-native-20261106")
+    args("${evidenceRoot}/apple-proraw-native-20261106")
 }
 tasks.named("check") { dependsOn(verifyDngColorStage) }
 
@@ -647,3 +654,17 @@ val verifyRawTone = tasks.register<JavaExec>("verifyRawTone") {
     mainClass.set("dev.cxo.filmpack.core.RawToneCurveVerificationKt")
 }
 tasks.named("check") { dependsOn(verifyRawTone) }
+
+// Offline diagnostic (not part of check): probe the Indigo q15 dump through
+// the film chain. Usage:
+//   ./gradlew :core:indigoFilmProbe -PprobeArgs="<ppm>|<localData>|<temperature>|<filmId>|<outDir>|<decimate>"
+val indigoFilmProbe = tasks.register<JavaExec>("indigoFilmProbe") {
+    dependsOn(verification.classesTaskName)
+    classpath = verification.runtimeClasspath
+    mainClass.set("dev.cxo.filmpack.core.IndigoFilmProbeKt")
+    jvmArgs("-Xmx4g")
+    args = ((findProperty("probeArgs") as String?)?.split('|') ?: listOf(
+        "../verify-q15.ppm", "core/local-data", "4590.1",
+        "ColorModeArgentiqueKodakPortra400", "../indigo-probe", "4",
+    ))
+}

@@ -1,0 +1,2 @@
+# Markdown 统一使用 LF，避免跨平台编辑（如 Morz / Windows 编辑器）产生整文 diff
+*.md text eol=lf

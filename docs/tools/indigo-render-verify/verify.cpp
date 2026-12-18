@@ -16,22 +16,38 @@
 #include "dng_file_stream.h"
 #include "dng_gain_map.h"
 #include "dng_host.h"
+#include "dng_area_task.h"
 #include "dng_image.h"
 #include "dng_info.h"
 #include "dng_negative.h"
 #include "dng_render.h"
+#include "dng_temperature.h"
 #include "dng_tag_values.h"
 #include "indigo_render.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
+
+// Case-folded copy, mirroring the bridge's Software-tag admission check.
+std::string asciiLower(const char *text) {
+    std::string out;
+    if (!text) return out;
+    out.reserve(std::strlen(text));
+    for (const char c : std::string(text))
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    return out;
+}
 
 void fail(const char *what) {
     std::printf("FAIL %s\n", what);
@@ -50,8 +66,96 @@ struct LoadedImage {
     double baselineExposure = 0.0;
 };
 
+// Same partitioning as the bridge's CxoThreadedHost (multi-threaded
+// dng_area_task execution, whole-tile row/column partitions). No sniffer.
+class VerifyThreadedHost final : public dng_host {
+    const uint32 fThreads;
+public:
+    VerifyThreadedHost()
+        : dng_host(nullptr, nullptr)
+        , fThreads([] {
+              const uint32 cores = std::thread::hardware_concurrency();
+              return cores ? std::min<uint32>(cores, 8u) : 4u;
+          } ()) {}
+
+    uint32 PerformAreaTaskThreads () override {
+        return fThreads;
+    }
+
+    void PerformAreaTask (dng_area_task &task,
+                          const dng_rect &area,
+                          dng_area_task_progress *progress) override {
+
+        const uint32 threads = std::min<uint32> (task.MaxThreads (), fThreads);
+
+        if (threads <= 1) {
+            dng_area_task::Perform (task, area, &Allocator (), nullptr, progress);
+            return;
+        }
+
+        const dng_point tileSize (task.FindTileSize (area));
+        const int32 tileW = std::max<int32> (tileSize.h, 1);
+        const int32 tileH = std::max<int32> (tileSize.v, 1);
+        const int32 cols = (area.r - area.l + tileW - 1) / tileW;
+        const int32 rows = (area.b - area.t + tileH - 1) / tileH;
+        const bool byRows = (uint32) rows >= threads;
+
+        const uint32 used = std::min<uint32> (threads, (uint32) (byRows ? rows : cols));
+
+        task.Start (used, area, tileSize, &Allocator (), nullptr);
+
+        try {
+            std::vector<std::thread> workers;
+            std::mutex failureMutex;
+            std::exception_ptr failure;
+
+            const int32 span = (int32) ((byRows ? rows : cols) + used - 1) / (int32) used;
+
+            for (uint32 i = 0; i < used; ++i) {
+                const int32 first = (int32) i * span;
+                if (first >= (byRows ? rows : cols)) break;
+                const int32 last = (i + 1 == used)
+                    ? (byRows ? rows : cols)
+                    : std::min (first + span, byRows ? rows : cols);
+                const dng_rect part = byRows
+                    ? dng_rect (area.t + first * tileH, area.l,
+                                area.t + last * tileH, area.r)
+                    : dng_rect (area.t, area.l + first * tileW,
+                                area.b, area.l + last * tileW);
+                workers.emplace_back ([&task, part, &tileSize, i,
+                                       &failure, &failureMutex] {
+                    try {
+                        task.ProcessOnThread (i, part, tileSize, nullptr, nullptr);
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lock (failureMutex);
+                        if (!failure) failure = std::current_exception ();
+                    }
+                });
+            }
+
+            for (auto &w : workers) w.join ();
+
+            if (failure) std::rethrow_exception (failure);
+
+        } catch (...) {
+            task.Finish (used);
+            throw;
+        }
+
+        task.Finish (used);
+    }
+};
+
 void load(const char *path, LoadedImage &out) {
-    dng_host host;
+    // CXO_THREADS=1 (default): plain single-thread host, the 12-13 behaviour.
+    // CXO_THREADS=N>1: the bridge's CxoThreadedHost partitioning, to
+    // reproduce on-device brightness anomalies locally.
+    bool useThreads = false;
+    if (const char *t = std::getenv("CXO_THREADS")) useThreads = std::atoi(t) > 1;
+    dng_host plain;
+    VerifyThreadedHost threaded;
+    dng_host &host = useThreads ? static_cast<dng_host &>(threaded) : plain;
+    std::printf("host: %s\n", useThreads ? "threaded" : "single");
     dng_file_stream stream(path);
     dng_info info;
     info.Parse(host, stream); info.PostParse(host);
@@ -111,7 +215,7 @@ cxo_indigo::RowContext contextFor(const LoadedImage &loaded,
     ctx.pgtm = pgtm;
     ctx.exposureWeightGain = static_cast<float>(std::exp2(loaded.baselineExposure));
     ctx.baselineScale = static_cast<float>(std::exp2(loaded.baselineExposure));
-    ctx.hasToneCurve = loaded.profile.ToneCurve().fCoord.size() >= 2;
+    ctx.hasToneCurve = loaded.profile.ToneCurve().IsValid();
     ctx.toneLut = cxo_indigo::ToneCurveLut(loaded.profile.ToneCurve());
     const dng_function_zero_offset zeroOffset(loaded.negative->Stage3BlackLevelNormalized());
     ctx.hasBlack = loaded.negative->Stage3BlackLevel() != 0;
@@ -119,6 +223,40 @@ cxo_indigo::RowContext contextFor(const LoadedImage &loaded,
     ctx.zeroScale = zeroOffset.fScale;
     ctx.tablesData = tables;
     ctx.overrange = loaded.profile.IsHDR();
+    // 12-14 bridge parity: apply the profile's HueSatMap and LookTable exactly
+    // like dng_render does. Tables are leaked intentionally — verifier exits.
+    {
+        static dng_memory_allocator allocator;
+        AutoPtr<dng_hue_sat_map> hueSatMap(
+            loaded.profile.HueSatMapForWhite(loaded.spec->WhiteXY()));
+        AutoPtr<dng_1d_table> hueSatEncode, hueSatDecode;
+        if (loaded.profile.HueSatMapEncoding() != encoding_Linear)
+            BuildHueSatMapEncodingTable(allocator, loaded.profile.HueSatMapEncoding(),
+                                        hueSatEncode, hueSatDecode, false);
+        AutoPtr<dng_hue_sat_map> lookTable;
+        AutoPtr<dng_1d_table> lookEncode, lookDecode;
+        if (loaded.profile.HasLookTable()) {
+            lookTable.Reset(new dng_hue_sat_map(loaded.profile.LookTable()));
+            if (loaded.profile.LookTableEncoding() != encoding_Linear)
+                BuildHueSatMapEncodingTable(allocator, loaded.profile.LookTableEncoding(),
+                                            lookEncode, lookDecode, false);
+        }
+        std::printf("profile tables: hueSatMap=%d hueSatEnc=%d lookTable=%d lookEnc=%d (encoding hs=%d lt=%d)\n",
+                    hueSatMap.Get() != nullptr, hueSatEncode.Get() != nullptr,
+                    lookTable.Get() != nullptr, lookEncode.Get() != nullptr,
+                    int(loaded.profile.HueSatMapEncoding()), int(loaded.profile.LookTableEncoding()));
+        std::printf("baselineExposure=%.4f (scale=%.3f) toneCurve pts:", loaded.baselineExposure,
+                    std::exp2(loaded.baselineExposure));
+        for (const auto &p : loaded.profile.ToneCurve().fCoord)
+            std::printf(" [%.3f,%.3f]", p.h, p.v);
+        std::printf("\n");
+        ctx.hueSatMap = hueSatMap.Release();
+        ctx.hueSatEncode = hueSatEncode.Release();
+        ctx.hueSatDecode = hueSatDecode.Release();
+        ctx.lookTable = lookTable.Release();
+        ctx.lookEncode = lookEncode.Release();
+        ctx.lookDecode = lookDecode.Release();
+    }
     return ctx;
 }
 
@@ -152,6 +290,12 @@ void admit(const char *path) {
             ifd.fSamplesPerPixel == 3;
         if (!cfa && !linear) { std::printf("ADMIT: reject (photometric=%d spp=%d)\n",
             int(ifd.fPhotometricInterpretation), int(ifd.fSamplesPerPixel)); return; }
+        // EXIF Software (tag 305): must be read before negative->Parse, which
+        // takes ownership of info.fExif and leaves it null.
+        bool softwareIndigo = false;
+        if (info.fExif.Get() && info.fExif->fSoftware.NotEmpty())
+            softwareIndigo = asciiLower(info.fExif->fSoftware.Get())
+                                 .find("indigo") != std::string::npos;
         dng_camera_profile_id profileId;
         dng_camera_profile profile;
         AutoPtr<dng_negative> negative(host.Make_dng_negative());
@@ -159,10 +303,11 @@ void admit(const char *path) {
         if (!negative->GetProfileByID(profileId, profile)) { std::printf("ADMIT: reject (no profile)\n"); return; }
         const bool hasTables = profile.HasMaskedRGBTables() && !profile.MaskedRGBTables().IsNOP();
         const std::string name = profile.Name().Get();
-        const bool indigoName = name.find("Bonsai Embedded Color Profile SDR") != std::string::npos;
-        std::printf("ADMIT: %s (shape=%s tables=%d bonsaiName=%d profile='%s')\n",
-                    (hasTables || indigoName) ? "INDIGO PATH" : "reject (falls back)",
-                    cfa ? "CFA" : "LinearRaw", int(hasTables), int(indigoName), name.c_str());
+        const bool indigoName = name.find("Bonsai") != std::string::npos;
+        std::printf("ADMIT: %s (shape=%s tables=%d bonsaiName=%d softwareIndigo=%d profile='%s')\n",
+                    (hasTables || indigoName || softwareIndigo) ? "INDIGO PATH" : "reject (falls back)",
+                    cfa ? "CFA" : "LinearRaw", int(hasTables), int(indigoName),
+                    int(softwareIndigo), name.c_str());
     } catch (const dng_exception &) {
         std::printf("ADMIT: reject (DNG parse error, falls back)\n");
     } catch (const std::exception &) {
@@ -186,6 +331,24 @@ int main(int argc, char **argv) {
                 int(loaded.hasTables && !loaded.tablesData.IsNOP()
                     && loaded.tablesData.fUseSequentialMethod));
 
+    // Mirror the bridge's dngTemperature: spec white XY from the camera neutral.
+    {
+        dng_camera_profile_id probeId;
+        dng_camera_profile probeProfile;
+        if (loaded.negative->GetProfileByID(probeId, probeProfile)) {
+            AutoPtr<dng_color_spec> spec(loaded.negative->MakeColorSpec(probeId));
+            if (loaded.negative->HasCameraNeutral())
+                spec->SetWhiteXY(spec->NeutralToXY(loaded.negative->CameraNeutral()));
+            else if (loaded.negative->HasCameraWhiteXY())
+                spec->SetWhiteXY(loaded.negative->CameraWhiteXY());
+            else
+                spec->SetWhiteXY(D55_xy_coord());
+            const dng_temperature whiteTemperature(spec->WhiteXY());
+            std::printf("dngTemperature=%.1f dngTint=%.2f\n",
+                        whiteTemperature.Temperature(), whiteTemperature.Tint());
+        }
+    }
+
     // Full render (tables + gain map + tone curve).
     const std::vector<float> full = render(contextFor(loaded, &loaded.tablesData, loaded.pgtm.get()));
     // Reference: no RGBTables.
@@ -201,6 +364,66 @@ int main(int argc, char **argv) {
     const std::vector<float> full2 = render(contextFor(loaded, &loaded.tablesData, loaded.pgtm.get()));
     if (std::memcmp(full.data(), full2.data(), full.size() * sizeof(float)))
         fail("non-deterministic");
+
+    uint64_t hash = 1469598103934665603ull;
+    for (float v : full) {
+        uint32_t bits;
+        std::memcpy(&bits, &v, 4);
+        hash ^= bits;
+        hash *= 1099511628211ull;
+    }
+    std::printf("render-hash=%016llx\n", (unsigned long long) hash);
+
+    // Dump raw linear q15 (the bridge's RGB16 cache format) for offline
+    // simulation of the Kotlin render tail.
+    {
+        std::FILE *f = std::fopen("verify-q15.ppm", "wb");
+        if (f) {
+            std::fprintf(f, "P6\n%d %d\n32767\n", width, height);
+            std::vector<unsigned short> px(size_t(width) * 3);
+            for (int y = 0; y < height; ++y) {
+                const float *p = &full[(size_t(y) * width) * 3];
+                for (int x = 0; x < width; ++x)
+                    for (int c = 0; c < 3; ++c) {
+                        const float v = p[size_t(c) * width + x] * 32767.0f;
+                        px[size_t(x) * 3 + c] = (unsigned short) std::clamp(v, 0.0f, 32767.0f);
+                    }
+                for (size_t i = 0; i < px.size(); ++i) {
+                    unsigned char b[2] = { (unsigned char)(px[i] >> 8), (unsigned char)(px[i] & 0xFF) };
+                    std::fwrite(b, 1, 2, f);
+                }
+            }
+            std::fclose(f);
+            std::printf("dumped verify-q15.ppm\n");
+        }
+    }
+
+    // Dump sRGB-encoded 16-bit PPM for visual comparison with the embedded
+    // preview (the ground-truth Indigo JPEG look).
+    {
+        auto srgb = [](float v) {
+            v = std::clamp(v, 0.0f, 1.0f);
+            return v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
+        };
+        std::FILE *f = std::fopen("verify-render.ppm", "wb");
+        if (f) {
+            std::fprintf(f, "P6\n%d %d\n65535\n", width, height);
+            std::vector<unsigned char> row(size_t(width) * 3 * 2);
+            for (int y = 0; y < height; ++y) {
+                // Sink layout is row-planar: R row | G row | B row.
+                const float *p = &full[(size_t(y) * width) * 3];
+                for (int x = 0; x < width; ++x)
+                    for (int c = 0; c < 3; ++c) {
+                        const unsigned short v = (unsigned short) (srgb(p[size_t(c) * width + x]) * 65535.0f + 0.5f);
+                        row[(size_t(x) * 3 + c) * 2] = (unsigned char)(v >> 8);
+                        row[(size_t(x) * 3 + c) * 2 + 1] = (unsigned char)(v & 0xFF);
+                    }
+                std::fwrite(row.data(), 1, row.size(), f);
+            }
+            std::fclose(f);
+            std::printf("dumped verify-render.ppm\n");
+        }
+    }
 
     // 3+4) deltas; per-third max for the tables delta (sky is in the upper
     // part of this landscape sample).

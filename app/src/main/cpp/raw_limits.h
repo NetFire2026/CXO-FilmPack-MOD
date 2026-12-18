@@ -22,6 +22,18 @@ inline constexpr uint64_t kMaxFramePixels =
     64'000'000ULL;
 #endif
 
+// LibRaw's per-instance allocation ceiling (rawparams.max_raw_memory_mb).
+// LP64 builds admit 200 MP frames above, whose float DNG buffers and
+// dcraw_process workspace exceed the old 768 MB cap; keep LibRaw's own 2048 MB
+// default there. 32-bit builds stay at 768 MB because their 64 MP ceiling
+// never needs more. Mirrors iOS 1.1.2's 768 -> 1280 raise, sized for this
+// tree's larger 200 MP admission.
+#if defined(__LP64__)
+inline constexpr unsigned kLibRawMaxMemoryMb = 2048;
+#else
+inline constexpr unsigned kLibRawMaxMemoryMb = 768;
+#endif
+
 // The FlashRaw compat decoder's admission limit, kept as it was: that library
 // is a prebuilt archive (vendor/flashraw/<abi>/libraw.a) whose behaviour above
 // this size is unverified, so raw_bridge.cpp rejects a larger frame before the

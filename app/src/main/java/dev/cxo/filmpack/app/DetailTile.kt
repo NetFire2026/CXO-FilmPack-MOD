@@ -37,6 +37,12 @@ data class DetailWindow(
  * up to four of them the moment it appears. */
 data class DetailTile(
     val bitmap: Bitmap, val left: Float, val top: Float, val right: Float, val bottom: Float,
+    /** The drawable frame the rect was measured against and the screen-to-
+     * drawable scale it was sampled at. The editor swaps between a 640 px
+     * interactive frame and the 1280 px base; a rect measured on one of them
+     * lands somewhere else on the other, so the view refuses a tile whose
+     * frame is not the frame it is currently drawing. */
+    val drawableWidth: Int = 0, val drawableHeight: Int = 0, val scale: Float = 0f,
 )
 
 /**

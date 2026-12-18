@@ -12,13 +12,16 @@
 // ProcessRGBTables using only public SDK APIs (Process_32,
 // RefMaskedRGBTables32, dng_image::Get).
 
+#include "dng_1d_table.h"
 #include "dng_big_table.h"
 #include "dng_bottlenecks.h"
 #include "dng_gain_map.h"
+#include "dng_hue_sat_map.h"
 #include "dng_image.h"
 #include "dng_pixel_buffer.h"
 #include "dng_reference.h"
 #include "dng_render.h"
+#include "dng_spline.h"
 #include "dng_tone_curve.h"
 
 #include <algorithm>
@@ -29,39 +32,105 @@
 
 namespace cxo_indigo {
 
-// Piecewise-linear view of dng_tone_curve::fCoord on [0,1], SDK semantics:
-// inputs outside the coordinate range pin to the endpoint values, matching
-// dng_1d_table's domain pinning in DoBaselineRGBTone.
+// SDK-equivalent view of dng_tone_curve on [0,1]: dng_render solves the
+// profile points with a dng_spline_solver, dng_1d_table samples that function
+// at j/4096 and linearly interpolates between samples. For HDR profiles
+// (profile.IsHDR()) dng_render also keeps a slope-extension line evaluated at
+// 1.0 with the derivative over the last 0.001, used by
+// DoBaselineRGBToneOverrange. Inputs below 0 pin to the first sample.
 class ToneCurveLut {
-    std::vector<float> lut;
+    std::vector<float> lut;   // 4097 samples + sentinel, like dng_1d_table
+    float slopeY = 0.0f;
+    float slope = 0.0f;
 public:
-    explicit ToneCurveLut(const dng_tone_curve &curve) : lut(4097u, 0.0f) {
-        const auto &points = curve.fCoord;
-        const size_t count = points.size();
-        if (count < 2) {
-            for (uint32_t i = 0; i <= 4096u; ++i) lut[i] = float(i) / 4096.0f;
-            return;
-        }
-        for (uint32_t i = 0; i <= 4096u; ++i) {
-            const double x = double(i) / 4096.0;
-            if (x <= points[0].h) {
-                lut[i] = static_cast<float>(points[0].v);
-            } else if (x >= points[count - 1].h) {
-                lut[i] = static_cast<float>(points[count - 1].v);
-            } else {
-                size_t segment = 0;
-                while (segment + 2 < count && x > points[segment + 1].h) ++segment;
-                const double x0 = points[segment].h, y0 = points[segment].v;
-                const double x1 = points[segment + 1].h, y1 = points[segment + 1].v;
-                lut[i] = static_cast<float>(x1 > x0 ? y0 + (y1 - y0) * (x - x0) / (x1 - x0) : y0);
+    explicit ToneCurveLut(const dng_tone_curve &curve) : lut(4098u, 0.0f) {
+        if (curve.IsValid()) {
+            dng_spline_solver spline;
+            curve.Solve(spline);
+            for (uint32_t i = 0; i <= 4096u; ++i) {
+                const double x = double(i) * (1.0 / 4096.0);
+                lut[i] = static_cast<float>(spline.Evaluate(x));
             }
+            const double y1 = spline.Evaluate(1.0);
+            const double dy = y1 - spline.Evaluate(1.0 - 0.001);
+            slopeY = static_cast<float>(y1);
+            slope = static_cast<float>(dy / 0.001);
+        } else {
+            for (uint32_t i = 0; i <= 4096u; ++i) lut[i] = float(i) / 4096.0f;
+            slopeY = 1.0f;
+            slope = 1.0f;
         }
+        lut[4097] = lut[4096];
     }
+    // dng_1d_table::Interpolate restricted to [0,1].
+    float interpolate(float x) const {
+        const float y = x * 4096.0f;
+        const int index = static_cast<int>(y);
+        if (index >= 4096) return lut[4096];
+        const float z = static_cast<float>(index);
+        const float fract = y - z;
+        return lut[index] * (1.0f - fract) + lut[index + 1] * fract;
+    }
+    // Non-HDR BaselineRGBTone: pin the input to [0,1], then table lookup.
     float operator()(float x) const {
-        const int index = static_cast<int>(std::clamp(x, 0.0f, 1.0f) * 4096.0f + 0.5f);
-        return lut[static_cast<size_t>(std::clamp(index, 0, 4096))];
+        return interpolate(std::clamp(x, 0.0f, 1.0f));
+    }
+    // ApplyCurveOverrange from dng_render.cpp.
+    float applyOverrange(float x) const {
+        if (!(x > 1.0f)) return interpolate(x > 0.0f ? x : 0.0f);
+        return slopeY + slope * (x - 1.0f);
     }
 };
+
+// EncodeOverrange / DecodeOverrange from dng_utils.h (HDR tone encode domain).
+inline float encodeOverrange(float x) {
+    if (!(x > 0.0f)) x = 0.0f;
+    return x * (256.0f + x) / (256.0f * (1.0f + x));
+}
+
+inline float decodeOverrange(float x) {
+    if (!(x > 0.0f)) x = 0.0f;
+    return 16.0f * ((8.0f * x) - 8.0f + std::sqrt(64.0f * x * x - 127.0f * x + 64.0f));
+}
+
+// Mirrors DoBaselineRGBToneOverrange: encode RGB, apply the curve in sorted
+// channel order with a hue-preserving middle channel, decode back.
+inline void applyRgbToneOverrange(const ToneCurveLut &tone, float &r, float &g, float &b) {
+    r = encodeOverrange(r);
+    g = encodeOverrange(g);
+    b = encodeOverrange(b);
+    float rr, gg, bb;
+    const auto rgbTone = [&](float hi, float mid, float lo,
+                             float &hiOut, float &midOut, float &loOut) {
+        hiOut = tone.applyOverrange(hi);
+        loOut = tone.applyOverrange(lo);
+        midOut = loOut + ((hiOut - loOut) * (mid - lo) / (hi - lo));
+    };
+    if (r >= g) {
+        if (g > b) {
+            rgbTone(r, g, b, rr, gg, bb);           // Case 1: r >= g > b
+        } else if (b > r) {
+            rgbTone(b, r, g, bb, rr, gg);           // Case 2: b > r >= g
+        } else if (b > g) {
+            rgbTone(r, b, g, rr, bb, gg);           // Case 3: r >= b > g
+        } else {
+            rr = tone.applyOverrange(r);            // Case 4: r >= g == b
+            gg = tone.applyOverrange(g);
+            bb = gg;
+        }
+    } else {
+        if (r >= b) {
+            rgbTone(g, r, b, gg, rr, bb);           // Case 5: g > r >= b
+        } else if (b > g) {
+            rgbTone(b, g, r, bb, gg, rr);           // Case 6: b > g > r
+        } else {
+            rgbTone(g, b, r, gg, bb, rr);           // Case 7: g >= b > r
+        }
+    }
+    r = decodeOverrange(rr);
+    g = decodeOverrange(gg);
+    b = decodeOverrange(bb);
+}
 
 // Everything the row loop needs. Built once by the caller after demosaic.
 struct RowContext {
@@ -79,6 +148,19 @@ struct RowContext {
     double zeroScale = 1.0;
     const dng_masked_rgb_table_render_data *tablesData = nullptr;
     bool overrange = false;
+    // ProfileHueSatMapData1 (interpolated to the shot's white point) and
+    // ProfileLookTableData. Both are dng_render's own steps, applied at the
+    // same two points of the row: the hue/sat map right after camera->ProPhoto
+    // (dng_render.cpp:1911), the look table right after baseline exposure and
+    // before the tone curve (dng_render.cpp:1990). The encode/decode tables are
+    // the sRGB pair for encoding_sRGB profiles and null for encoding_Linear, as
+    // BuildHueSatMapEncodingTable builds them.
+    const dng_hue_sat_map *hueSatMap = nullptr;
+    const dng_1d_table *hueSatEncode = nullptr;
+    const dng_1d_table *hueSatDecode = nullptr;
+    const dng_hue_sat_map *lookTable = nullptr;
+    const dng_1d_table *lookEncode = nullptr;
+    const dng_1d_table *lookDecode = nullptr;
 
     int width() const { return bounds.W(); }
     int height() const { return bounds.H(); }
@@ -128,6 +210,13 @@ void RenderRows(const RowContext &ctx, Check check, Sink sink) {
                 out[c][x] = ctx.matrix[c][0] * a + ctx.matrix[c][1] * b +
                             ctx.matrix[c][2] * w;
         }
+        // ProfileHueSatMap, in the same place dng_render applies it: after the
+        // camera-to-working-space matrix and before the gain map.
+        if (ctx.hueSatMap) {
+            DoBaselineHueSatMap(out[0], out[1], out[2], out[0], out[1], out[2],
+                                uint32_t(width), *ctx.hueSatMap,
+                                ctx.hueSatEncode, ctx.hueSatDecode, ctx.overrange);
+        }
         // ProfileGainTableMap before exposure, per dng_render's order.
         if (ctx.pgtm) {
             DoBaselineProfileGainTableMap(out[0], out[1], out[2],
@@ -138,9 +227,21 @@ void RenderRows(const RowContext &ctx, Check check, Sink sink) {
         }
         for (int x = 0; x < width; ++x)
             for (int c = 0; c < 3; ++c) out[c][x] *= ctx.baselineScale;
-        if (ctx.hasToneCurve)
-            for (int x = 0; x < width; ++x)
-                for (int c = 0; c < 3; ++c) out[c][x] = ctx.toneLut(out[c][x]);
+        // ProfileLookTable, between the exposure step and the tone curve.
+        if (ctx.lookTable) {
+            DoBaselineHueSatMap(out[0], out[1], out[2], out[0], out[1], out[2],
+                                uint32_t(width), *ctx.lookTable,
+                                ctx.lookEncode, ctx.lookDecode, ctx.overrange);
+        }
+        if (ctx.hasToneCurve) {
+            if (ctx.overrange) {
+                for (int x = 0; x < width; ++x)
+                    applyRgbToneOverrange(ctx.toneLut, out[0][x], out[1][x], out[2][x]);
+            } else {
+                for (int x = 0; x < width; ++x)
+                    for (int c = 0; c < 3; ++c) out[c][x] = ctx.toneLut(out[c][x]);
+            }
+        }
         // RGBTables: public-API equivalent of dng_render's ProcessRGBTables.
         if (maskedCount > 0 || (ctx.tablesData && ctx.tablesData->fBackgroundTableData.Get())) {
             dng_pixel_buffer buffer;
@@ -210,8 +311,9 @@ void RenderRows(const RowContext &ctx, Check check, Sink sink) {
                     maskBuffer.fData = maskBuffer.DirtyPixel(rowArea.t, rowArea.l,
                                                              uint32_t(4 * i + 3));
                     maskBuffer.fPlanes = 1;
-                    ctx.tablesData->fMaskedTables[i].second.fMask->Get(maskBuffer,
-                        dng_image::edge_repeat);
+                    if (ctx.tablesData->fMaskedTables[i].second.fMask)
+                        ctx.tablesData->fMaskedTables[i].second.fMask->Get(maskBuffer,
+                            dng_image::edge_repeat);
                 }
                 RefMaskedRGBTables32(out[0], out[1], out[2],
                                      &temp[0], &temp[size_t(width)],

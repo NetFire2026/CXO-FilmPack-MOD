@@ -34,6 +34,20 @@ import kotlin.math.abs
  * Writes happen on a separate thread against a copy, so a cache miss costs a
  * memcpy rather than an encode on the open path.
  */
+
+/**
+ * A decoded preview base plus everything needed to explain it later.
+ *
+ * [source] is the pixel provenance. It rides in the sidecar so a cache hit can
+ * still say "有损压缩 8 位图片" instead of reopening in silence — the base is the
+ * only state that survives between sessions, so it has to carry the reason too.
+ */
+internal class DecodedBase(
+    val bitmap: Bitmap,
+    val grain: PhotoGrainPreview?,
+    val source: PixelSource?
+)
+
 internal class PreviewDiskCache(context: Context) {
     private val resolver = context.applicationContext.contentResolver
     // One directory per install: entries written by another build are never
@@ -53,13 +67,14 @@ internal class PreviewDiskCache(context: Context) {
     /** Queued writes still land; the thread ends after the last of them. */
     fun close() = writer.shutdown()
 
-    /** Returns the base for [uri] and its grain metadata when [grain] is set.
+    /** Returns the base for [uri], its grain metadata when [grain] is set, and
+     * the pixel provenance recorded by the decode.
      * [decode] is only invoked on a miss; the returned bitmap is always fresh
      * and owned by the caller. The result is cached even when the caller moved
      * on meanwhile: it is a pure function of the file, so it stays valid, and
      * dropping it would waste the only expensive step. */
     fun load(uri: Uri, grain: Boolean,
-             decode: () -> Pair<Bitmap, PhotoGrainPreview?>): Pair<Bitmap, PhotoGrainPreview?> {
+             decode: () -> DecodedBase): DecodedBase {
         val started = SystemClock.elapsedRealtime()
         val key = keyFor(uri, grain)
         if (key != null) {
@@ -69,7 +84,7 @@ internal class PreviewDiskCache(context: Context) {
             }
         }
         val entry = decode()
-        val source = entry.first
+        val source = entry.bitmap
         // Bitmaps minted by Skia name their space "sRGB IEC61966-2.1" while the
         // preset is "SRGB", so a name whitelist rejects everything. Compare by
         // value instead: a preset that equals the bitmap's space is the only one
@@ -91,17 +106,17 @@ internal class PreviewDiskCache(context: Context) {
                     Log.w(TAG, "previewCache=skip reason=copy config=${source.config}")
                 } else {
                     snapshot.density = source.density
-                    val grainMeta = entry.second?.let {
+                    val grainMeta = entry.grain?.let {
                         JSONObject().put("sw", it.sourceWidth).put("sh", it.sourceHeight)
                             .put("scale", it.invocationScale).put("orient", it.sourceExifOrientation)
                     }
                     try {
                         writer.execute {
-                            val wrote = try { write(key, snapshot, grainMeta, colorLabel) } catch (failure: Throwable) {
+                            val wrote = try { write(key, snapshot, grainMeta, colorLabel, entry.source?.toJson()) } catch (failure: Throwable) {
                                 Log.w(TAG, "previewCache=write-failed ${failure.message}"); -1L
                             } finally { snapshot.recycle() }
                             if (wrote >= 0) {
-                                Log.i(TAG, "previewCache=wrote=${key.take(8)} bytes=${File(root, "$key.png").length()} ms=$wrote grain=$grain")
+                                Log.i(TAG, "previewCache=wrote=${key.take(8)} bytes=${File(root, "$key.jpg").length()} ms=$wrote grain=$grain")
                                 trim()
                             }
                         }
@@ -130,8 +145,8 @@ internal class PreviewDiskCache(context: Context) {
 
     private fun stamp(uri: Uri): String = PhotoIdentity.stamp(resolver, uri)
 
-    private fun read(key: String): Pair<Bitmap, PhotoGrainPreview?>? {
-        val image = File(root, "$key.png")
+    private fun read(key: String): DecodedBase? {
+        val image = File(root, "$key.jpg")
         val sidecar = File(root, "$key.json")
         if (!image.isFile || !sidecar.isFile) return null
         var held: Bitmap? = null
@@ -151,9 +166,13 @@ internal class PreviewDiskCache(context: Context) {
                 PhotoGrainPreview(loaded, row.getInt("sw"), row.getInt("sh"),
                     row.getInt("scale"), row.getInt("orient"))
             }
+            // An entry written before provenance existed has no "source": null is
+            // "unknown", never "calibrated", so the UI shows no badge rather than
+            // a wrong one.
+            val source = PixelSource.fromJson(meta.optJSONObject("source"))
             val now = System.currentTimeMillis()
             image.setLastModified(now); sidecar.setLastModified(now)
-            loaded to grain
+            DecodedBase(loaded, grain, source)
         } catch (failure: Throwable) {
             // A truncated or stale entry must degrade to a decode, never to a crash.
             Log.w(TAG, "previewCache=read-failed ${failure.message}")
@@ -163,16 +182,22 @@ internal class PreviewDiskCache(context: Context) {
     }
 
     /** Returns bytes written, or -1 when the entry could not be stored. */
-    private fun write(key: String, bitmap: Bitmap, grain: JSONObject?, colorLabel: String): Long {
+    private fun write(key: String, bitmap: Bitmap, grain: JSONObject?, colorLabel: String,
+                      source: JSONObject?): Long {
         synchronized(lock) { root.mkdirs() }
-        val image = File(root, "$key.png")
+        val image = File(root, "$key.jpg")
         val sidecar = File(root, "$key.json")
-        val tempImage = File(root, "$key.png.tmp")
+        val tempImage = File(root, "$key.jpg.tmp")
         val tempSidecar = File(root, "$key.json.tmp")
         val started = SystemClock.elapsedRealtime()
         try {
             FileOutputStream(tempImage).use { out ->
-                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) throw IOException("PNG 编码失败")
+                // JPEG-95: this entry is a display-only preview (export always
+                // re-renders from the source), so a chroma-subsampled lossy
+                // encode is acceptable and encodes ~10x faster than the PNG-100
+                // it replaces (~40ms vs ~380ms) at a fifth of the bytes, which
+                // keeps more entries under the same cache budget.
+                if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)) throw IOException("JPEG 编码失败")
                 out.flush()
             }
             val meta = JSONObject()
@@ -180,11 +205,15 @@ internal class PreviewDiskCache(context: Context) {
                 .put("density", bitmap.density)
                 .put("cs", colorLabel)
             grain?.let { meta.put("grain", it) }
+            source?.let { meta.put("source", it) }
             FileOutputStream(tempSidecar).use { it.write(meta.toString().toByteArray()) }
-            // Rename last for the image: a sidecar without its PNG is treated as
-            // a miss, while a PNG without a sidecar is never read.
+            // Rename last for the image: a sidecar without its image is treated
+            // as a miss, while an image without a sidecar is never read.
             if (!tempSidecar.renameTo(sidecar)) throw IOException("缓存索引落盘失败")
             if (!tempImage.renameTo(image)) throw IOException("缓存图像落盘失败")
+            // Same key as the legacy PNG era: a re-rendered entry retires its
+            // PNG twin; unopened ones age out through trim().
+            File(root, "$key.png").delete()
             return SystemClock.elapsedRealtime() - started
         } finally {
             tempImage.delete(); tempSidecar.delete()
@@ -263,7 +292,10 @@ internal class PreviewDiskCache(context: Context) {
         // unsupported RAWs. Entries written before it cache grainMeta=null,
         // so a same-key hit would silently keep the "grain needs a
         // calibrated RAW" state forever. Bump to invalidate them.
-        const val SCHEMA = "v2"
+        // Bumped for the DNG exposure-bias alignment: previews cached by the
+        // old renderer carry the old brightness and would otherwise survive
+        // this code change as stale hits.
+        const val SCHEMA = "v7"
         const val MAX_BYTES = 192L * 1024 * 1024
         const val KEEP_BYTES = 128L * 1024 * 1024
     }

@@ -101,9 +101,18 @@ class DynamicFilmCatalog private constructor(rows: List<DynamicFilmPreset>) {
         }
 
         private fun readCurve(input: InputStream, samples: Int): ByteArray {
-            val bytes = input.readBytes()
-            require(bytes.size == samples * 2) { "Unexpected dynamic curve byte count" }
-            return bytes
+            // One byte past the expected count tells a longer file; reading the
+            // file whole to find that out would hand its size to the sender.
+            val expected = samples * 2
+            val bytes = ByteArray(expected + 1)
+            var filled = 0
+            while (filled < bytes.size) {
+                val read = input.read(bytes, filled, bytes.size - filled)
+                if (read < 0) break
+                filled += read
+            }
+            require(filled == expected) { "Unexpected dynamic curve byte count" }
+            return bytes.copyOf(expected)
         }
 
         private fun shorts(bytes: ByteArray): ShortArray = ShortArray(bytes.size / 2) {

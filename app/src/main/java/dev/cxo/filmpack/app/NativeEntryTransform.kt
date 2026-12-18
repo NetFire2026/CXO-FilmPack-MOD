@@ -15,6 +15,9 @@ class NativeEntryTransform private constructor(private val grid: ByteBuffer) {
     fun render(source: ShortArray, destination: FloatArray, width: Int, xOffset: Int = 0) {
         require(source.size % 3 == 0 && source.size == destination.size)
         require(width > 0 && xOffset >= 0)
+        // A zero-length tile is a legitimate no-op (e.g. an empty row range);
+        // only reject a truncated row when there are pixels to process.
+        if (source.isNotEmpty()) require(width.toLong() * 3L <= source.size)
         NativeEntryBridge.render(grid, source, destination, width, xOffset)
     }
 

@@ -20,7 +20,7 @@ class NativeJpegWriterTest : InstrumentationTestCase() {
     fun testExplicitDisableAndOversizedNativeDimensionsUseUnchangedCoreWriter() {
         for (width in intArrayOf(13, 65501)) {
             val expected = OwnedStream()
-            StreamingJpegWriter.write(expected, width, 1, 98, 7) { top, count, argb -> fill(width, top, count, argb) }
+            StreamingJpegWriter.write(expected, width, 1, 98, 7, ExportImageWriter.srgbProfile) { top, count, argb -> fill(width, top, count, argb) }
             val actual = OwnedStream()
             NativeJpegWriter.write(actual, width, 1, 98, 7, nativeEnabled = width > 65500) { top, count, argb ->
                 fill(width, top, count, argb)
@@ -127,12 +127,12 @@ class NativeJpegWriterTest : InstrumentationTestCase() {
         val native = OwnedStream()
         var nextTop = 0
         var calls = 0
-        var firstRows: IntArray? = null
         NativeJpegWriter.writeNative(native, width, height, quality, orientation) { top, count, argb ->
             assertEquals(nextTop, top)
             assertEquals(minOf(8, height - top), count)
             assertEquals(width * 8, argb.size)
-            if (firstRows == null) firstRows = argb else assertSame(firstRows, argb)
+            // The concurrent encoder pool rotates eight-row strip buffers; every
+            // call must receive a full width*8 buffer regardless of the strip slot.
             // Unused tail must not become edge pixels of the last partial strip.
             argb.fill(0xff00ff00.toInt())
             fill(width, top, count, argb)
@@ -147,7 +147,7 @@ class NativeJpegWriterTest : InstrumentationTestCase() {
         assertEquals(orientation, ExifOrientation.readJpeg(ByteArrayInputStream(bytes)))
         assertBaseline444(bytes)
         val fallback = OwnedStream()
-        StreamingJpegWriter.write(fallback, width, height, quality, orientation) { top, count, argb -> fill(width, top, count, argb) }
+        StreamingJpegWriter.write(fallback, width, height, quality, orientation, ExportImageWriter.srgbProfile) { top, count, argb -> fill(width, top, count, argb) }
         val actual = requireNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size))
         val coreBytes = fallback.toByteArray()
         val reference = requireNotNull(BitmapFactory.decodeByteArray(coreBytes, 0, coreBytes.size))

@@ -1,7 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Without this, MediaProvider serves every other-app media row (camera
+         DNGs included) through openFileDescriptor/openInputStream with the GPS
+         EXIF tags transparently redacted — rationals zeroed, string tags gone.
+         Geotag carry-over is a core feature, so the runtime permission is
+         requested at import time in MainActivity. -->
+    <uses-permission android:name="android.permission.ACCESS_MEDIA_LOCATION" />
+    <!-- No system backup. The library is a list of URIs and recipes whose read
+         grants do not survive a restore, so a restored catalog is a grid of
+         photos this install cannot open; originals are never copied here, so
+         nothing of the user's is lost by opting out. -->
     <application
         android:label="CXO FilmPack Mod"
+        android:allowBackup="false"
         android:icon="@drawable/cxo_icon"
         android:theme="@style/AppTheme">
         <activity
@@ -13,5 +24,16 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- RAW decoding sandbox in a separate process (:rawsandbox). A native
+             decoder crash kills only this process; the main UI survives and
+             rebinds. A private process (same UID) is required rather than
+             isolatedProcess: the path-based LibRaw/FlashRaw/DNG SDK decoders
+             must open the staged source and RGB16 cache as real files, which an
+             isolatedProcess (distinct UID, no storage access) cannot do. Not
+             exported: only this app can bind. -->
+        <service
+            android:name=".RawSandboxService"
+            android:exported="false"
+            android:process=":rawsandbox" />
     </application>
 </manifest>

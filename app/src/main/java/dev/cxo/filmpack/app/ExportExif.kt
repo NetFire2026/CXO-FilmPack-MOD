@@ -104,7 +104,7 @@ internal object ExportExif {
         // Setting both makes saveAttributes write conflicting tags.
         if (result.containsKey(ExifInterface.TAG_ISO_SPEED_RATINGS)) result.remove(ExifInterface.TAG_ISO)
         DiagTrace.log("CXOExport", "EXIF_READ tags=${result.size} " +
-            "gps=${result[ExifInterface.TAG_GPS_LATITUDE] ?: "none"}")
+            "gps=${if (result.containsKey(ExifInterface.TAG_GPS_LATITUDE)) "present" else "absent"}")
         return result
     }
 

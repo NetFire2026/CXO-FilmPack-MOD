@@ -108,7 +108,9 @@ internal class MediaStoreBatchPhotoDestination internal constructor(
      * do not always notice an externally-written row while backgrounded. */
     fun mediaPath(uri: Uri): String? =
         resolver.query(uri, arrayOf(MediaStore.MediaColumns.DATA), null, null, null)?.use { c ->
-            if (c.moveToFirst()) c.getString(c.getColumnIndex(MediaStore.MediaColumns.DATA)) else null
+            if (!c.moveToFirst()) return@use null
+            val index = c.getColumnIndex(MediaStore.MediaColumns.DATA)
+            if (index < 0) null else c.getString(index)
         }
 }
 

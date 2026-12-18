@@ -14,6 +14,18 @@ object NativePostCurves {
     private const val Q15_MAX = 32767f
     private const val SAMPLE_COUNT = 32768
 
+    /** 2^(.84 - EV). Past |EV| ≈ 128 the power leaves the float range, and at
+     *  zero or infinity the shoulder below divides zero by zero; held to the
+     *  nearest finite value it stays finite at every sample. */
+    private fun shoulderGain(renderingEv: Float): Float =
+        2.0.pow((.84f - renderingEv).toDouble()).toFloat().let { gain ->
+            when {
+                gain.isFinite() -> gain
+                renderingEv > .84f -> Float.MAX_VALUE
+                else -> Float.MIN_VALUE
+            }
+        }
+
     /**
      * Build the RAW forward postcurve from a normalized Q15 film curve.
      *
@@ -25,7 +37,7 @@ object NativePostCurves {
     fun buildForwardPostCurve(filmCurve: FloatArray, renderingEv: Float): FloatArray {
         require(filmCurve.size == NativeCurves.SAMPLE_COUNT + 1)
         require(renderingEv.isFinite() && filmCurve.all(Float::isFinite))
-        val gain = 2.0.pow((.84f - renderingEv).toDouble()).toFloat()
+        val gain = shoulderGain(renderingEv)
         val u = min(1f / gain, 1f)
         val v = min(gain, 1f)
         val k = .3f * u
@@ -65,7 +77,7 @@ object NativePostCurves {
         require(filmCurves.size == 3 && filmCurves.all { it.size == SAMPLE_COUNT + 1 && it.all(Float::isFinite) })
         require(renderingEv.isFinite() && postMatrix.size == 9 && extraMatrix.size == 9)
         require(postMatrix.all(Float::isFinite) && extraMatrix.all(Float::isFinite))
-        val gain = 2.0.pow((.84f - renderingEv).toDouble()).toFloat()
+        val gain = shoulderGain(renderingEv)
         val u = min(1f / gain, 1f); val v = min(gain, 1f)
         val k = .3f * u; val b = .3f * v
         val ru = (1f - u) / (1f - k); val rv = (1f - v) / (1f - k)

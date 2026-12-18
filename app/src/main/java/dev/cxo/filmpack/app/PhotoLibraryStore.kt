@@ -510,6 +510,28 @@ internal class PhotoLibraryStore(
             return null
         }
         if (cancelled()) return null
+        // Keep grid first-paint cheap: the embedded JPEG preview is what the
+        // camera already rendered and usually decodes in a fraction of the full
+        // pipeline's time (0.2 s vs 0.8–5 s for medium format). Orientation
+        // follows LibRaw's flip, so portrait shots still come out upright.
+        // The calibrated pipeline stays as the fallback for files without a
+        // usable embedded JPEG.
+        val embeddedStarted = SystemClock.elapsedRealtime()
+        val embedded = try {
+            PhotoProcessor(appContext).use { engine ->
+                engine.decodeRawEmbeddedPreview(uri, maxEdge = 360, cancelled = cancelled)
+            }
+        } catch (failure: Throwable) {
+            if (cancelled()) return null
+            DiagTrace.log(TAG, "LIB_THUMB embedded-miss uri=$uri ms=${SystemClock.elapsedRealtime() - embeddedStarted} ${failure.message}")
+            null
+        }
+        if (embedded != null) {
+            val thumb = downscaleIfNeeded(embedded, 360)
+            DiagTrace.log(TAG, "LIB_THUMB embedded-ok uri=$uri ${thumb.width}x${thumb.height} ms=${SystemClock.elapsedRealtime() - embeddedStarted}")
+            return thumb
+        }
+        if (cancelled()) return null
         // A fallback thumbnail owns its decoder and cache; never invalidate the editor's RAW store.
         val pipelineStarted = SystemClock.elapsedRealtime()
         val fromPipeline = try {
@@ -678,7 +700,7 @@ internal class PhotoLibraryStore(
         private fun isSafeId(id: String): Boolean =
             id.length in 1..128 && id.all { it.isLetterOrDigit() || it == '.' || it == '_' || it == '-' }
         private val RAW_EXTENSIONS = setOf(
-            "dng", "rw2", "arw", "cr2", "cr3", "nef", "nrw", "orf", "raf", "pef", "srw", "raw", "iiq", "3fr"
+            "dng", "rw2", "arw", "cr2", "cr3", "nef", "nrw", "orf", "raf", "pef", "srw", "raw", "iiq", "3fr", "gpr"
         )
         fun isRawName(name: String): Boolean =
             name.substringAfterLast('.', "").lowercase() in RAW_EXTENSIONS

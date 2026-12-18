@@ -138,7 +138,7 @@ val publicSigningStore = publicSigning.getProperty("storeFile")?.let(rootProject
 
 android {
     namespace = "dev.cxo.filmpack.app"
-    buildFeatures { compose = true }
+    buildFeatures { compose = true; aidl = true }
     compileSdk = 37
     ndkVersion = "30.0.16248370"
     externalNativeBuild {
@@ -152,11 +152,14 @@ android {
         // Side-by-side comparison build: distinct applicationId from the
         // upstream release ("dev.cxo.filmpack.app") so both can coexist on one
         // device. The namespace (and thus JNI symbol binding) stays unchanged.
-        applicationId = "dev.cxo.filmpack.mod"
+        // -Pcxo.debugId builds a standalone debuggable copy that coexists with
+        // the release identity instead of colliding with its signing key.
+        applicationId = if (providers.gradleProperty("cxo.debugId").orElse("false").get() == "true")
+            "dev.cxo.filmpack.dbg" else "dev.cxo.filmpack.mod"
         minSdk = 26
         targetSdk = 37
-        versionCode = 36
-        versionName = "1.2.0"
+        versionCode = 38
+        versionName = "1.2.2"
         ndk { abiFilters += listOf("arm64-v8a","armeabi-v7a","x86","x86_64") }
         externalNativeBuild { cmake { arguments += "-DANDROID_STL=c++_static" } }
         testInstrumentationRunner = "android.test.InstrumentationTestRunner"
@@ -185,7 +188,9 @@ android {
         create("stable") {
             initWith(getByName("release"))
             isDebuggable = false
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             matchingFallbacks += "release"
             signingConfig = signingConfigs.getByName("cxoRelease")
         }
@@ -194,7 +199,9 @@ android {
         create("perf") {
             initWith(getByName("release"))
             isDebuggable = false
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             matchingFallbacks += "release"
             signingConfig = signingConfigs.getByName("debug")
         }
@@ -213,8 +220,8 @@ android {
 androidComponents.onVariants { variant ->
     if (variant.buildType == "stable" || variant.buildType == "perf") {
         variant.outputs.forEach { output ->
-            output.versionCode.set(36)
-            output.versionName.set("1.2.0")
+            output.versionCode.set(38)
+            output.versionName.set("1.2.2")
         }
     }
     variant.sources.assets?.addGeneratedSourceDirectory(stageProductFilmAssets) { it.assetsDirectory }
@@ -225,4 +232,5 @@ dependencies {
     implementation(project(":glass-catalog"))
     implementation(project(":core"))
     implementation(project(":android-adapter"))
+    testImplementation("junit:junit:4.13.2")
 }

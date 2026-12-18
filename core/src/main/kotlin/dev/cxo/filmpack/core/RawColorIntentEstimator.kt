@@ -26,13 +26,19 @@ object RawColorIntentEstimator {
 
     /** Native nonweighted mean windows, including noninteger scaling ratios.
      * readRow fills a reusable interleaved RGB Q15 row. No full-frame buffer is allocated.
-     */
+     * rowStride reads every [rowStride]-th row inside each mean window: the
+     * windows span 20-40 source rows at preview sizes, so the strided mean
+     * stays within a per-mille of the exhaustive one while the dominant
+     * row-read + per-row transform cost shrinks by the stride. Small sources
+     * keep stride 1 and read every row unchanged. */
     fun meanDownsampleQ15(
         width: Int,
         height: Int,
         readRow: (row: Int, destination: ShortArray) -> Unit,
         isCancelled: () -> Boolean = { false },
+        rowStride: Int = 1,
     ): SampledImage {
+        require(rowStride >= 1)
         val (ow, oh) = sampledDimensions(width, height)
         val xs = windows(width, ow)
         val ys = windows(height, oh)
@@ -42,7 +48,11 @@ object RawColorIntentEstimator {
         for (y in 0 until oh) {
             if (isCancelled()) throw CancellationException("RAW color intent cancelled")
             sums.fill(0)
-            for (sy in ys[y * 2] until ys[y * 2 + 1]) {
+            val yStart = ys[y * 2]
+            val yEnd = ys[y * 2 + 1]
+            var rowsRead = 0
+            var sy = yStart
+            while (sy < yEnd) {
                 if (isCancelled()) throw CancellationException("RAW color intent cancelled")
                 readRow(sy, sourceRow)
                 require(sourceRow.all { it >= 0 }) { "Expected nonnegative camera-linear Q15" }
@@ -54,9 +64,11 @@ object RawColorIntentEstimator {
                     }
                     sums[x * 3] += sr; sums[x * 3 + 1] += sg; sums[x * 3 + 2] += sb
                 }
+                sy += rowStride
+                rowsRead++
             }
             for (x in 0 until ow) {
-                val count = (xs[x * 2 + 1] - xs[x * 2]).toLong() * (ys[y * 2 + 1] - ys[y * 2])
+                val count = rowsRead.toLong() * (xs[x * 2 + 1] - xs[x * 2])
                 for (c in 0..2) result[(y * ow + x) * 3 + c] = (sums[x * 3 + c] / count).toShort()
             }
         }
@@ -68,11 +80,12 @@ object RawColorIntentEstimator {
         width: Int,
         height: Int,
         isCancelled: () -> Boolean = { false },
+        rowStride: Int = 1,
     ): SampledImage {
         require(source.size.toLong() == width.toLong() * height * 3)
         return meanDownsampleQ15(width, height, { y, row ->
             source.copyInto(row, 0, y * width * 3, (y + 1) * width * 3)
-        }, isCancelled)
+        }, isCancelled, rowStride)
     }
 
     /** No subsampling here: supply the original meanDownsampleQ15 result.

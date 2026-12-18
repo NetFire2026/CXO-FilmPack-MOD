@@ -108,14 +108,15 @@ constexpr float kNoAsShotWbMul[4] = {1.616f, 1.0f, 1.402f, 1.0f};
 LibRaw *openAndUnpack(const char *in, const Cb &cb, Gate &gate) {
     auto raw = new LibRaw;
     try {
-        raw->imgdata.rawparams.max_raw_memory_mb = 768;
+        raw->imgdata.rawparams.max_raw_memory_mb = cxo_raw::kLibRawMaxMemoryMb;
         raw->set_progress_handler(trampoline, const_cast<Cb *>(&cb));
         check(raw->open_file(in), "RAW metadata");
         const auto sizes = raw->imgdata.sizes;
         if (!raw->imgdata.idata.filters)
             throw std::runtime_error("Linear or monochrome DNG is outside the Bayer decoder's support");
-        // Mirrors requireFallbackEligible() in raw_bridge.cpp, so a frame above
-        // the compat admission limit is never handed to the compat library.
+        // Mirrors raw_bridge.cpp's single LibRaw admission gate as a second
+        // line of defence, so a frame above the compat limit can never be
+        // unpacked/developed here even if the vendored LibRaw cannot open it.
         // Deliberately not the LP64 frame ceiling: what that library does with
         // a larger frame is unverified, and a rejection inside it is the path
         // abandon() exists for.
@@ -325,7 +326,7 @@ bool probe(const char *in, int (*progress)(void *), void *progressData) {
     // must not run ~LibRaw. Nothing is decoded here, so an abandoned handle is
     // small, and an accepted one is closed like any other opened handle.
     auto raw = new LibRaw;
-    raw->imgdata.rawparams.max_raw_memory_mb = 768;
+    raw->imgdata.rawparams.max_raw_memory_mb = cxo_raw::kLibRawMaxMemoryMb;
     raw->set_progress_handler(trampoline, &cb);
     if (raw->open_file(in) != LIBRAW_SUCCESS) {
         abandon(raw);

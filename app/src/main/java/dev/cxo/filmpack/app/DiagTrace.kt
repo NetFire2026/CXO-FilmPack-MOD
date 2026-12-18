@@ -12,14 +12,21 @@ import java.util.concurrent.TimeUnit
  * On-device diagnostic trace for the library thumbnail path.
  *
  * This ROM drops info/debug logcat traffic from non-system apps, so a failure that
- * only logs there is invisible exactly when it matters. The trace therefore also
- * appends to the app's external files directory, which adb can read without root.
+ * only logs there is invisible exactly when it matters. File tracing is therefore
+ * available, but off by default in release builds: it is only enabled in debug
+ * builds or after the user explicitly turns it on in settings. When enabled the
+ * file still lives under external files so adb can read it without root.
  *
  * Diagnostics only: every failure here is swallowed, and nothing is written until
  * [attach] has a writable target.
  */
 internal object DiagTrace {
+    private const val PREFS = "photo-settings"
+    private const val KEY_FILE_LOG = "diagnostics.fileEnabled"
+
     private val started = SystemClock.elapsedRealtime()
+    @Volatile
+    private var appContext: Context? = null
     @Volatile
     private var target: File? = null
 
@@ -32,18 +39,52 @@ internal object DiagTrace {
         ThreadPoolExecutor.DiscardOldestPolicy())
 
     fun attach(context: Context) {
-        if (target != null) return
-        target = runCatching { File(context.getExternalFilesDir(null), "diag.log") }.getOrNull()
+        appContext = context.applicationContext
+        refreshTarget()
+    }
+
+    /** Called from settings; release builds default to logcat-only. */
+    fun setFileLoggingEnabled(enabled: Boolean) {
+        val app = appContext ?: return
+        app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_FILE_LOG, enabled).apply()
+        refreshTarget()
+    }
+
+    fun fileLoggingEnabled(): Boolean {
+        val app = appContext ?: return false
+        val debuggable = (app.applicationInfo.flags and
+            android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        return app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_FILE_LOG, debuggable)
+    }
+
+    private fun refreshTarget() {
+        val app = appContext
+        target = if (app != null && fileLoggingEnabled())
+            runCatching { File(app.getExternalFilesDir(null), "diag.log") }.getOrNull()
+        else null
     }
 
     fun log(tag: String, message: String, throwable: Throwable? = null) {
-        Log.i(tag, message)
-        if (throwable != null) Log.w(tag, message, throwable)
+        // Locations are redacted on both sinks: logcat is world-readable via
+        // adb on this ROM's builds, and diag.log is user-shareable.
+        val safe = DiagSanitizer.sanitize(message)
+        Log.i(tag, safe)
+        if (throwable != null) {
+            Log.w(tag, safe, throwable)
+        }
         val file = target ?: return
-        val line = "${SystemClock.elapsedRealtime() - started}ms $tag $message" +
-            (throwable?.let { " | ${it::class.java.name}: ${it.message}" } ?: "") + "\n"
+        val line = "${SystemClock.elapsedRealtime() - started}ms $tag $safe" +
+            (throwable?.let {
+                // The class name is the error category and stays; the message
+                // itself may embed the offending URI/path.
+                " | ${it::class.java.name}: ${DiagSanitizer.sanitize(it.message ?: "")}"
+            } ?: "") + "\n"
         writer.execute {
             runCatching {
+                // A toggle-off must also stop writes already queued on this thread.
+                if (!fileLoggingEnabled()) return@runCatching
                 // Bounded: a diagnostic must never become a storage problem.
                 if (file.length() > 256 * 1024) file.delete()
                 file.appendText(line)

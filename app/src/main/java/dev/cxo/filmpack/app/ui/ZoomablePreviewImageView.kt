@@ -233,6 +233,22 @@ class ZoomablePreviewImageView @JvmOverloads constructor(
      * drawable coordinates, so panning and zooming keep working untouched: the
      * tile is drawn through the same matrix as the drawable it refines. */
     fun setDetail(tile: DetailTile?) {
+        if (tile != null) {
+            val frameWidth = drawable?.intrinsicWidth ?: 0
+            val frameHeight = drawable?.intrinsicHeight ?: 0
+            // Measured on another frame: the rect would land on the wrong part
+            // of the photograph. Drop it and ask again against the frame that
+            // is on screen now. This is the case where a tile requested from
+            // the 640 px interactive frame arrives after the 1280 px base has
+            // replaced it — the old code recorded the *new* frame as the
+            // tile's own and drew it misplaced.
+            if (tile.drawableWidth > 0 &&
+                (tile.drawableWidth != frameWidth || tile.drawableHeight != frameHeight)) {
+                lastRequest = null
+                scheduleDetail()
+                return
+            }
+        }
         detail = tile
         detailDrawableWidth = if (tile == null) 0 else drawable?.intrinsicWidth ?: 0
         detailDrawableHeight = if (tile == null) 0 else drawable?.intrinsicHeight ?: 0
@@ -286,6 +302,20 @@ class ZoomablePreviewImageView @JvmOverloads constructor(
         val visibleRight = ((viewportWidth - imageLeft) / scale).coerceIn(visibleLeft, sourceWidth.toFloat())
         val visibleBottom = ((viewportHeight - imageTop) / scale).coerceIn(visibleTop, sourceHeight.toFloat())
         if (visibleRight - visibleLeft < 1f || visibleBottom - visibleTop < 1f) { clearDetail(); return }
+        // A settled pan inside the tile's own margin still shows real sensor
+        // pixels: the tile is drawn through [imageMatrix], so it already follows
+        // the finger exactly as the base does. Re-rendering here was the source
+        // of the stutter — one full sensor tile per touch-up, each preempting
+        // the last on the single detail worker, so the sharp tile never landed.
+        // Only a zoom change (sampling density) or panning past the edge needs
+        // a new tile.
+        detail?.let { tile ->
+            if (tile.drawableWidth == image.intrinsicWidth &&
+                tile.drawableHeight == image.intrinsicHeight &&
+                kotlin.math.abs(tile.scale - scale) < 0.02f &&
+                tile.left <= visibleLeft + 0.5f && tile.top <= visibleTop + 0.5f &&
+                tile.right >= visibleRight - 0.5f && tile.bottom >= visibleBottom - 0.5f) return
+        }
         // A small margin lets the user pan a little without the base showing
         // through at an edge; the tile is still only ~1.5x the viewport. Its
         // cost is the whole tile render, so it is a device-tunable knob.
@@ -312,18 +342,23 @@ class ZoomablePreviewImageView @JvmOverloads constructor(
         val tile = detail ?: return
         val bitmap = tile.bitmap
         if (bitmap.isRecycled || comparing || bitmap.width <= 0 || bitmap.height <= 0) return
-        val rectWidth = (tile.right - tile.left).toFloat()
-        val rectHeight = (tile.bottom - tile.top).toFloat()
+        val rectWidth = tile.right - tile.left
+        val rectHeight = tile.bottom - tile.top
         if (rectWidth <= 0f || rectHeight <= 0f) return
+        // Tile bitmap pixel -> view coordinate. ImageView draws the base as
+        //   T(pad) ∘ imageMatrix ∘ drawablePoint,
+        // so the tile has to land on exactly the same chain, with its bitmap
+        // first mapped into the drawable rect it refines:
+        //   T(pad) ∘ imageMatrix ∘ T(tile.left,top) ∘ S(rect/bitmap).
+        // Matrix.postConcat(x) means "x applies after the current mapping".
+        // The old code concatenated imageMatrix twice (squaring the zoom and
+        // doubling its translation) and put the padding pre-concatenated, so
+        // the tile slid off the photograph exactly where detail matters most.
         detailMatrix.setScale(rectWidth / bitmap.width, rectHeight / bitmap.height)
         detailMatrix.postTranslate(tile.left, tile.top)
         detailMatrix.postConcat(imageMatrix)
-        // ImageView's own draw translates the canvas by the padding before it
-        // applies imageMatrix; the tile repeats that translation. With zero
-        // padding this is the identity, as it is today.
         paddingMatrix.setTranslate(paddingLeft.toFloat(), paddingTop.toFloat())
-        detailMatrix.preConcat(paddingMatrix)
-        detailMatrix.postConcat(imageMatrix)
+        detailMatrix.postConcat(paddingMatrix)
         // The tile was sampled at the screen's density, so this is a 1:1 blit;
         // filtering only matters when integer rounding left it slightly larger.
         detailPaint.isFilterBitmap = rectWidth * fitScale * zoom / bitmap.width < 1.005f
@@ -403,10 +438,16 @@ class ZoomablePreviewImageView @JvmOverloads constructor(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (!isEnabled || drawable == null) {
+        if (!isEnabled) {
             finishGesture()
             return super.onTouchEvent(event)
         }
+        // A photo whose decode failed has no drawable, but it is still the
+        // photo on screen: the horizontal swipe that moves to the previous or
+        // next one has to keep working, otherwise the only way out of a file
+        // the decoder cannot read is the back button. Pan and pinch are the
+        // only parts that need pixels, and they stay behind [hasImage].
+        val hasImage = drawable != null
         // A reset/import can terminate a gesture while fingers are still down.
         // Ignore its remaining events rather than applying them to the new photo.
         if (activePointerId == MotionEvent.INVALID_POINTER_ID && event.actionMasked != MotionEvent.ACTION_DOWN) return true
@@ -428,7 +469,7 @@ class ZoomablePreviewImageView @JvmOverloads constructor(
                 multiTouchGesture = true
                 cancelComparison()
                 parent?.requestDisallowInterceptTouchEvent(true)
-                updatePinch(event, rebase = true)
+                if (hasImage) updatePinch(event, rebase = true)
             }
         }
         tapDetector.onTouchEvent(event)
@@ -441,8 +482,8 @@ class ZoomablePreviewImageView @JvmOverloads constructor(
                     moved = true
                     cancelComparison()
                 }
-                if (event.pointerCount >= 2) updatePinch(event)
-                if (zoom > MIN_ZOOM && event.pointerCount == 1) {
+                if (hasImage && event.pointerCount >= 2) updatePinch(event)
+                if (hasImage && zoom > MIN_ZOOM && event.pointerCount == 1) {
                     imageLeft += x - lastX
                     imageTop += y - lastY
                     constrainAndApply()
@@ -450,7 +491,7 @@ class ZoomablePreviewImageView @JvmOverloads constructor(
                 lastX = x; lastY = y
             }
             MotionEvent.ACTION_POINTER_UP -> {
-                updatePinch(event, rebase = true)
+                if (hasImage) updatePinch(event, rebase = true)
                 // Keep single-finger pan continuous when one pinch finger lifts.
                 if (event.getPointerId(event.actionIndex) == activePointerId) {
                     val remaining = if (event.actionIndex == 0) 1 else 0
@@ -463,8 +504,16 @@ class ZoomablePreviewImageView @JvmOverloads constructor(
                 val dx = lastX - downX
                 val dy = lastY - downY
                 val swipeThreshold = 56f * resources.displayMetrics.density
-                val wasSwipe = moved && !multiTouchGesture && !comparing && zoom <= FIT_SNAP_ZOOM &&
-                    kotlin.math.abs(dx) >= swipeThreshold && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.4f
+                val horizontal = kotlin.math.abs(dx) >= swipeThreshold && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.4f
+                // At fit, any decisive horizontal flick changes photo. When
+                // magnified, a small horizontal drag pans to inspect detail, but
+                // a wide, almost-purely-horizontal sweep still changes photo —
+                // otherwise a user browsing with the filter drawer collapsed is
+                // trapped on one image until they pinch back out first.
+                val wideSweep = kotlin.math.abs(dx) >= width * 0.33f &&
+                    kotlin.math.abs(dx) > kotlin.math.abs(dy) * 3f
+                val wasSwipe = moved && !multiTouchGesture && !comparing &&
+                    horizontal && (zoom <= FIT_SNAP_ZOOM || wideSweep)
                 val wasTap = !moved && !multiTouchGesture && !comparing
                 finishGesture()
                 if (wasSwipe) onSwipePhoto?.invoke(if (dx < 0f) 1 else -1)
@@ -532,7 +581,7 @@ class ZoomablePreviewImageView @JvmOverloads constructor(
         private const val DETAIL_DOUBLE_TAP_SCALE = 2f
         /** Pan allowance around the tile, as a fraction of the visible size;
          * `debug.cxo.detailmargin` overrides it in percent. */
-        private const val DETAIL_MARGIN_PERCENT = 12
-        private const val DETAIL_SETTLE_MS = 140L
+        private const val DETAIL_MARGIN_PERCENT = 28
+        private const val DETAIL_SETTLE_MS = 90L
     }
 }

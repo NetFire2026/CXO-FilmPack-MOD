@@ -50,13 +50,17 @@ object StreamingJpegWriter {
         height: Int,
         quality: Int = 98,
         exifOrientation: Int = 1,
+        iccProfile: ByteArray? = null,
         readRows: (top: Int, count: Int, argb: IntArray) -> Unit,
     ) {
         require(width in 1..65535 && height in 1..65535) { "JPEG dimensions must be 1..65535" }
         require(quality in 1..100) { "JPEG quality must be 1..100" }
         require(exifOrientation in 1..8) { "EXIF orientation must be 1..8" }
+        require(iccProfile == null || iccProfile.isEmpty() || (iccProfile.size + 65518) / 65519 <= 255) {
+            "ICC profile is too large for JPEG APP2 markers"
+        }
         val buffered = if (output is BufferedOutputStream) output else BufferedOutputStream(output, 65536)
-        Encoder(buffered, quality).write(width, height, exifOrientation, readRows)
+        Encoder(buffered, quality).write(width, height, exifOrientation, iccProfile, readRows)
         // The caller owns the stream. In particular, callback/I/O failures are
         // propagated without pretending that a partial image completed.
         buffered.flush()
@@ -104,10 +108,14 @@ object StreamingJpegWriter {
             }
         }
 
-        fun write(width: Int, height: Int, orientation: Int, rows: (Int, Int, IntArray) -> Unit) {
+        fun write(
+            width: Int, height: Int, orientation: Int, iccProfile: ByteArray?,
+            rows: (Int, Int, IntArray) -> Unit,
+        ) {
             word(0xffd8)
             writeApp0()
             writeOrientation(orientation)
+            writeApp2Icc(iccProfile)
             word(0xffdb); word(132)
             byte(0); for (value in yTable) byte(value)
             byte(1); for (value in uvTable) byte(value)
@@ -279,12 +287,31 @@ object StreamingJpegWriter {
             for (value in payload) byte(value)
         }
 
+        /** ICC_PROFILE APP2, chunked per JPEG's 65519-byte payload limit. */
+        private fun writeApp2Icc(profile: ByteArray?) {
+            if (profile == null || profile.isEmpty()) return
+            val chunks = (profile.size + 65518) / 65519
+            var offset = 0
+            for (index in 0 until chunks) {
+                val length = minOf(65519, profile.size - offset)
+                word(0xffe2); word(16 + length)
+                for (value in ICC_HEADER) byte(value.toInt() and 255)
+                byte(index + 1); byte(chunks)
+                for (i in 0 until length) byte(profile[offset + i].toInt() and 255)
+                offset += length
+            }
+        }
+
         private fun writeHuffman(id: Int, counts: IntArray, values: IntArray) {
             byte(id)
             for (length in 1..16) byte(counts[length])
             for (value in values) byte(value)
         }
     }
+
+    private val ICC_HEADER = byteArrayOf(
+        0x49, 0x43, 0x43, 0x5f, 0x50, 0x52, 0x4f, 0x46, 0x49, 0x4c, 0x45, 0x00,
+    )
 
     private val ZIGZAG = intArrayOf(
         0, 1, 5, 6, 14, 15, 27, 28, 2, 4, 7, 13, 16, 26, 29, 42,

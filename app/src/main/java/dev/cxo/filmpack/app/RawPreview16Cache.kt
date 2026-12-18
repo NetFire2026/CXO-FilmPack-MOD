@@ -114,6 +114,28 @@ internal class RawPreview16Cache(context: Context) {
         }
     }
 
+    /** [open] with a short wait for a build that is queued or running.
+     *
+     * The first film render races the decimation of its own decode: the build
+     * is queued a few milliseconds before the render asks, and missing it costs
+     * the full-resolution scene sample — 214–736 ms measured — plus a render
+     * out of the 144 MB frame instead of the 6.5 MB grid. So any pending build
+     * counts, not only one already executing (the writer picks a queued task up
+     * a few ms late; that gap is exactly the race being closed). A build that
+     * never runs still bounds the wait at [timeoutMs], after which the caller
+     * falls through to the full decode as before. */
+    fun awaitOpen(uri: Uri, timeoutMs: Long): RawCameraLinear16Photo? {
+        open(uri)?.let { return it }
+        if (!enabled) return null
+        val key = keyFor(uri) ?: return null
+        if (key !in building) return null
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        while (key in building && SystemClock.elapsedRealtime() < deadline) {
+            try { Thread.sleep(10) } catch (_: InterruptedException) { break }
+        }
+        return open(uri)
+    }
+
     private fun build(key: String, sourceFile: File, metadata: JSONObject) {
         val started = SystemClock.elapsedRealtime()
         val source = RawCameraLinear16Photo.open(sourceFile, metadata)
@@ -203,15 +225,17 @@ internal class RawPreview16Cache(context: Context) {
      * and the reflection behind it is not free enough to pay per render call. */
     private val enabled: Boolean by lazy { DebugFlags.flag("debug.cxo.p16", true) }
 
-    private companion object {
+    internal companion object {
         const val TAG = "CXOPerf"
         /** Directories are named `<prefix>-<schema>-<DecoderGeneration>`. */
         const val DIRECTORY_PREFIX = "raw-preview16"
         const val DIRECTORY = "raw-preview16-v1"
         const val SCHEMA = "raw-preview16-v1"
         /** The preview decode bounds; the grid must match them exactly or the
-         * renderer would resample this cache instead of using it 1:1. */
-        const val PREVIEW_EDGE = 1280
+         * renderer would resample this cache instead of using it 1:1. Internal:
+         * decodePreview also serves smaller grid-backed requests (360 px
+         * library thumbnails) from the same file. */
+        internal const val PREVIEW_EDGE = 1280
         const val PREVIEW_PIXELS = 2_000_000L
         const val MAX_BYTES = 128L * 1024 * 1024
         const val KEEP_BYTES = 64L * 1024 * 1024

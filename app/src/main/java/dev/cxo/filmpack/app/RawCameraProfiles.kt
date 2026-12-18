@@ -16,9 +16,14 @@ internal class RawCameraProfiles(context: Context) {
     private val context = context.applicationContext
     private val profiles = HashMap<String, Camera>()
     private data class Entry(val id: String, val fidelityAsset: String, val wbAsset: String)
-    private data class Catalog(val byModel: Map<String, Entry>, val byId: Map<String, Entry>)
+    private data class Catalog(
+        val byModel: Map<String, Entry>,
+        val byId: Map<String, Entry>,
+        val byModelCollapsed: Map<String, Entry>,
+    )
     private val catalog: Catalog by lazy {
         val byModel = HashMap<String, Entry>()
+        val byModelCollapsed = HashMap<String, Entry>()
         val byId = HashMap<String, Entry>()
         val ids = HashSet<String>()
         val bodyIds = HashSet<Int>()
@@ -39,10 +44,17 @@ internal class RawCameraProfiles(context: Context) {
                 for (j in 0 until models.length()) {
                     val model = models.getString(j).trim().lowercase(Locale.ROOT)
                     require(model.isNotEmpty() && byModel.put(model, entry) == null) { "Duplicate RAW model alias" }
+                    // Secondary index over the same aliases with every space
+                    // removed. Vendors write spaced and compact spellings
+                    // interchangeably ("OM-5 Mark II" vs "OM-5MarkII"), and
+                    // LibRaw only normalises some of them. First alias wins on
+                    // a collapse collision; exact aliases are tried first so
+                    // a collision can only shadow the compact spelling.
+                    byModelCollapsed.putIfAbsent(model.replace(" ", ""), entry)
                 }
             }
         }
-        Catalog(byModel, byId)
+        Catalog(byModel, byId, byModelCollapsed)
     }
 
     private fun isSafeAssetPath(path: String): Boolean = path.split('/').all { component ->
@@ -74,8 +86,38 @@ internal class RawCameraProfiles(context: Context) {
             "leica" -> "$key digital camera"
             else -> null
         }
+        // Adobe DNG Converter writes UniqueCameraModel with spaces (e.g.
+        // "Nikon Z 5 2" for the Z5_2), while LibRaw and the DxO catalog use the
+        // compact form ("NIKON Z5_2"). DNGs carry no Model tag in our metadata,
+        // so normalise here or body-specific exposure/WB lookup silently misses.
+        val compactModel = Regex("""\bz\s+(\d)\s+(\d)\b""").replace(key) { match ->
+            "z${match.groupValues[1]}_${match.groupValues[2]}"
+        }
+        // LibRaw names the body alone ("ILCE-7RM5"); a DNG's UniqueCameraModel
+        // keeps the vendor word ("Sony ILCE-7RM5"). The catalog stores the bare
+        // model, so drop a leading known vendor word and retry before falling
+        // back to the vendor default (which zeroes body-specific exposure bias).
+        val vendorlessModel = key.split(' ', limit = 2)
+            .takeIf { it.size == 2 && it[0] in VENDOR_WORDS }?.get(1)
+        // LibRaw appends Hasselblad's sensor/back designation to the body name
+        // ("X2D II 100C" + "-100c", also "-50", "-39", …); the catalog stores
+        // the body alone, so strip a trailing back suffix and retry.
+        val hasselbladBody = if (make.trim().equals("hasselblad", ignoreCase = true))
+            key.replace(Regex("""-\d+c?$"""), "") else null
+        // Spaced vs compact spellings ("OM-5 Mark II" vs "OM-5MarkII"): match
+        // against the space-free secondary index as the last alias attempt.
+        val collapsedModel = key.replace(" ", "")
+        // DxO has no fp2 module yet; the fp2 shares the fp's Foveon platform,
+        // whose shipped calibration is the closest available response. Redirect
+        // the bare model and retry once before the vendor fallback.
+        val redirected = MODEL_REDIRECTS[key]
         val entry = catalog.byModel[key] ?: catalog.byModel[qualified]
             ?: legacyModel?.let(catalog.byModel::get)
+            ?: catalog.byModel[compactModel]
+            ?: vendorlessModel?.let(catalog.byModel::get)
+            ?: hasselbladBody?.let(catalog.byModel::get)
+            ?: catalog.byModelCollapsed[collapsedModel]
+            ?: redirected?.let(catalog.byModel::get)
             ?: vendorFallback(make)
             ?: return null
         return profiles.getOrPut(entry.id) { load(entry) }
@@ -87,9 +129,15 @@ internal class RawCameraProfiles(context: Context) {
      * fallback every new Pixel SKU fails with "暂不支持这台相机的 RAW：Google",
      * which reads like a vendor-level rejection even though only the alias is
      * missing. Any unlisted Google body therefore resolves to the generic
-     * profile; listed bodies still win because exact aliases are tried first. */
+     * profile; listed bodies still win because exact aliases are tried first.
+     * Xiaomi bodies shooting Google Camera DNGs keep Google's pipeline intent
+     * (the sensor response differs, but the generic profile is the shipped
+     * approximation) and resolve to the same generic entry. */
     private fun vendorFallback(make: String): Entry? =
-        if (make.trim().equals("google", ignoreCase = true)) catalog.byId[GENERIC_GOOGLE_ID] else null
+        when (make.trim().lowercase(Locale.ROOT)) {
+            "google", "xiaomi" -> catalog.byId[GENERIC_GOOGLE_ID]
+            else -> null
+        }
 
     private fun load(entry: Entry): Camera {
         val json = context.assets.open("raw/${entry.fidelityAsset}").bufferedReader().use { JSONObject(it.readText()) }
@@ -159,5 +207,15 @@ internal class RawCameraProfiles(context: Context) {
     private companion object {
         /** Vendor-generic Pixel entry in the main catalog; must match its `id`. */
         const val GENERIC_GOOGLE_ID = "google-generic"
+
+        /** Bare-model redirects to an existing catalog alias (see forModel). */
+        val MODEL_REDIRECTS = mapOf("fp2" to "sigma fp")
+
+        /** Vendor words UniqueCameraModel may prepend to a bare body name. */
+        val VENDOR_WORDS = setOf(
+            "sony", "nikon", "canon", "leica", "fujifilm", "pentax", "olympus",
+            "panasonic", "hasselblad", "sigma", "samsung", "ricoh", "dji",
+            "apple", "google",
+        )
     }
 }

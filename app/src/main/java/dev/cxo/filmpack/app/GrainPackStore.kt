@@ -95,12 +95,13 @@ class GrainPackStore(context: Context) : Closeable {
     }
 
     @Synchronized
-    fun prepare(request: PhotoGrainRequest): PhotoGrainLayer {
+    fun prepare(request: PhotoGrainRequest, targetDisplayWidth: Int = 0,
+                targetDisplayHeight: Int = 0): PhotoGrainLayer {
         if (loader == null) {
             ensureInstalled()
             openResources()
         }
-        return requireNotNull(loader).prepare(request)
+        return requireNotNull(loader).prepare(request, targetDisplayWidth, targetDisplayHeight)
     }
 
     private fun openResources(): NativeGrain8Resources {

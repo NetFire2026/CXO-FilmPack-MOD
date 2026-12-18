@@ -14,6 +14,45 @@ Java_dev_cxo_filmpack_core_RawHsvFilmBridge_isAArch64(JNIEnv*, jobject) { return
 extern "C" JNIEXPORT void JNICALL
 Java_dev_cxo_filmpack_core_RawHsvFilmBridge_render(
     JNIEnv*, jobject, jobject, jshortArray, jshortArray, jint, jboolean, jboolean) { }
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_cxo_filmpack_core_NativeOutputCmmBridge_isAArch64(JNIEnv*, jobject) { return JNI_FALSE; }
+extern "C" JNIEXPORT void JNICALL
+Java_dev_cxo_filmpack_core_NativeOutputCmmBridge_render(
+    JNIEnv*, jobject, jobject, jfloatArray, jfloatArray, jint) { }
 extern "C" JNIEXPORT void JNICALL
 Java_dev_cxo_filmpack_app_NativeArgbPacker_quantizeF32ToArgb(
     JNIEnv*, jobject, jfloatArray, jintArray, jint) { }
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_cxo_filmpack_app_NativeAreaResamplerBridge_isAArch64(JNIEnv*, jobject) { return JNI_FALSE; }
+extern "C" JNIEXPORT jlong JNICALL
+Java_dev_cxo_filmpack_app_NativeAreaResamplerBridge_create(
+    JNIEnv*, jobject, jint, jint, jint, jint, jobject, jint, jintArray, jintArray) { return 0; }
+extern "C" JNIEXPORT void JNICALL
+Java_dev_cxo_filmpack_app_NativeAreaResamplerBridge_read(
+    JNIEnv*, jobject, jlong, jint, jint, jintArray) { }
+extern "C" JNIEXPORT void JNICALL
+Java_dev_cxo_filmpack_app_NativeAreaResamplerBridge_free(
+    JNIEnv*, jobject, jlong) { }
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_cxo_filmpack_app_NativeJpegSourceBridge_isAArch64(JNIEnv*, jobject) { return JNI_FALSE; }
+extern "C" JNIEXPORT jlong JNICALL
+Java_dev_cxo_filmpack_app_NativeJpegSourceBridge_open(
+    JNIEnv*, jobject, jint, jintArray) { return 0; }
+extern "C" JNIEXPORT void JNICALL
+Java_dev_cxo_filmpack_app_NativeJpegSourceBridge_read(
+    JNIEnv*, jobject, jlong, jint, jint, jintArray) { }
+extern "C" JNIEXPORT void JNICALL
+Java_dev_cxo_filmpack_app_NativeJpegSourceBridge_free(
+    JNIEnv*, jobject, jlong) { }
+extern "C" JNIEXPORT jlong JNICALL
+Java_dev_cxo_filmpack_app_NativeJpegBridge_open(
+    JNIEnv*, jobject, jobject, jint, jint, jint, jint, jbyteArray) { return 0; }
+extern "C" JNIEXPORT void JNICALL
+Java_dev_cxo_filmpack_app_NativeJpegBridge_writeRows(
+    JNIEnv*, jobject, jlong, jintArray, jint) { }
+extern "C" JNIEXPORT void JNICALL
+Java_dev_cxo_filmpack_app_NativeJpegBridge_finish(
+    JNIEnv*, jobject, jlong) { }
+extern "C" JNIEXPORT void JNICALL
+Java_dev_cxo_filmpack_app_NativeJpegBridge_free(
+    JNIEnv*, jobject, jlong) { }

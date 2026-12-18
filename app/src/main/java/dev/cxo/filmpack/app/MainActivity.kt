@@ -88,6 +88,12 @@ class MainActivity : ComponentActivity() {
     private var films: List<FilmChoice> = emptyList()
     private var selectedFilm: FilmChoice? = null
     private var sourceUri: Uri? = null
+    /** Why the last load produced no pixels, or null. The editor stays on this
+     * photo instead of dropping back to an empty canvas: a format the decoder
+     * cannot read is a property of one photo, not a reason to lose the
+     * filmstrip. Swiping to a neighbour has to keep working from here. */
+    private var photoLoadFailure: String? = null
+    private val PLACEHOLDER_IDLE = "◎\n\n每一张照片，都有胶片的可能\n\n轻点导入照片\nRAW · JPEG · PNG\nHEIC 视系统支持"
     private var original: Bitmap? = null
     private var rendered: Bitmap? = null
     private var loading = false
@@ -125,6 +131,11 @@ class MainActivity : ComponentActivity() {
     private lateinit var grainModuleButton: CatalogGlassButton
     private lateinit var postModuleButton: CatalogGlassButton
     private var editorStatusOverlay: LinearLayout? = null
+    /** Persistent "where did these pixels come from" badge. Unlike the status
+     * line it is never overwritten by transient text, and unlike the old notice
+     * it survives a cache hit because it is re-read from the base sidecar. */
+    private var sourceBadge: TextView? = null
+    private var pixelSource: PixelSource? = null
     private var startupFailure: String? = null
     private var filmstripVisible = false
     private var histogramUserEnabled = false
@@ -277,6 +288,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        DiagTrace.attach(applicationContext)
         libraryStore = PhotoLibraryStore(applicationContext)
         libraryPhotos.clear()
         try {
@@ -322,6 +334,10 @@ class MainActivity : ComponentActivity() {
             }
         })
         buildUi()
+        // Pre-decode thumbnail trimming was removed: clearing libraryThumbs while
+        // the grid's tile request is still in flight left those cells blank until
+        // the serial pipeline reached them, and tiles already hold the same
+        // bitmap so the map clear freed almost nothing.
         val restoredLibraryWarning = libraryStore.takeLoadWarning()
         window.decorView.post {
             if (!destroyed) {
@@ -675,9 +691,15 @@ class MainActivity : ComponentActivity() {
         preview.addView(hist, FrameLayout.LayoutParams(dp(168), dp(58), Gravity.TOP or Gravity.START).apply {
             setMargins(dp(12), dp(8), 0, 0)
         })
-        placeholder=label("◎\n\n每一张照片，都有胶片的可能\n\n轻点导入照片\nRAW · JPEG · PNG\nHEIC 视系统支持",15f,EditorPalette.muted).apply {
+        placeholder=label(PLACEHOLDER_IDLE,15f,EditorPalette.muted).apply {
             gravity=Gravity.CENTER;setLineSpacing(dp(5).toFloat(),1f)
             setOnClickListener { if(editorBackButton.isEnabled) showImportSourceSheet() }
+            // The placeholder sits above the preview, so while it explains a
+            // photo that failed to decode it would otherwise swallow the swipe
+            // that moves to the next one. Forward the gesture instead.
+            setOnTouchListener { _, event ->
+                if (photoLoadFailure != null) photo.dispatchTouchEvent(event) else false
+            }
         }
         preview.addView(placeholder,FrameLayout.LayoutParams(-1,-1))
 
@@ -704,6 +726,15 @@ class MainActivity : ComponentActivity() {
             maxLines = 4; accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         cancelButton = button("取消", "cancel_processing") { cancelWork() }.apply { textSize = 10f; background = null }
+        // Amber, above the transient status: the source of the pixels is a
+        // property of this photo, not of the last action, so it must not be
+        // pushed out by "实时预览 · N 毫秒".
+        sourceBadge = label("", 10f, 0xFFD9B780.toInt()).apply {
+            maxLines = 2
+            visibility = View.GONE
+            tag = "editor_source_badge"
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100; progressTintList = android.content.res.ColorStateList.valueOf(EditorPalette.accent)
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -720,6 +751,7 @@ class MainActivity : ComponentActivity() {
                 addView(cancelButton, LinearLayout.LayoutParams(dp(64), dp(34)))
             }
             addView(row, LinearLayout.LayoutParams(-1, -2))
+            addView(sourceBadge, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
             addView(progress, LinearLayout.LayoutParams(-1, dp(3)).apply { topMargin = dp(4) })
         }
         editorStatusOverlay = statusPill
@@ -989,6 +1021,11 @@ class MainActivity : ComponentActivity() {
         editorDrawer?.post {if(editorDrawerExpanded)setEditorDrawerExpanded(true)}
     }
 
+    /** True while the user is browsing with the filter drawer collapsed (pinched
+     * in to see the photograph). Opening a neighbour from that state must stay in
+     * the same browsing mode instead of popping the filter drawer back open. */
+    private var browsingDrawerCollapsed = false
+
     private fun switchAdjacentPhoto(delta: Int) {
         if (libraryPhotos.size <= 1 || destroyed || exporting || choosingDestination || importingPack || processor == null) return
         val currentIdx = libraryPhotos.indexOfFirst { it.id == activePhotoId }
@@ -999,6 +1036,11 @@ class MainActivity : ComponentActivity() {
             return
         }
         persistActiveRecipe(markEdited = false)
+        // Remember how the user was looking at this photo. Pinching in collapses
+        // the drawer via onTransformChanged; that browsing mode has to survive a
+        // swipe to the next photo, otherwise every swipe dumps the user back into
+        // the filter panel.
+        browsingDrawerCollapsed = !editorDrawerExpanded
         openLibraryPhoto(libraryPhotos[targetIdx])
     }
 
@@ -1039,6 +1081,22 @@ class MainActivity : ComponentActivity() {
         button.iconKind=kind;button.setTextColor(color)
     }
     private fun label(text:String,size:Float,color:Int)=TextView(this).apply {this.text=text;textSize=size;setTextColor(color)}
+
+    /** Renders [pixelSource] into the persistent badge.
+     *
+     * Called after every load — cache hit included — because the source is a
+     * property of the photo, not of the decode that happened to run this time.
+     * An unknown source (an entry written before provenance existed) shows
+     * nothing rather than guessing "calibrated". */
+    private fun refreshSourceBadge() {
+        val badge = sourceBadge ?: return
+        val text = pixelSource?.notice()
+        badge.text = text.orEmpty()
+        badge.visibility = if (text.isNullOrEmpty()) View.GONE else View.VISIBLE
+        if (text != null) {
+            DiagTrace.log("CXOPerf", "PIXEL_SOURCE ${pixelSource?.kind?.id} bits=${pixelSource?.bits} codec=${pixelSource?.codec}")
+        }
+    }
     private fun button(text:String,identifier:String,environment:CatalogGlassEnvironment=glassEnvironment,action:()->Unit)=CatalogGlassButton(this,environment).apply {
         this.text=text;tag=identifier;setOnClickListener {action()}
     }
@@ -1251,7 +1309,9 @@ class MainActivity : ComponentActivity() {
         inEditor = true
         updateScreenVisibility()
         refreshEditorHeaderAndFilmstrip()
-        editorDrawer?.post { if (!destroyed) setEditorDrawerExpanded(true) }
+        val keepCollapsed = browsingDrawerCollapsed
+        browsingDrawerCollapsed = false
+        editorDrawer?.post { if (!destroyed) setEditorDrawerExpanded(!keepCollapsed) }
         loadPhotoInternal(item.uri)
     }
 
@@ -1706,6 +1766,49 @@ class MainActivity : ComponentActivity() {
         showExportOptions(sampleFilm, batch = true)
     }
 
+    /** Decode the RAW's embedded JPEG on the current worker and post it to the
+     * canvas as a placeholder while the full decode runs. Skips when the source
+     * carries no usable JPEG preview; the caller keeps whatever placeholder is
+     * already showing. Runs before the heavy decode so the staged source copy
+     * and LibRaw's open_file()/unpack_thumb() are reused by the decode after it
+     * (RawPhotoStore keeps one staged source for both). */
+    private fun publishRawEmbeddedPlaceholder(uri: Uri, generation: Int, cancelled: () -> Boolean) {
+        val engine = processor ?: return
+        val started = SystemClock.elapsedRealtime()
+        val bitmap = try {
+            engine.decodeRawEmbeddedPreview(uri, EMBEDDED_PLACEHOLDER_MAX_EDGE, cancelled)
+        } catch (failure: Throwable) {
+            if (!cancelled() && failure !is CancellationException) {
+                DiagTrace.log("CXOPerf", "RAW-placeholder-miss uri=$uri ${failure.message}")
+            }
+            return
+        }
+        val longest = maxOf(bitmap.width, bitmap.height)
+        val shown = if (longest > EMBEDDED_PLACEHOLDER_MAX_EDGE) {
+            val scale = EMBEDDED_PLACEHOLDER_MAX_EDGE.toFloat() / longest
+            val resized = Bitmap.createScaledBitmap(
+                bitmap,
+                maxOf(1, (bitmap.width * scale).toInt()),
+                maxOf(1, (bitmap.height * scale).toInt()),
+                true
+            )
+            if (resized !== bitmap) bitmap.recycle()
+            resized
+        } else bitmap
+        val elapsed = SystemClock.elapsedRealtime() - started
+        runOnUiThread {
+            if (!destroyed && generation == imageGeneration.get() && loading) {
+                original = shown
+                updatePhoto()
+                status.text = "正在解码 RAW…"
+                DiagTrace.log("CXOPerf", "RAW-placeholder ${shown.width}x${shown.height} ms=$elapsed")
+            } else {
+                shown.recycle()
+                DiagTrace.log("CXOPerf", "RAW-placeholder-dropped ms=$elapsed")
+            }
+        }
+    }
+
     private fun loadPhotoInternal(uri: Uri) {
         val engine = processor ?: return
         val generation = imageGeneration.incrementAndGet()
@@ -1715,6 +1818,7 @@ class MainActivity : ComponentActivity() {
         detailGeneration.incrementAndGet();photo.setDetail(null)
         photo.resetZoom()
         sourceUri = uri
+        photoLoadFailure = null
         original = null
         rendered = null
         grainPreview = null
@@ -1722,15 +1826,42 @@ class MainActivity : ComponentActivity() {
         showOriginal = false
         loading = true
         rendering = false
+        // Show the library's cached thumbnail immediately while the full decode
+        // runs (2-5 s for RAW). Without this the canvas sits on the placeholder
+        // for the whole decode even though the pixels are already on disk. It is
+        // only a placeholder: the decoded frame replaces it below, and it is
+        // never recycled here because the ImageView keeps a reference.
+        // libraryThumbs only holds the grid cells that were actually displayed;
+        // opening a photo straight from a cold start (deep link, restore) may
+        // miss it. Fall back synchronously to loadQuickThumbnail, which costs
+        // milliseconds (cached thumb file or the MediaStore provider thumbnail).
+        // If even that yields nothing the canvas stays on the black placeholder
+        // until the decode finishes — there is nothing cheaper to show.
+        val libraryItem = libraryPhotos.firstOrNull { it.uri == uri }
+        val quick = libraryItem?.let { item ->
+            libraryThumbs[item.id] ?: libraryStore.loadQuickThumbnail(item)
+        }
+        original = quick
         updatePhoto()
         status.text = "正在读取照片…"
+        // A new photo has not been classified yet; keeping the previous badge
+        // would attribute this photo's pixels to the last one.
+        pixelSource = null
+        refreshSourceBadge()
         updateControls()
         worker.execute {
             try {
                 val cancelled = { destroyed || generation != imageGeneration.get() }
                 val token = PhotoIdentity.token(contentResolver, uri)
                 engine.beginImport()
-                val (decoded, metadata) = previewDiskCache.load(uri, useGrain) {
+                val base = previewDiskCache.load(uri, useGrain) {
+                    // First open of a RAW (preview cache miss): the 360 px quick
+                    // thumb is already on screen; upgrade it to the file's own
+                    // embedded JPEG before LibRaw's unpack/demosaic starts.
+                    // Any failure leaves the quick thumb in place.
+                    if (libraryItem?.isRaw == true) {
+                        publishRawEmbeddedPlaceholder(uri, generation, cancelled)
+                    }
                     // Grain metadata now follows the fallback itself: a RAW the
                     // calibrated pipeline cannot serve builds its grain preview
                     // from the generic sRGB bridge or the embedded JPEG, so the
@@ -1743,29 +1874,46 @@ class MainActivity : ComponentActivity() {
                                 null
                             } else throw failure
                         } else null
-                    (grainBase?.bitmap ?: engine.decodePreview(uri, cancelled = cancelled)) to grainBase
+                    // Provenance travels with the base into the cache sidecar, so
+                    // a later hit can still explain itself. It is read from the
+                    // engine because the decide happens inside the decode, not
+                    // here.
+                    DecodedBase(
+                        grainBase?.bitmap ?: engine.decodePreview(uri, cancelled = cancelled),
+                        grainBase,
+                        engine.lastPixelSource
+                    )
                 }
+                val decoded = base.bitmap
+                val metadata = base.grain
                 runOnUiThread {
                     if (!destroyed && generation == imageGeneration.get()) {
                         photoToken.set(token)
                         original = decoded
                         grainPreview = metadata
+                        pixelSource = base.source
                         loading = false
                         updatePhoto()
+                        refreshSourceBadge()
                         renderPreview()
-                        // The RAW fallback notice is not popped up: it is folded
-                        // into the preview status line once the film render of
-                        // the fallback pixels completes (startPreviewTask).
+                        // The pixel-source badge is refreshed above; it stays
+                        // visible for as long as this photo is open, including
+                        // when the base came from cache.
                     } else decoded.recycle()
                 }
             } catch (failure: Throwable) {
                 runOnUiThread {
                     if (!destroyed && generation == imageGeneration.get()) {
                         loading = false
-                        if (!useGrain) sourceUri = null
-                        status.text = accessLostMessage(uri)?.let { "无法读取照片：$it" }
+                        // Deliberately keep sourceUri: nulling it detached the
+                        // photo from the editor, so the canvas fell back to the
+                        // empty state and the swipe gesture had no drawable to
+                        // track. The failure is now a message on this photo.
+                        photoLoadFailure = accessLostMessage(uri)?.let { "无法读取照片：$it" }
                             ?: (if (useGrain) "无法生成颗粒预览：${failureText(failure, "请重试")}。可关闭颗粒后重试。"
                             else "无法读取照片：${failureText(failure, "请检查访问权限或照片格式")}")
+                        status.text = photoLoadFailure
+                        updatePhoto()
                         updateControls()
                     }
                 }
@@ -1806,7 +1954,7 @@ class MainActivity : ComponentActivity() {
             var failure:Throwable?=null
             try {
                 val settings=request.key.grain
-                result=previewBaseCache.frame(request.key,request.source,request.interactive,settings.enabled,cancelled,
+                result=previewBaseCache.frame(request.key,request.source,request.interactive,cancelled,
                     renderBase={ input ->
                         // A RAW fallback preview carries no grain metadata: the
                         // grain grid is baked from the calibrated RAW only.
@@ -1814,8 +1962,17 @@ class MainActivity : ComponentActivity() {
                         // whole preview; the status line explains it.
                         val layer=if(settings.enabled && request.metadata!=null) {
                             val identifier=settings.resolve(request.film,grainIdentifiers)
-                            requireNotNull(grainStore).prepare(engine.grainRequest(request.metadata!!,
-                                request.film,identifier,settings.format,settings.manualSize,settings.intensity,settings.seed))
+                            val grainRequest=engine.grainRequest(request.metadata!!,
+                                request.film,identifier,settings.format,settings.manualSize,settings.intensity,settings.seed)
+                            // Interactive frames render a smaller input bitmap, so
+                            // the grain layer is prepared for that same grid rather
+                            // than the full preview size. If a scaled preparation is
+                            // refused, a grain-free fast frame still beats blocking.
+                            if (request.interactive) runCatching {
+                                requireNotNull(grainStore).prepare(grainRequest, input.width, input.height)
+                            }.getOrNull() else {
+                                requireNotNull(grainStore).prepare(grainRequest, input.width, input.height)
+                            }
                         } else null
                         engine.render(input,request.film,{},cancelled,intensity=request.key.intensity,grain=layer,rawUri=request.uri,
                             post=PostEditingSettings(development=request.key.development), interactive=request.interactive)
@@ -1832,14 +1989,13 @@ class MainActivity : ComponentActivity() {
                         rendered=completed
                         precisePreviewReady=!request.interactive && pendingPreview==null
                         rendering=request.interactive || pendingPreview!=null
-                        // A RAW fallback photo announces itself here, in the
-                        // status line the failure would have occupied — never
-                        // as a popup.
-                        val fallbackNotice=engine.rawFallbackNotice?.also { engine.rawFallbackNotice=null }
+                        // The pixel source is shown by the persistent badge
+                        // (refreshSourceBadge), not by this line: the status text
+                        // is overwritten by every interactive render, which is
+                        // exactly why the old notice disappeared after a cache hit.
                         status.text=if(request.interactive) "实时预览 · ${SystemClock.elapsedRealtime()-started} 毫秒"
                             else "预览已就绪 · ${formatSeconds(SystemClock.elapsedRealtime()-started)} 秒" +
-                                (if (request.key.grain.enabled && request.metadata==null) " · 颗粒需已标定 RAW" else "") +
-                                (if (fallbackNotice!=null) " · $fallbackNotice" else "")
+                                (if (request.key.grain.enabled && request.metadata==null) " · 颗粒需已标定 RAW" else "")
                         updatePhoto()
                         // The pixels behind the zoom just changed; the tile
                         // that was refining them no longer describes them. The
@@ -2316,6 +2472,15 @@ class MainActivity : ComponentActivity() {
                 updateHistogramVisibility()
             }
         }
+        val diagToggle = CatalogGlassToggle(this, env).apply {
+            text = "诊断日志落盘（用户主动开启时）"
+            tag = "recipe_diag_toggle"
+            isChecked = DiagTrace.fileLoggingEnabled()
+            onCheckedChange = { checked ->
+                preferences.edit().putBoolean("diagnostics.fileEnabled", checked).apply()
+                DiagTrace.setFileLoggingEnabled(checked)
+            }
+        }
         val closeBtn = button("取消", "recipe_close", env) { recipeMenuDialog?.dismiss() }
 
         val listBody = LinearLayout(this).apply {
@@ -2326,6 +2491,7 @@ class MainActivity : ComponentActivity() {
         listBody.addView(pasteBtn, LinearLayout.LayoutParams(-1, dp(52)).apply { bottomMargin = dp(4) })
         listBody.addView(syncAllBtn, LinearLayout.LayoutParams(-1, dp(52)).apply { bottomMargin = dp(4) })
         listBody.addView(histToggle, LinearLayout.LayoutParams(-1, dp(58)).apply { bottomMargin = dp(4) })
+        listBody.addView(diagToggle, LinearLayout.LayoutParams(-1, dp(58)).apply { bottomMargin = dp(4) })
         listBody.addView(resetBtn, LinearLayout.LayoutParams(-1, dp(52)).apply { bottomMargin = dp(4) })
         listBody.addView(importMoreBtn, LinearLayout.LayoutParams(-1, dp(52)).apply { bottomMargin = dp(4) })
         listBody.addView(closeBtn, LinearLayout.LayoutParams(-1, dp(50)))
@@ -3365,6 +3531,9 @@ class MainActivity : ComponentActivity() {
         glassEnvironment.bitmap=bitmap
         photo.comparisonEnabled=rendered!=null && !loading && !rendering
         placeholder.visibility = if (bitmap == null) View.VISIBLE else View.GONE
+        if (bitmap == null) placeholder.text = photoLoadFailure?.let {
+            "$it\n\n左右滑动可切换上一张 / 下一张"
+        } ?: PLACEHOLDER_IDLE
         photo.contentDescription = if (showOriginal || rendered == null) "原图预览" else "胶片效果预览"
         photoInfo.text = original?.let {
             "预览 ${it.width} × ${it.height} · ${if (showOriginal || rendered == null) "原图" else "胶片效果"}"
@@ -3398,7 +3567,9 @@ class MainActivity : ComponentActivity() {
         refreshLibraryUi()
         val busy = loading || rendering || exporting || importingPack
         if (!busy && librarySaveFailure != null) status.text = "图库保存失败：$librarySaveFailure。当前设置仍在内存中，请从图库重试。"
-        editorStatusOverlay?.visibility = if (busy || status.text.isNotBlank()) View.VISIBLE else View.GONE
+        editorStatusOverlay?.visibility =
+            if (busy || status.text.isNotBlank() || sourceBadge?.visibility == View.VISIBLE) View.VISIBLE
+            else View.GONE
         if(busy)window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if(!busy && !locked && ::filmScroll.isInitialized) {
@@ -3498,5 +3669,9 @@ class MainActivity : ComponentActivity() {
         private const val DETAIL_STATUS = "正在读取 1:1 细节…"
         /** Memory held by library thumbnails at once; a 360 px cell is under 0.5 MB. */
         private const val LIBRARY_THUMB_BYTES = 64 shl 20
+        /** Long edge of the embedded-JPEG placeholder shown while a RAW decodes.
+         * Camera previews are typically ~1616 px; 1600 keeps the canvas sharp
+         * on a 1080-wide screen and costs ~7 MB as ARGB_8888. */
+        private const val EMBEDDED_PLACEHOLDER_MAX_EDGE = 1600
     }
 }

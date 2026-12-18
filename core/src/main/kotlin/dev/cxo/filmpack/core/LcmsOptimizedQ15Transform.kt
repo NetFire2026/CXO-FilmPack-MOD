@@ -55,6 +55,11 @@ class LcmsOptimizedQ15Transform private constructor(
         }
     }
 
+    /** Read-only copies of the parsed resource, consumed by the optional
+     *  native kernel ([NativeOutputCmm.create]) and its equivalence tests. */
+    val gridSnapshot: IntArray get() = grid.copyOf()
+    val tableSnapshot: IntArray get() = table.copyOf()
+
     private val stride = intArrayOf(grid[1] * grid[2] * 3, grid[2] * 3, 3)
 
     private fun evaluateUnsigned16(input: IntArray, output: IntArray, fractions: IntArray, steps: IntArray, order: IntArray) {

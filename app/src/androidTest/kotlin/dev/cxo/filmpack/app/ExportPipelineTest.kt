@@ -193,8 +193,17 @@ class ExportPipelineTest : InstrumentationTestCase() {
     }
 
     /** Independent floating-point area reference; it reads only source rows and
-     * never calls ExportImageWriter or its resizer. Bounded by source row width. */
+     * never calls ExportImageWriter or its resizer. Average is taken in linear
+     * light (IEC 61966-2-1 decode/encode), matching the area resampler. */
     private fun compareArea(fullFile: File, smallFile: File) {
+        val linear = DoubleArray(256) { code ->
+            val c = code / 255.0
+            if (c <= 0.04045) c / 12.92 else Math.pow((c + 0.055) / 1.055, 2.4)
+        }
+        fun encode(l: Double): Int {
+            val s = if (l <= 0.0031308) l * 12.92 else 1.055 * Math.pow(l, 1.0 / 2.4) - 0.055
+            return kotlin.math.floor(s * 255.0 + 0.5).toInt().coerceIn(0, 255)
+        }
         Tiff(fullFile).use { full -> Tiff(smallFile).use { small ->
             assertEquals(full.orientation, small.orientation)
             val source = IntArray(full.width); val actual = IntArray(small.width)
@@ -211,14 +220,14 @@ class ExportPipelineTest : InstrumentationTestCase() {
                         val right = (x + 1.0) * full.width / small.width
                         for (sx in left.toInt() until kotlin.math.ceil(right).toInt().coerceAtMost(full.width)) {
                             val weight = wy * (min(right, sx + 1.0) - max(left, sx.toDouble()))
-                            for (c in 0..2) sums[x * 3 + c] += ((source[sx] ushr (16 - c * 8)) and 255) * weight
+                            for (c in 0..2) sums[x * 3 + c] += linear[(source[sx] ushr (16 - c * 8)) and 255] * weight
                         }
                     }
                 }
                 small.readRow(y, actual)
                 val area = full.width.toDouble() / small.width * full.height / small.height
                 for (x in actual.indices) for (c in 0..2) {
-                    val expected = (sums[x * 3 + c] / area + .5).toInt()
+                    val expected = encode(sums[x * 3 + c] / area)
                     val observed = (actual[x] ushr (16 - c * 8)) and 255
                     assertTrue("Area $x,$y channel=$c expected=$expected actual=$observed", abs(expected - observed) <= 1)
                 }

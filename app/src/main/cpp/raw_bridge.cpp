@@ -10,10 +10,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <csignal>
 #include <stdexcept>
 #include <string>
 #include <vector>
 #include <cerrno>
+
+#include "dng_shape.h"
 
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
@@ -25,6 +28,12 @@
 
 namespace {
 struct Cancelled : std::exception {};
+// A file refused by the shared LibRaw admission gate is a final decoder
+// refusal, not a reason to retry the other decoder (which would repeat the
+// same open and fail the same check).
+struct AdmissionRejected : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 struct Probe {
     JNIEnv *env;
     jobject object;
@@ -141,7 +150,7 @@ std::string decodeLibRawSrgb(const std::string &in,const std::string &out,Probe 
     probe.check();
     LibRaw raw;
     raw.set_progress_handler(progress,&probe);
-    raw.imgdata.rawparams.max_raw_memory_mb=768;
+    raw.imgdata.rawparams.max_raw_memory_mb=cxo_raw::kLibRawMaxMemoryMb;
     auto &p=raw.imgdata.params;
     p.use_camera_wb=1; p.use_auto_wb=0;
     p.output_color=1; p.output_bps=16;
@@ -151,10 +160,17 @@ std::string decodeLibRawSrgb(const std::string &in,const std::string &out,Probe 
     p.no_auto_bright=1; p.bright=1; p.highlight=0;
     p.user_qual=3; p.half_size=0; p.user_flip=0;
     check(raw.open_file(in.c_str()),"RAW metadata"); probe.check();
-    if (!asShotWhiteBalanceValid(raw.imgdata.color.cam_mul))
+    // Monochrome DNG (Leica Monochrom etc.) reports colors==1 and filters==0.
+    // LibRaw develops it as a single channel; expand it to neutral RGB below.
+    const bool monochrome = raw.imgdata.idata.colors == 1;
+    if (monochrome) {
+        p.use_camera_wb = 0; p.use_auto_wb = 0;
+        for (int i = 0; i < 4; ++i) p.user_mul[i] = 1.0f;
+    } else if (!asShotWhiteBalanceValid(raw.imgdata.color.cam_mul)) {
         applyNoAsShotWb(p);  // keep preview WB identical to camera-domain decode
+    }
     const auto sizes=raw.imgdata.sizes;
-    if (!raw.imgdata.idata.filters)
+    if (!raw.imgdata.idata.filters && !monochrome)
         throw std::runtime_error("Linear or monochrome DNG is outside the Bayer decoder's support");
     if (uint64_t(sizes.width)*sizes.height>cxo_raw::kMaxFramePixels)
         throw std::runtime_error(frameRangeError());
@@ -174,21 +190,40 @@ std::string decodeLibRawSrgb(const std::string &in,const std::string &out,Probe 
     check(raw.unpack(),"RAW unpack"); probe.check();
     check(raw.dcraw_process(),"RAW develop"); probe.check();
     int w,h,colors,bps; raw.get_mem_image_format(&w,&h,&colors,&bps);
-    if(w<=0 || h<=0 || colors!=3 || bps!=16 || uint64_t(w)*h>cxo_raw::kMaxFramePixels)
+    if(w<=0 || h<=0 || (colors!=3 && colors!=1) || bps!=16 || uint64_t(w)*h>cxo_raw::kMaxFramePixels)
         throw std::runtime_error("Unsupported developed RAW format");
     {
+        // The cache format is always RGB16LE. A monochrome frame comes back as
+        // one packed channel; expand it in place (back to front, so the write
+        // cursor never overtakes the read cursor) into neutral R=G=B triples.
         Mapping cache(out.c_str(),size_t(w)*h*6);
-        check(raw.copy_mem_image(cache.data,w*6,0),"RAW RGB conversion");
+        check(raw.copy_mem_image(cache.data, w*(colors==1?2:6), 0),"RAW RGB conversion");
         const auto &table=srgbTable(); auto *pixels=static_cast<uint16_t *>(cache.data);
-        for(int y=0;y<h;++y) {
-            if((y&31)==0) probe.check();
-            auto *row=pixels+size_t(y)*w*3;
-            for(int x=0;x<w*3;++x) row[x]=table[row[x]];
+        if(colors==1) {
+            for(int y=h-1;y>=0;--y) {
+                if((y&31)==0) probe.check();
+                for(int x=w-1;x>=0;--x) {
+                    const size_t i=size_t(y)*w+x;
+                    const uint16_t gray=table[pixels[i]];
+                    uint16_t *dst=pixels+i*3;
+                    dst[0]=gray; dst[1]=gray; dst[2]=gray;
+                }
+            }
+        } else {
+            for(int y=0;y<h;++y) {
+                if((y&31)==0) probe.check();
+                auto *row=pixels+size_t(y)*w*3;
+                for(int x=0;x<w*3;++x) row[x]=table[row[x]];
+            }
         }
         probe.check();
     }
-    char fields[256];
-    std::snprintf(fields,sizeof(fields),"{\"width\":%d,\"height\":%d,\"orientation\":%d,\"rawBps\":%u,\"warnings\":%u,\"libraw\":\"0.22.3\",\"colorDomain\":\"srgb_encoded\",\"model\":\"",w,h,orientation,bits,raw.imgdata.process_warnings);
+    char fields[512];
+    // How the file is *shaped*, not how it decoded. The editor needs this to
+    // say "lossy 8-bit DNG" instead of "unsupported", and it must stay readable
+    // even for classes LibRaw refuses to open — hence a direct TIFF probe.
+    const auto shape=cxofilm::dngshape::probe(in.c_str());
+    std::snprintf(fields,sizeof(fields),"{\"width\":%d,\"height\":%d,\"orientation\":%d,\"rawBps\":%u,\"warnings\":%u,\"libraw\":\"0.22.3\",\"dngCompression\":%u,\"dngPhotometric\":%u,\"dngBitsPerSample\":%u,\"dngSamplesPerPixel\":%u,\"dngLossyCodec\":\"%s\",\"monochrome\":%s,\"colorDomain\":\"srgb_encoded\",\"model\":\"",w,h,orientation,bits,raw.imgdata.process_warnings,shape.compression,shape.photometric,shape.bitsPerSample,shape.samplesPerPixel,shape.lossyCodec(),monochrome?"true":"false");
     return std::string(fields)+model+"\"}";
 }
 
@@ -197,7 +232,7 @@ std::string decodeLibRawCamera(const std::string &in,const std::string &out,Prob
     probe.check();
     BandedLibRaw raw;
     raw.set_progress_handler(progress,&probe);
-    raw.imgdata.rawparams.max_raw_memory_mb=768;
+    raw.imgdata.rawparams.max_raw_memory_mb=cxo_raw::kLibRawMaxMemoryMb;
     auto &p=raw.imgdata.params;
     p.use_camera_wb=1; p.use_auto_wb=0;
     p.output_color=0; p.output_bps=16;
@@ -242,8 +277,12 @@ std::string decodeLibRawCamera(const std::string &in,const std::string &out,Prob
         probe.check();
     }
     const auto &c=raw.imgdata.color;
+    // Three-colour CFA sensors leave pre_mul[3] at zero. Only the channels the
+    // sensor actually has participate in the white-balance sanity check.
+    const int sensorColors = raw.imgdata.idata.colors;
     double minimumPreMul = 1.0;
     for (int channel = 0; channel < 4; ++channel) {
+        if (channel >= sensorColors) continue;
         if (!(std::isfinite(c.pre_mul[channel]) && c.pre_mul[channel] > 0.0f))
             throw std::runtime_error("Invalid camera white-balance scale");
         minimumPreMul = std::fmin(minimumPreMul, double(c.pre_mul[channel]));
@@ -266,46 +305,43 @@ std::string decodeLibRawCamera(const std::string &in,const std::string &out,Prob
         for (int i = 0; i < 4; ++i) camMul[i] /= camMul[1];
         camMul[3] = 1;  // G2 follows G1, as LibRaw normalises it
     }
-    char fields[1200];
+    char fields[1400];
+    const auto shape=cxofilm::dngshape::probe(in.c_str());
     std::snprintf(fields,sizeof(fields),
         "{\"width\":%d,\"height\":%d,\"orientation\":%d,\"rawBps\":%u,"
-        "\"warnings\":%u,\"libraw\":\"0.22.3\",\"colorDomain\":\"camera_linear_rgb16\","
+        "\"warnings\":%u,\"libraw\":\"0.22.3\",\"dngCompression\":%u,\"dngPhotometric\":%u,"
+        "\"dngBitsPerSample\":%u,\"dngSamplesPerPixel\":%u,\"dngLossyCodec\":\"%s\","
+        "\"colorDomain\":\"camera_linear_rgb16\","
         "\"cameraLinearEncoding\":\"wb_max_v2\",\"cameraLinearScale\":%.17g,\"black\":%u,\"maximumAfterProcess\":%u,\"dataMaximumAfterProcess\":%u,"
         "\"camMul\":[%.9g,%.9g,%.9g,%.9g],\"preMul\":[%.9g,%.9g,%.9g,%.9g],\"model\":\"",
-        w,h,orientation,effectiveWhiteBps(c.maximum,bits),raw.imgdata.process_warnings,cameraLinearScale,c.black,c.maximum,c.data_maximum,
+        w,h,orientation,effectiveWhiteBps(c.maximum,bits),raw.imgdata.process_warnings,
+        shape.compression,shape.photometric,shape.bitsPerSample,shape.samplesPerPixel,shape.lossyCodec(),
+        cameraLinearScale,c.black,c.maximum,c.data_maximum,
         camMul[0],camMul[1],camMul[2],camMul[3],c.pre_mul[0],c.pre_mul[1],c.pre_mul[2],c.pre_mul[3]);
     return std::string(fields)+model+"\",\"make\":\""+make+"\"}";
 }
 
-// Classification pass that must run before the FlashRaw compat decoder is
-// allowed to open a file. FlashRaw's close() is not safe after a rejected open:
-// it recycles a datastream the failed open already released, and the resulting
-// use-after-free is a SIGSEGV in LibRaw::recycle_datastream() inside ~LibRaw --
-// i.e. after the decoder gave up, before any geometry or colour stage. Its own
-// gate rejects three-channel linear DNGs (Apple ProRAW: LinearRaw, filters==0),
-// so that class is rejected here with the vendored LibRaw metadata pass, whose
-// close path is well behaved. A file the vendored LibRaw cannot open at all is
-// still handed to FlashRaw: being outside LibRaw 0.22.3's camera list is
-// exactly why the fallback exists.
+// Shared LibRaw admission pass before the FlashRaw compat decoder is tried.
+// FlashRaw's close() is unsafe on a handle whose open was refused (its
+// destructor frees a datastream the failed open already released), so the
+// vendored LibRaw metadata pass rejects linear/monochrome DNGs and frames over
+// the compat ceiling before FlashRaw sees them. It opens once; its refusals are
+// terminal (AdmissionRejected) so the caller does not open the same file again
+// in decodeLibRaw*, and a file the vendored LibRaw cannot open at all is still
+// handed to FlashRaw (outside LibRaw 0.22.3's camera list is why it exists).
 void requireFallbackEligible(const std::string &in,Probe &probe) {
     LibRaw metadata;
     metadata.set_progress_handler(progress,&probe);
-    metadata.imgdata.rawparams.max_raw_memory_mb=768;
+    metadata.imgdata.rawparams.max_raw_memory_mb=cxo_raw::kLibRawMaxMemoryMb;
     const int status=metadata.open_file(in.c_str());
     probe.check();
     if (status != LIBRAW_SUCCESS) return;
     probe.check();
-    // Mirror FlashRaw's own admission gate: no CFA (three-channel LinearRaw) or
-    // beyond 60MP. Those are the exact conditions under which the compat decoder
-    // throws -- and then closes a handle it already tore down. This one does
-    // not follow kMaxFramePixels: a larger frame goes straight to the vendored
-    // LibRaw decoders rather than into the compat archive, whose behaviour
-    // above this size is unverified.
     const auto sizes = metadata.imgdata.sizes;
     if (!metadata.imgdata.idata.filters)
-        throw std::runtime_error("Linear (non-Bayer) DNG is outside the Bayer decoder's support");
+        throw AdmissionRejected("Linear (non-Bayer) DNG is outside the Bayer decoder's support");
     if (uint64_t(sizes.width) * sizes.height > cxo_raw::kCompatMaxPixels)
-        throw std::runtime_error("RAW exceeds supported Bayer/64MP range");
+        throw AdmissionRejected("RAW exceeds supported Bayer/64MP range");
 }
 
 // FlashRaw libraw-compat fallback for files the vendored LibRaw cannot decode.
@@ -389,6 +425,8 @@ Java_dev_cxo_filmpack_app_NativeRawBridge_decode(JNIEnv *env,jobject,jstring inp
                 metadata=decodeFallbackSrgb(in,out,probe,"FlashRaw decode failed");
             } catch(const Cancelled &) {
                 throw;
+            } catch(const AdmissionRejected &) {
+                throw;
             } catch(const std::exception &e) {
                 decoderError=e.what();
                 metadata=decodeLibRawSrgb(in,out,probe);
@@ -397,6 +435,8 @@ Java_dev_cxo_filmpack_app_NativeRawBridge_decode(JNIEnv *env,jobject,jstring inp
             try {
                 metadata=decodeLibRawSrgb(in,out,probe);
             } catch(const Cancelled &) {
+                throw;
+            } catch(const AdmissionRejected &) {
                 throw;
             } catch(const std::exception &e) {
                 decoderError=e.what();
@@ -435,6 +475,8 @@ Java_dev_cxo_filmpack_app_NativeRawBridge_decodeCamera(JNIEnv *env,jobject,jstri
                 metadata=decodeFallbackCamera(in,out,probe,"FlashRaw decode failed");
             } catch(const Cancelled &) {
                 throw;
+            } catch(const AdmissionRejected &) {
+                throw;
             } catch(const std::exception &e) {
                 decoderError=e.what();
                 metadata=decodeLibRawCamera(in,out,probe);
@@ -443,6 +485,8 @@ Java_dev_cxo_filmpack_app_NativeRawBridge_decodeCamera(JNIEnv *env,jobject,jstri
             try {
                 metadata=decodeLibRawCamera(in,out,probe);
             } catch(const Cancelled &) {
+                throw;
+            } catch(const AdmissionRejected &) {
                 throw;
             } catch(const std::exception &e) {
                 decoderError=e.what();
@@ -474,7 +518,7 @@ Java_dev_cxo_filmpack_app_NativeRawBridge_probeRaw(JNIEnv *env,jobject,jstring i
         if (!method) return JNI_FALSE;
         Probe probe{env,cancellation,method}; probe.check();
         LibRaw raw;
-        raw.imgdata.rawparams.max_raw_memory_mb=768;
+        raw.imgdata.rawparams.max_raw_memory_mb=cxo_raw::kLibRawMaxMemoryMb;
         raw.set_progress_handler(progress,&probe);
         const int result=raw.open_file(in.c_str());
         probe.check();
@@ -491,6 +535,34 @@ Java_dev_cxo_filmpack_app_NativeRawBridge_probeRaw(JNIEnv *env,jobject,jstring i
     return JNI_FALSE;
 }
 
+// Metadata-only pixel count used to size memory pressure before a decode.
+// Returns max(image area, sensor area) from LibRaw's open_file() sizes, or 0
+// when the file is not openable / dimensions are not known yet. Never unpacks,
+// so it stays cheap even for 100 MP frames; the Kotlin caller treats 0 as
+// "unknown" and skips the pre-decode cache trim.
+extern "C" JNIEXPORT jlong JNICALL
+Java_dev_cxo_filmpack_app_NativeRawBridge_probeRawDimensions(JNIEnv *env,jobject,jstring input,jobject cancellation) {
+    try {
+        const auto in=utf8(env,input);
+        const auto method=env->GetMethodID(env->GetObjectClass(cancellation),"isCancelled","()Z");
+        if (!method) return 0;
+        Probe probe{env,cancellation,method}; probe.check();
+        LibRaw raw;
+        raw.imgdata.rawparams.max_raw_memory_mb=cxo_raw::kLibRawMaxMemoryMb;
+        raw.set_progress_handler(progress,&probe);
+        if (raw.open_file(in.c_str()) != LIBRAW_SUCCESS) return 0;
+        probe.check();
+        const auto &s = raw.imgdata.sizes;
+        const uint64_t image = uint64_t(std::max(0, int(s.width))) * uint64_t(std::max(0, int(s.height)));
+        const uint64_t sensor = uint64_t(std::max(0, int(s.raw_width))) * uint64_t(std::max(0, int(s.raw_height)));
+        return static_cast<jlong>(std::max(image, sensor));
+    } catch (const Cancelled &) {
+        return 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
 // Largest embedded JPEG preview of a RAW the calibrated pipeline cannot render
 // (missing body profile, monochrome/linear DNG, over-budget pixels, JPEG XL
 // ProRAW). The film pipeline then runs on those pixels like on any imported
@@ -504,7 +576,7 @@ Java_dev_cxo_filmpack_app_NativeRawBridge_decodeEmbeddedJpeg(JNIEnv *env,jobject
         if (!method) return nullptr;
         Probe probe{env,cancellation,method}; probe.check();
         LibRaw raw;
-        raw.imgdata.rawparams.max_raw_memory_mb=768;
+        raw.imgdata.rawparams.max_raw_memory_mb=cxo_raw::kLibRawMaxMemoryMb;
         raw.set_progress_handler(progress,&probe);
         check(raw.open_file(in.c_str()), "RAW metadata");
         probe.check();
@@ -534,4 +606,12 @@ Java_dev_cxo_filmpack_app_NativeRawBridge_decodeEmbeddedJpeg(JNIEnv *env,jobject
         if(!env->ExceptionCheck()) env->ThrowNew(env->FindClass("java/io/IOException"),"RAW processing failed");
     }
     return nullptr;
+}
+
+// Test-only fault injection for the isolated-process isolation test. Raising
+// SIGSEGV from native mirrors a LibRaw/FlashRaw crash; only the sandbox process
+// should die, never the main application. Not reachable from the product UI.
+extern "C" JNIEXPORT void JNICALL
+Java_dev_cxo_filmpack_app_NativeRawBridge_nativeCrashForTest(JNIEnv *, jobject) {
+    std::raise(SIGSEGV);
 }

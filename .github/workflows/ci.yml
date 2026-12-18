@@ -1,0 +1,90 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install required SDK packages
+        run: yes | sdkmanager "platforms;android-37" "ndk;30.0.16248370"
+      - name: Build stable APK
+        run: ./gradlew :app:assembleStable --no-daemon
+      - name: Compile core verification sources
+        run: ./gradlew :core:compileKotlin --no-daemon
+      - name: Run self-contained core golden verifications
+        # Every task here reads fixtures committed under core/local-data only.
+        # Tasks needing CXO_EVIDENCE_ROOT (machine-local evidence) or the
+        # grain resource pack stay out of CI and run on developer machines.
+        run: >-
+          ./gradlew --no-daemon
+          :core:verifyCore :core:verifyPrimitives :core:verifyCurves
+          :core:verifyPostCurves :core:verifyHsv :core:verifyEntryLut
+          :core:verifyColorManagement :core:verifyIccBridge :core:verifyLcms
+          :core:verifySharedCatalog :core:verifyBwCatalog
+          :core:verifyThreeCurveCatalog :core:verifyRgbCatalog
+          :core:verifyDynamicCatalog :core:verifyDynamicDirectCatalog
+          :core:verifyWhiteBalance :core:verifyPrefixedCatalog
+          :core:verifyWideGamutStrength
+          :core:verifyNativeGrain :core:verifyNativeGrainResample
+          :core:verifyNativeGrainPeriodic :core:verifyNativeGrainSeedShift
+          :core:verifyNativeGrainAmplitude :core:verifyNativeGrainColorLut
+          :core:verifyNativeGrainUpscale :core:verifyNativeGrainCubic
+          :core:verifyNativeGrainOrientation
+          :core:verifyNativeGrainOrientedPreparation
+          :core:verifyGrainContext :core:verifyGrainPreviewScale
+          :core:verifyOutputCmm
+          :core:verifyRawSensor :core:verifyRawRender
+          :core:verifyRawWhiteBalance :core:verifyRawCameraNormalization
+          :core:verifyRawColorIntegration :core:verifyRawHsvBake
+          :core:verifyRawRuntimeBake :core:verifyRawThreeCurveBake
+          :core:verifyRawBw :core:verifyRawRenderingParameters
+          :core:verifyRawTargetFidelity
+      - name: Upload stable APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-stable
+          path: app/build/outputs/apk/stable/app-stable.apk
+          if-no-files-found: error
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: android-actions/setup-android@v3
+      - name: Install required SDK packages
+        run: yes | sdkmanager "ndk;30.0.16248370"
+      - name: Install libjpeg headers
+        run: sudo apt-get update && sudo apt-get install -y libjpeg-dev
+      - name: Build fuzz harnesses
+        run: bash docs/tools/fuzz/build.sh
+      - name: Smoke-run fuzzers
+        env:
+          FUZZ_TIME: 45
+        run: bash docs/tools/fuzz/run.sh
+      - name: Upload crash reproducers
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes
+          path: docs/tools/fuzz/crashes/
+          if-no-files-found: ignore
+
+  indigo-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build host Indigo verifier (Linux)
+        # Compile smoke test only: sample DNGs keep real shooting metadata
+        # and are never committed, so render-hash assertions run locally.
+        run: |
+          sudo apt-get update && sudo apt-get install -y zlib1g-dev
+          bash docs/tools/indigo-render-verify/build-linux.sh

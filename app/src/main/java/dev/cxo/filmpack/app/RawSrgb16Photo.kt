@@ -44,9 +44,17 @@ internal object NativeRawBridge {
     /** Metadata-only RAW probe for TIFF streams whose provider lost name/MIME. */
     external fun probeRaw(inputPath: String, cancellation: RawCancellationProbe): Boolean
 
+    /** Metadata-only pixel count (max of image and sensor area) for a staged RAW,
+     * read from LibRaw's open_file() sizes without unpacking. 0 when unknown. */
+    external fun probeRawDimensions(inputPath: String, cancellation: RawCancellationProbe): Long
+
     /** Largest embedded JPEG preview of a RAW the calibrated pipeline cannot
      * render. Layout: [4-byte LE flip][jpeg bytes]. */
     external fun decodeEmbeddedJpeg(inputPath: String, cancellation: RawCancellationProbe): ByteArray
+
+    /** Deliberate native fault, called only inside the isolated sandbox from
+     * androidTest crash-injection. Never reachable from the product UI. */
+    external fun nativeCrashForTest()
 }
 
 internal class RawCancellationProbe(private val cancelled: () -> Boolean) {
@@ -158,6 +166,11 @@ internal class RawSrgb16Photo private constructor(
         if (rotated !== source) source.recycle()
         return rotated
     }
+
+    /** A second handle on the same immutable RGB16 cache. `readRows` owns a
+     * file cursor and a byte buffer, so parallel tile workers must not share a
+     * handle; a sibling reopens the cache without paying for a native decode. */
+    internal fun openSibling(): RawSrgb16Photo = open(rgbFile, metadata)
 
     override fun close() {
         if (!closed) {
@@ -340,7 +353,7 @@ internal class RawPhotoStore(context: Context) : Closeable {
         val probe = RawCancellationProbe(cancelled)
         try {
             if (!stageRawSource(uri, probe)) return null
-            val output = NativeRawBridge.decode(inputFile.absolutePath, rgbFile.absolutePath, probe)
+            val output = decodeSrgb(cancelled, probe)
             probe.isCancelled().let { if (it) throw CancellationException("RAW 解码已取消") }
             val metadata = JSONObject(output)
             val photo = RawSrgb16Photo.open(rgbFile, metadata)
@@ -384,8 +397,7 @@ internal class RawPhotoStore(context: Context) : Closeable {
                 if (!stageRawSource(uri, probe)) return null
                 stagedUri = key
             }
-            val output = NativeRawBridge.decodeAppleProRaw(inputFile.absolutePath, rgbFile.absolutePath, probe)
-                ?: NativeRawBridge.decodeIndigoDng(inputFile.absolutePath, rgbFile.absolutePath, probe)
+            val output = decodeProfiLEDng(probe)
                 ?: return null // Keep the staged source for the calibrated RAW decoder.
             checkCancelled(cancelled)
             val metadata = JSONObject(output).put("decodeId", UUID.randomUUID().toString())
@@ -427,7 +439,14 @@ internal class RawPhotoStore(context: Context) : Closeable {
         try {
             if (!alreadyStaged && !stageRawSource(uri, probe)) return null
             val staged = SystemClock.elapsedRealtime()
-            val output = NativeRawBridge.decodeCamera(inputFile.absolutePath, tempImage.absolutePath, probe)
+            // Above 50 MP the LibRaw unpack/develop workspace dominates process
+            // memory. Let the UI release resident thumbnail bitmaps before the
+            // native allocation starts (mirrors iOS 1.1.2's pre-decode reclaim).
+            // The decode itself is the only LibRaw open on this route: the old
+            // metadata-only probeRawDimensions() preflight was diagnostics plus
+            // one redundant open, and the returned metadata already carries the
+            // settled grid size.
+            val output = decodeCameraLinear(tempImage, cancelled, probe)
             probe.isCancelled().let { if (it) throw CancellationException("RAW 解码已取消") }
             // Identity doubles as the decode id, so scene statistics survive a
             // reopen of the same untouched file instead of being recomputed.
@@ -438,7 +457,7 @@ internal class RawPhotoStore(context: Context) : Closeable {
             inputFile.delete(); stagedUri = null
             val opened = RawCameraLinear16Photo.open(image, metadata)
             registerCamera(key, image)
-            Log.i("CXOPerf", "RAW-decode cacheHit=false stageMs=${staged - start} " +
+            Log.i("CXOPerf", "RAW-decode cacheHit=false grid=${opened.width}x${opened.height} stageMs=${staged - start} " +
                 "nativeMs=${SystemClock.elapsedRealtime() - staged} elapsedMs=${SystemClock.elapsedRealtime() - start}")
             return opened
         } catch (failure: Throwable) {
@@ -446,6 +465,78 @@ internal class RawPhotoStore(context: Context) : Closeable {
             inputFile.delete(); stagedUri = null
             throw unavailableDecoder(failure)
         }
+    }
+
+    // ---- RAW decode sandbox dispatch -------------------------------------
+    // The isolated :rawsandbox process runs the decoder JNI so a native fault
+    // cannot kill the UI. These helpers fall back in-process ONLY when the
+    // service is unavailable (not installed / `debug.cxo.sandbox=off`); a
+    // service crash is retried by the client and never downgraded to a decode
+    // in this process, which would reproduce the same crash here.
+
+    private val sandbox: RawSandboxClient get() = RawSandboxClient.get(context)
+
+    private fun decodeSrgb(cancelled: () -> Boolean, probe: RawCancellationProbe): String {
+        if (sandbox.enabled) {
+            try {
+                return sandbox.decode(RawSandboxService.MODE_SRGB, inputFile, rgbFile, cancelled)
+                    ?: throw IOException("RAW sandbox sRGB decoder returned no metadata")
+            } catch (_: RawSandboxClient.SandboxUnavailable) {
+                // service not usable -> unchanged in-process path
+            }
+        }
+        return NativeRawBridge.decode(inputFile.absolutePath, rgbFile.absolutePath, probe)
+    }
+
+    private fun decodeCameraLinear(tempImage: File, cancelled: () -> Boolean,
+                                   probe: RawCancellationProbe): String {
+        if (sandbox.enabled) {
+            try {
+                return sandbox.decode(RawSandboxService.MODE_CAMERA, inputFile, tempImage, cancelled)
+                    ?: throw IOException("RAW sandbox camera decoder returned no metadata")
+            } catch (_: RawSandboxClient.SandboxUnavailable) {
+                // in-process fallback
+            }
+        }
+        return NativeRawBridge.decodeCamera(inputFile.absolutePath, tempImage.absolutePath, probe)
+    }
+
+    private fun decodeProfiLEDng(probe: RawCancellationProbe): String? {
+        if (sandbox.enabled) {
+            try {
+                sandbox.decode(RawSandboxService.MODE_APPLE_PRORAW, inputFile, rgbFile) { probe.isCancelled() }
+                    ?.let { return it }
+                sandbox.decode(RawSandboxService.MODE_INDIGO, inputFile, rgbFile) { probe.isCancelled() }
+                    ?.let { return it }
+                return null
+            } catch (_: RawSandboxClient.SandboxUnavailable) {
+                // in-process fallback below
+            }
+        }
+        return NativeRawBridge.decodeAppleProRaw(inputFile.absolutePath, rgbFile.absolutePath, probe)
+            ?: NativeRawBridge.decodeIndigoDng(inputFile.absolutePath, rgbFile.absolutePath, probe)
+    }
+
+    private fun decodeEmbedded(probe: RawCancellationProbe): ByteArray {
+        if (sandbox.enabled) {
+            try {
+                return sandbox.decodeEmbeddedJpeg(inputFile) { probe.isCancelled() }
+            } catch (_: RawSandboxClient.SandboxUnavailable) {
+                // in-process fallback
+            }
+        }
+        return NativeRawBridge.decodeEmbeddedJpeg(inputFile.absolutePath, probe)
+    }
+
+    private fun probeIsRaw(probe: RawCancellationProbe): Boolean {
+        if (sandbox.enabled) {
+            try {
+                return sandbox.probeRaw(inputFile) { probe.isCancelled() }
+            } catch (_: RawSandboxClient.SandboxUnavailable) {
+                // in-process fallback
+            }
+        }
+        return NativeRawBridge.probeRaw(inputFile.absolutePath, probe)
     }
 
     /** A library that failed to load surfaces as an Error from the first call
@@ -482,7 +573,7 @@ internal class RawPhotoStore(context: Context) : Closeable {
                 if (!stageRawSource(uri, probe)) return null
                 stagedUri = uri.toString()
             }
-            val blob = NativeRawBridge.decodeEmbeddedJpeg(inputFile.absolutePath, probe)
+            val blob = decodeEmbedded(probe)
             checkCancelled(cancelled)
             if (blob.size < 5) return null
             var flip = 0
@@ -532,7 +623,7 @@ internal class RawPhotoStore(context: Context) : Closeable {
         val input = resolver.openInputStream(uri) ?: throw IOException("无法读取 RAW 文件")
         input.use { source ->
             FileOutputStream(inputFile).use { output ->
-                val buffer = ByteArray(64 * 1024)
+                val buffer = ByteArray(512 * 1024)
                 var total = 0L
                 while (true) {
                     if (probe.isCancelled()) throw CancellationException("RAW 导入已取消")
@@ -542,7 +633,6 @@ internal class RawPhotoStore(context: Context) : Closeable {
                     if (total > MAX_INPUT_BYTES) throw IOException("RAW 文件超过 256MB 限制")
                     output.write(buffer, 0, count)
                 }
-                output.fd.sync()
             }
         }
     }
@@ -580,7 +670,7 @@ internal class RawPhotoStore(context: Context) : Closeable {
         if (!tiff && !declaredRaw) return false
         if (declaredRaw) checkCapacity()
         copySource(uri, probe)
-        if (!declaredRaw && !NativeRawBridge.probeRaw(inputFile.absolutePath, probe)) {
+        if (!declaredRaw && !probeIsRaw(probe)) {
             inputFile.delete()
             return false
         }
@@ -652,7 +742,7 @@ internal class RawPhotoStore(context: Context) : Closeable {
         private val RAW_EXTENSIONS = listOf(
             ".rw2", ".arw", ".nef", ".dng", ".nrw", ".cr2", ".cr3", ".crw", ".raf",
             ".orf", ".pef", ".srw", ".sr2", ".srf", ".rwl", ".3fr", ".fff", ".iiq",
-            ".mos", ".mrw", ".x3f", ".raw", ".erf", ".kdc", ".dcr",
+            ".mos", ".mrw", ".x3f", ".raw", ".erf", ".kdc", ".dcr", ".gpr",
         )
         private val RAW_MIME_TYPES = listOf(
             "image/x-panasonic-rw2", "image/x-sony-arw", "image/x-nikon-nef", "image/x-nikon-nrw",

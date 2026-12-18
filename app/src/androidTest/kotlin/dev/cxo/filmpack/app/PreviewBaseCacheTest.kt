@@ -14,7 +14,7 @@ class PreviewBaseCacheTest : AndroidTestCase() {
             val development=PostProcessSettings(brightness=brightness)
             // Mirror the product key boundary: development belongs to the film
             // base, while changing output decoration can keep that base.
-            return cache.frame(Triple("photo-film",100,development),source,interactive,false,{false},
+            return cache.frame(Triple("photo-film",100,development),source,interactive,{false},
                 { input -> calls++; input.copy(Bitmap.Config.ARGB_8888,true).apply {
                     eraseColor(0xff000000.toInt() or ((brightness+100)*0x010101))
                 } },{it})
@@ -45,14 +45,16 @@ class PreviewBaseCacheTest : AndroidTestCase() {
         val cache=PreviewBaseCache();val dimensions=mutableListOf<Int>()
         val base:(Bitmap)->Bitmap={input -> dimensions+=input.width;input.copy(Bitmap.Config.ARGB_8888,true)}
         try {
-            cache.frame(1,source,true,false,{false},base,{it}).recycle()
+            cache.frame(1,source,true,{false},base,{it}).recycle()
             assertEquals(listOf(640),dimensions)
-            cache.frame(2,source,true,true,{false},base,{it}).recycle()
+            // interactive=false renders the full base; interactive=true derives
+            // a small frame from a cached full base without rendering again.
+            cache.frame(2,source,false,{false},base,{it}).recycle()
             assertEquals(listOf(640,1200),dimensions)
-            cache.frame(2,source,false,true,{false},base,{it}).recycle()
-            assertEquals(listOf(640,1200,1200),dimensions)
-            cache.frame(2,source,true,true,{false},base,{it}).recycle()
-            assertEquals(3,dimensions.size)
+            cache.frame(2,source,false,{false},base,{it}).recycle()
+            assertEquals(listOf(640,1200),dimensions)
+            cache.frame(2,source,true,{false},base,{it}).recycle()
+            assertEquals(2,dimensions.size)
         } finally {cache.close();source.recycle()}
     }
 
@@ -61,11 +63,11 @@ class PreviewBaseCacheTest : AndroidTestCase() {
         val cache=PreviewBaseCache();var cancel=false;var calls=0
         try {
             try {
-                cache.frame(1,source,false,false,{cancel},{input -> calls++;cancel=true;input.copy(Bitmap.Config.ARGB_8888,true)},{it})
+                cache.frame(1,source,false,{cancel},{input -> calls++;cancel=true;input.copy(Bitmap.Config.ARGB_8888,true)},{it})
                 fail("Cancellation required")
             } catch(expected:CancellationException) { }
             cancel=false
-            cache.frame(1,source,false,false,{cancel},{input -> calls++;input.copy(Bitmap.Config.ARGB_8888,true)},{it}).recycle()
+            cache.frame(1,source,false,{cancel},{input -> calls++;input.copy(Bitmap.Config.ARGB_8888,true)},{it}).recycle()
             assertEquals(2,calls)
         } finally {cache.close();source.recycle()}
     }

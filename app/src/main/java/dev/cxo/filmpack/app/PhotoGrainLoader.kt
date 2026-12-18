@@ -48,8 +48,16 @@ class PhotoGrainLoader(
             size > 2
     }
 
+    /** Prepare the layer for the photo's native level grid, or for a smaller
+     * display grid when [targetDisplayWidth]/[targetDisplayHeight] are given.
+     * Interactive previews render a decimated source so the film pass is cheap;
+     * the kernel therefore has to be rescaled to that grid as well (the patch
+     * scale is grain pixels per image pixel, so shrinking the grid by r scales
+     * it by r). Passing the native dimensions is identical to the 1-argument
+     * form. */
     @Synchronized
-    fun prepare(request: PhotoGrainRequest): PhotoGrainLayer {
+    fun prepare(request: PhotoGrainRequest, targetDisplayWidth: Int = 0,
+                targetDisplayHeight: Int = 0): PhotoGrainLayer {
         require(request.sourceWidth > 0 && request.sourceHeight > 0) { "无法读取原照片尺寸" }
         val orientation = NativeGrain8Orientation.fromExifDisplayTransform(request.sourceExifOrientation)
         require(request.invocationScale in 0..2) { "颗粒预览暂只支持0到2级" }
@@ -58,22 +66,41 @@ class PhotoGrainLoader(
         require(width > 0 && height > 0) { "照片尺寸不足以生成该级预览" }
         require(request.intensity in 0..200) { "颗粒强度必须在 0 到 200 之间" }
         require(request.seed in 0..0xFFFFFFFFL) { "颗粒种子必须为无符号32位整数" }
+        val nativeDisplayWidth = if (orientation >= 4) height else width
+        val nativeDisplayHeight = if (orientation >= 4) width else height
+        val scaled = targetDisplayWidth > 0 && targetDisplayHeight > 0 &&
+            (targetDisplayWidth != nativeDisplayWidth || targetDisplayHeight != nativeDisplayHeight)
+        if (scaled) {
+            require(targetDisplayWidth in 1..nativeDisplayWidth && targetDisplayHeight in 1..nativeDisplayHeight) {
+                "颗粒预览尺寸超出当前级网格"
+            }
+        }
         val definition = requireNotNull(catalog[request.grainIdentifier]) { "缺少已验证的颗粒资源映射" }
         val geometry = NativeGrain8Geometry.resolve(definition.grainEnum,request.format,
             request.sourceWidth,request.sourceHeight,request.manualSize,request.invocationScale)
-        val key = Key(definition.identifier,geometry.scale.toRawBits(),request.seed,orientation)
+        val ratio = if (scaled) {
+            maxOf(targetDisplayWidth, targetDisplayHeight).toFloat() /
+                maxOf(nativeDisplayWidth, nativeDisplayHeight).toFloat()
+        } else 1f
+        val patchScale = geometry.scale * ratio
+        require(patchScale.isFinite() && patchScale > 0f) { "颗粒预览缩放比例无效" }
+        val key = Key(definition.identifier,patchScale.toRawBits(),request.seed,orientation)
         val source = if (sourceIdentifier == definition.identifier) requireNotNull(sourceRgb)
             else loadSource(definition).copyOf()
         // Commit only a successfully hash-checked preparation. A failed resource
         // read/validation leaves the last valid cache usable.
         val prepared = preparations.getOrPut(key) {
-            definition.prepare(source,geometry.scale,colorLut,request.seed,orientation)
+            definition.prepare(source,patchScale,colorLut,request.seed,orientation)
         }
         sourceIdentifier = definition.identifier; sourceRgb = source
         val kernel = NativeGrain8Patch(prepared.bytes,prepared.size,prepared.size,prepared.period,
             definition.amplitude(request.intensity),request.color,request.neutralizeRedBlue)
-        return PhotoGrainLayer(if (orientation >= 4) height else width,if (orientation >= 4) width else height,
-            kernel,width,height,request.sourceExifOrientation,request.invocationScale)
+        val rawWidth = if (scaled) (if (orientation >= 4) targetDisplayHeight else targetDisplayWidth) else width
+        val rawHeight = if (scaled) (if (orientation >= 4) targetDisplayWidth else targetDisplayHeight) else height
+        val displayWidth = if (scaled) targetDisplayWidth else nativeDisplayWidth
+        val displayHeight = if (scaled) targetDisplayHeight else nativeDisplayHeight
+        return PhotoGrainLayer(displayWidth,displayHeight,kernel,rawWidth,rawHeight,
+            request.sourceExifOrientation,request.invocationScale)
     }
 
     @Synchronized

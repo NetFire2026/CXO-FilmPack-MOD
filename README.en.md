@@ -6,16 +6,18 @@
 
 An Android photo editor for RAW development, film color, grain and finishing.
 
-[![Release](https://img.shields.io/github/v/release/NetFire2026/CXO-FilmPack-MOD?color=b89965&label=MOD)](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/latest)
+[![Release](https://img.shields.io/github/v/release/NetFire2026/CXO-FilmPack-MOD?color=b89965)](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/latest)
 ![Android](https://img.shields.io/badge/Android-8.0%2B-729678)
 ![Kotlin](https://img.shields.io/badge/Kotlin-NDK-967db4)
 [![License](https://img.shields.io/badge/License-Non--commercial-a57762)](LICENSE)
 
-**[Download MOD 1.1.0](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/tag/v1.2.0-mod)** · [简体中文](README.md) · [Release notes](docs/releases/1.1.0.md) · [Report an issue](https://github.com/NetFire2026/CXO-FilmPack-MOD/issues)
+**[Download MOD 1.2.2](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/latest)** · [简体中文](README.md) · [Release notes](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases) · [Report an issue](https://github.com/NetFire2026/CXO-FilmPack-MOD/issues)
 
 </div>
 
 Develop camera RAW files or edit JPEG, PNG and HEIC on your Android device. Processing stays on your device; photos do not need to be uploaded.
+
+This is the **MOD** build (`dev.cxo.filmpack.mod`), based on upstream CXO FilmPack v1.1.0. On top of the upstream feature set it adds multi-core parallel rendering and C++/NEON kernels across decode / preview / export, extended format support (general DNG fallback, Project Indigo, JPEG XL ProRAW, monochrome DNG, GPR), an isolated RAW-decode sandbox process, and numerous quality and privacy fixes. See the [Chinese README](README.md) for the full list of MOD changes.
 
 **1.1.0 · A library and batch workflow.** Import multiple photos, keep a separate recipe for each one, copy settings and export a selection. Exposure and color adjustments now run before film rendering, preserving available RAW highlight headroom.
 
@@ -57,7 +59,7 @@ Photos are processed on the device and do not need to be uploaded to a server.
 
 ## Install
 
-Download **CXO-FilmPack-MOD-1.2.0-gps-indigo.apk** from the [MOD Release](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/tag/v1.2.0-mod) and allow installation from your chosen source. The MOD build uses a different package name (`dev.cxo.filmpack.mod`) and signing certificate from the official build, so it can be installed side by side with the official app.
+Download the latest MOD APK (`CXO-FilmPack-MOD-1.2.2-*.apk`) from [Releases](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/latest) and allow installation from your chosen source. The MOD package name (`dev.cxo.filmpack.mod`) differs from the official app (`dev.cxo.filmpack.app`), so both can be installed side by side; upgrading from an earlier MOD build keeps your app data.
 
 The APK includes the grain resources; no separate pack is needed to use the app. The library stores source locations and editing recipes. Keep the original files at their authorized locations: the library does not copy or back them up.
 
@@ -95,6 +97,8 @@ The Apple ProRAW / DxO comparison from 1.0.1 remains in the [historical technica
 The project uses Kotlin, Android NDK and CMake. Android Studio's bundled JBR is recommended; Gradle files specify the SDK and NDK versions.
 
 Before the first build, download `native-grain8-v1.cxograinpack` from the Release and place it in `releases/` at the project root. This resource pack is not stored in Git.
+
+The RAW fallback decoder also needs `app/src/main/cpp/vendor/flashraw/<abi>/libraw.a`, one each for `arm64-v8a`, `armeabi-v7a`, `x86` and `x86_64`: static libraries cross-compiled for each Android target from the `flashraw-libraw-compat` crate of [flashraw](https://github.com/ybouane/flashraw), the same source the headers under `vendor/flashraw/include` come from. The four files total about 0.5 GB and are not stored in Git either; without them CMake fails at configure time.
 
 ```sh
 # Development build; no stable signing key required

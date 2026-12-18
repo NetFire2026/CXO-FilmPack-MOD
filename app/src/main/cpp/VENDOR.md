@@ -28,11 +28,25 @@ upstream headers at vendor/flashraw/include/libraw/. The fallback lives in
 flashraw_fallback.cpp, a translation unit isolated from the vendored LibRaw
 because the compat headers redeclare `class LibRaw`.
 
+The build is reproducible from source: the minimal upstream workspace (root
+Cargo.toml/Cargo.lock, crates/, both licenses, docs/libraw-compat.md) is
+vendored at vendor/flashraw-src/. Run
+`vendor/flashraw/build-from-source.sh [abi|all]` with an Android NDK and the
+four Rust Android targets installed; it builds flashraw-libraw-compat for
+aarch64-linux-android, armv7-linux-androideabi, i686-linux-android and
+x86_64-linux-android, strips debug info, drops `libraw_strerror` and
+`default_data_callback` (both collide with the vendored LibRaw in `cxo_raw`),
+and checks the exported `libraw_*` symbols against
+vendor/flashraw/symbols-baseline.txt before
+replacing each archive. Headers in vendor/flashraw/include/libraw/ are byte-identical to
+crates/flashraw-libraw-compat/include/libraw/ in the pinned source.
+
 Pinned upstream:
 
 Source: https://github.com/ybouane/flashraw
 Version: 0.7.0
-Crate: flashraw-libraw-compat, built with the Android NDK (gnu host toolchain)
+Commit: b589404090c992b051dc314d5cbe638a2c177187
+Crate: flashraw-libraw-compat, built with Android NDK 30 clang wrappers (API 26)
 
 Domain semantics and the metadata mapping contract are pinned by
 flashraw-poc/COMPARISON.md in the project workspace: params.adjust_maximum_thr

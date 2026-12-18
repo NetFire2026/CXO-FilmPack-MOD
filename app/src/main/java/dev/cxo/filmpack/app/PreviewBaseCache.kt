@@ -28,7 +28,7 @@ internal class PreviewBaseCache(private val interactiveEdge: Int = 640,
         }
     }
 
-    fun frame(key: Any, source: Bitmap, interactive: Boolean, preserveInputGrid: Boolean,
+    fun frame(key: Any, source: Bitmap, interactive: Boolean,
               cancelled: () -> Boolean, renderBase: (Bitmap) -> Bitmap,
               edit: (Bitmap) -> Bitmap): Bitmap {
         fun check() { if (cancelled()) throw CancellationException() }
@@ -46,12 +46,10 @@ internal class PreviewBaseCache(private val interactiveEdge: Int = 640,
         } else {
             small[key] ?: run {
                 val complete = full[key]
-                val next = if (complete != null) shrink(complete) else if (preserveInputGrid) {
-                    // Grain has an explicit native coordinate grid. Rendering a
-                    // freely resized source would change its size/orientation.
-                    val rendered = renderBase(source)
-                    try { shrink(rendered) } finally { rendered.recycle() }
-                } else {
+                // Any caller that can shrink its input can also render the small
+                // frame directly: grain layers are prepared for that target grid
+                // by the caller (renderBase receives the shrunken bitmap).
+                val next = if (complete != null) shrink(complete) else {
                     val input = shrink(source)
                     try { renderBase(input) } finally { input.recycle() }
                 }

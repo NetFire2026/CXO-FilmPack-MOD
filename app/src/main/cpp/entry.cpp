@@ -69,23 +69,12 @@ float normalizedQ15(float value) {
 }
 #endif
 
-void sample(const float* grid, const jshort* source, float* output, bool laneZero) {
-    const float xr = static_cast<float>(static_cast<uint16_t>(source[0]) >> 1) * kCoordinateScale;
-    const float xg = static_cast<float>(static_cast<uint16_t>(source[1]) >> 1) * kCoordinateScale;
-    const float xb = static_cast<float>(static_cast<uint16_t>(source[2]) >> 1) * kCoordinateScale;
-    const int ir = static_cast<int>(std::floor(xr));
-    const int ig = static_cast<int>(std::floor(xg));
-    const int ib = static_cast<int>(std::floor(xb));
-    const float fr = xr - static_cast<float>(ir);
-    const float fg = xg - static_cast<float>(ig);
-    const float fb = xb - static_cast<float>(ib);
-    const float lr = 1.f - fr;
-    const float lg = 1.f - fg;
-    const float lb = 1.f - fb;
-    const int base = ((ib * 65 + ig) * 65 + ir) * 4;
 #if defined(__aarch64__)
-    // The LUT is float4-packed, so a vector holds RGB and the validated zero
-    // padding channel. Each separate vmul is a required binary32 rounding point.
+// One pixel, vector across the float4 LUT channel (RGB plus validated padding).
+// Every vmul is a required binary32 rounding point; the lane-zero B00 order is
+// the one recovered from the Kotlin sampling0 reference and must not change.
+__attribute__((always_inline)) inline void interpolate(const float* grid, int base,
+    float fr, float fg, float fb, float lr, float lg, float lb, bool laneZero, float* output) {
     const float32x4_t vfr = vdupq_n_f32(fr);
     const float32x4_t vfg = vdupq_n_f32(fg);
     const float32x4_t vfb = vdupq_n_f32(fb);
@@ -114,6 +103,28 @@ void sample(const float* grid, const jshort* source, float* output, bool laneZer
     // Never write the padding channel beyond a tightly packed RGB destination.
     vst1_f32(output, vget_low_f32(normalized));
     vst1q_lane_f32(output + 2, normalized, 2);
+}
+#endif
+
+// Scalar coordinate setup (tail pixels, narrow tiles, short rows and non-ARM
+// builds). ARM64 interpolates through the same vector body as the four-pixel
+// path so the rounding contract cannot drift between the two loops.
+void sample(const float* grid, const jshort* source, float* output, bool laneZero) {
+    const float xr = static_cast<float>(static_cast<uint16_t>(source[0]) >> 1) * kCoordinateScale;
+    const float xg = static_cast<float>(static_cast<uint16_t>(source[1]) >> 1) * kCoordinateScale;
+    const float xb = static_cast<float>(static_cast<uint16_t>(source[2]) >> 1) * kCoordinateScale;
+    const int ir = static_cast<int>(std::floor(xr));
+    const int ig = static_cast<int>(std::floor(xg));
+    const int ib = static_cast<int>(std::floor(xb));
+    const float fr = xr - static_cast<float>(ir);
+    const float fg = xg - static_cast<float>(ig);
+    const float fb = xb - static_cast<float>(ib);
+    const float lr = 1.f - fr;
+    const float lg = 1.f - fg;
+    const float lb = 1.f - fb;
+    const int base = ((ib * 65 + ig) * 65 + ir) * 4;
+#if defined(__aarch64__)
+    interpolate(grid, base, fr, fg, fb, lr, lg, lb, laneZero, output);
 #else
     // Scalar equivalent retained for source comparison and non-ARM compilation;
     // the JNI entry explicitly refuses to execute on a non-ARM64 process.
@@ -131,6 +142,53 @@ void sample(const float* grid, const jshort* source, float* output, bool laneZer
     }
 #endif
 }
+
+#if defined(__aarch64__)
+// Four pixels' coordinates, fractional weights and LUT bases in one pass:
+// the input is a packed u16 RGB triple, so vld3_u16 deinterleaves the three
+// channels and the coordinate floor/frac/bounds arithmetic runs four-wide.
+// Bit-for-bit identical to the scalar formula: same u16>>1, binary32 multiply
+// by kCoordinateScale, floor to int32, exact subtraction and integer shape.
+struct WeightBlock {
+    alignas(16) float fr[4];
+    alignas(16) float fg[4];
+    alignas(16) float fb[4];
+    alignas(16) float lr[4];
+    alignas(16) float lg[4];
+    alignas(16) float lb[4];
+    alignas(16) int32_t base[4];
+};
+
+__attribute__((always_inline)) inline void computeWeights4(const uint16_t* source, WeightBlock& w) {
+    const uint16x4x3_t packed = vld3_u16(source);
+    const uint32x4_t ur = vmovl_u16(vshr_n_u16(packed.val[0], 1));
+    const uint32x4_t ug = vmovl_u16(vshr_n_u16(packed.val[1], 1));
+    const uint32x4_t ub = vmovl_u16(vshr_n_u16(packed.val[2], 1));
+    const float32x4_t xr = vmulq_n_f32(vcvtq_f32_u32(ur), kCoordinateScale);
+    const float32x4_t xg = vmulq_n_f32(vcvtq_f32_u32(ug), kCoordinateScale);
+    const float32x4_t xb = vmulq_n_f32(vcvtq_f32_u32(ub), kCoordinateScale);
+    // vrndmq is floor for every finite input, independent of the FP rounding mode.
+    const int32x4_t ir = vcvtq_s32_f32(vrndmq_f32(xr));
+    const int32x4_t ig = vcvtq_s32_f32(vrndmq_f32(xg));
+    const int32x4_t ib = vcvtq_s32_f32(vrndmq_f32(xb));
+    const float32x4_t fr = vsubq_f32(xr, vcvtq_f32_s32(ir));
+    const float32x4_t fg = vsubq_f32(xg, vcvtq_f32_s32(ig));
+    const float32x4_t fb = vsubq_f32(xb, vcvtq_f32_s32(ib));
+    const float32x4_t one = vdupq_n_f32(1.f);
+    vst1q_f32(w.fr, fr);
+    vst1q_f32(w.fg, fg);
+    vst1q_f32(w.fb, fb);
+    vst1q_f32(w.lr, vsubq_f32(one, fr));
+    vst1q_f32(w.lg, vsubq_f32(one, fg));
+    vst1q_f32(w.lb, vsubq_f32(one, fb));
+    // base = ((ib * 65 + ig) * 65 + ir) * 4; all intermediate values are < 2^21.
+    uint32x4_t t = vaddq_u32(vmulq_n_u32(vreinterpretq_u32_s32(ib), 65u),
+        vreinterpretq_u32_s32(ig));
+    t = vaddq_u32(vmulq_n_u32(t, 65u), vreinterpretq_u32_s32(ir));
+    t = vshlq_n_u32(t, 2);
+    vst1q_u32(reinterpret_cast<uint32_t*>(w.base), t);
+}
+#endif
 } // namespace
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -175,9 +233,42 @@ Java_dev_cxo_filmpack_app_NativeEntryBridge_render(JNIEnv* env, jobject, jobject
     const FloatElements output(env, destination);
     if (output.get() == nullptr) return;
     const auto* grid = static_cast<const float*>(gridAddress);
-    for (jsize i = 0; i < size; i += 3) {
-        const uint32_t x = static_cast<uint32_t>((i / 3) % width);
-        const bool laneZero = ((static_cast<uint32_t>(xOffset) + x) & 3u) == 0;
-        sample(grid, input.get() + i, output.get() + i, laneZero);
+    const jshort* in = input.get();
+    jfloat* out = output.get();
+    const jsize pixels = size / 3;
+    const uint32_t origin = static_cast<uint32_t>(xOffset);
+#if defined(__aarch64__)
+    const auto* inU16 = reinterpret_cast<const uint16_t*>(in);
+    WeightBlock weights;
+    jsize p = 0;
+    int x = 0;
+    while (p < pixels) {
+        // Four-pixel block only while the block stays inside one packed row:
+        // x is incremented (not divided) so the modulo contract is preserved
+        // without the per-pixel integer division the old loop executed.
+        if (x + 4 <= width && p + 4 <= pixels) {
+            computeWeights4(inU16 + p * 3, weights);
+            for (int k = 0; k < 4; ++k) {
+                const bool laneZero = ((origin + static_cast<uint32_t>(x + k)) & 3u) == 0;
+                interpolate(grid, weights.base[k], weights.fr[k], weights.fg[k], weights.fb[k],
+                    weights.lr[k], weights.lg[k], weights.lb[k], laneZero, out + (p + k) * 3);
+            }
+            p += 4;
+            x += 4;
+            if (x == width) x = 0;
+        } else {
+            const bool laneZero = ((origin + static_cast<uint32_t>(x)) & 3u) == 0;
+            sample(grid, in + p * 3, out + p * 3, laneZero);
+            ++p;
+            ++x;
+            if (x == width) x = 0;
+        }
     }
+#else
+    for (jsize p = 0; p < pixels; ++p) {
+        const uint32_t x = static_cast<uint32_t>(p % width);
+        const bool laneZero = ((origin + x) & 3u) == 0;
+        sample(grid, in + p * 3, out + p * 3, laneZero);
+    }
+#endif
 }

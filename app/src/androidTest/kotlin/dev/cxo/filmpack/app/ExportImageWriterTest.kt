@@ -74,16 +74,58 @@ class ExportImageWriterTest : InstrumentationTestCase() {
                     val weight = max(0.0, min(right, sx + 1.0) - max(left, sx.toDouble())) *
                         max(0.0, min(bottom, sy + 1.0) - max(top, sy.toDouble()))
                     val p = pixel(sx, sy)
-                    sums[0] += ((p ushr 16) and 255) * weight
-                    sums[1] += ((p ushr 8) and 255) * weight
-                    sums[2] += (p and 255) * weight
+                    sums[0] += linearLight((p ushr 16) and 255) * weight
+                    sums[1] += linearLight((p ushr 8) and 255) * weight
+                    sums[2] += linearLight(p and 255) * weight
                 }
                 val area = (right - left) * (bottom - top)
-                val expected = sums.map { (it / area + 0.500000001).toInt() }
+                val expected = sums.map { encodeLinear(linearLightValue = it / area) }
                 val actual = tiff.pixel(x, y)
-                assertEquals(expected[0], (actual ushr 16) and 255)
-                assertEquals(expected[1], (actual ushr 8) and 255)
-                assertEquals(expected[2], actual and 255)
+                // The fixed-point implementation rounds the linear average once
+                // on a 24-bit grid, so it may differ from a double oracle only
+                // when the double value lands on a rounding boundary.
+                assertTrue("R channel mismatch $expected vs $actual",
+                    kotlin.math.abs(expected[0] - ((actual ushr 16) and 255)) <= 1)
+                assertTrue("G channel mismatch $expected vs $actual",
+                    kotlin.math.abs(expected[1] - ((actual ushr 8) and 255)) <= 1)
+                assertTrue("B channel mismatch $expected vs $actual",
+                    kotlin.math.abs(expected[2] - (actual and 255)) <= 1)
+            }
+        }
+    }
+
+    fun testAreaReductionAveragesInLinearLightForKnownColorPairs() {
+        val pairs = listOf(
+            Triple(0xffffffff.toInt(), 0xff000000.toInt(), intArrayOf(188, 188, 188)),
+            Triple(0xffff0000.toInt(), 0xff00ff00.toInt(), intArrayOf(188, 188, 0)),
+            Triple(0xffff00ff.toInt(), 0xff00ffff.toInt(), intArrayOf(188, 188, 255)),
+            Triple(0xffff0000.toInt(), 0xffffff00.toInt(), intArrayOf(255, 188, 0)),
+            Triple(0xff0000ff.toInt(), 0xffffff00.toInt(), intArrayOf(188, 188, 188)),
+            Triple(0xffffffff.toInt(), 0xff808080.toInt(), intArrayOf(205, 205, 205)),
+        )
+        for (nativeArea in listOf(true, false)) {
+            for ((a, b, expected) in pairs) {
+                val output = ByteArrayOutputStream()
+                ExportImageWriter.write(
+                    output, 2, 2, 1,
+                    ExportSettings(ExportFormat.TIFF, maxLongEdge = 1),
+                    nativeJpegEnabled = false, nativeAreaEnabled = nativeArea,
+                ) { top, count, argb ->
+                    for (row in 0 until count) for (x in 0 until 2) {
+                        argb[row * 2 + x] = if (x == row) a else b
+                    }
+                }
+                val tiff = Tiff(output.toByteArray())
+                assertEquals(1, tiff.value(256)); assertEquals(1, tiff.value(257))
+                val actual = tiff.pixel(0, 0)
+                val detail = "nativeArea=$nativeArea a=${a.toUInt().toString(16)} b=${b.toUInt().toString(16)} " +
+                    "actual=${actual.toUInt().toString(16)} expected=${expected.contentToString()} " +
+                    "encHalf=${SrgbLinear.encode(8_388_608)} table255=${SrgbLinear.table[255]} " +
+                    "t0=${SrgbLinear.thresholds[0]} t187=${SrgbLinear.thresholds[187]} " +
+                    "t188=${SrgbLinear.thresholds[188]} t254=${SrgbLinear.thresholds[254]}"
+                assertEquals(detail, expected[0], (actual ushr 16) and 255)
+                assertEquals(detail, expected[1], (actual ushr 8) and 255)
+                assertEquals(detail, expected[2], actual and 255)
             }
         }
     }
@@ -95,7 +137,20 @@ class ExportImageWriterTest : InstrumentationTestCase() {
                 if ((top + y + x) % 2 == 0) -1 else 0xff000000.toInt()
         }
         val tiff = Tiff(stream.toByteArray())
-        for (y in 0 until 4) for (x in 0 until 4) assertEquals(0x808080, tiff.pixel(x, y))
+        // Equal black/white areas average to linear 0.5 -> sRGB 188.
+        for (y in 0 until 4) for (x in 0 until 4) assertEquals(0xbcbcbc, tiff.pixel(x, y))
+    }
+
+    private fun linearLight(code: Int): Double {
+        val c = code / 255.0
+        return if (c <= 0.04045) c / 12.92 else Math.pow((c + 0.055) / 1.055, 2.4)
+    }
+
+    private fun encodeLinear(linearLightValue: Double): Int {
+        val clamped = linearLightValue.coerceIn(0.0, 1.0)
+        val s = if (clamped <= 0.0031308) clamped * 12.92
+            else 1.055 * Math.pow(clamped, 1.0 / 2.4) - 0.055
+        return kotlin.math.floor(s * 255.0 + 0.5).toInt().coerceIn(0, 255)
     }
 
     fun testJpegQualityAndResizeDimensions() {
@@ -176,11 +231,14 @@ class ExportImageWriterTest : InstrumentationTestCase() {
         val output = object : ByteArrayOutputStream() {
             override fun close() { fail("Caller owns stream") }
         }
-        var nextTop = 0; var firstBuffer: IntArray? = null
+        var nextTop = 0
         ExportImageWriter.write(output, width, height, orientation, settings, native) { top, count, argb ->
             assertEquals(nextTop, top); assertEquals(minOf(8, height - top), count)
             assertEquals(width * 8, argb.size)
-            if (firstBuffer == null) firstBuffer = argb else assertSame(firstBuffer, argb)
+            // Native JPEG's push encoder rotates pooled strip buffers, so the
+            // callback array identity is not fixed; every call must still get a
+            // full width*8 buffer and only rows [0, count) may be read.
+            argb.fill(0xff00ff00.toInt())
             fill(width, top, count, argb); nextTop += count
         }
         assertEquals(height, nextTop)

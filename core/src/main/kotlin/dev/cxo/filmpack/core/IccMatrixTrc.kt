@@ -90,7 +90,10 @@ class IccMatrixTrcProfile private constructor(
             require(String(bytes, 16, 8, Charsets.US_ASCII) == RGB_XYZ) {
                 "Only RGB matrix/TRC ICC profiles are supported"
             }
-            val tags = HashMap<String, ByteArray>()
+            // Tag ranges, not tag bytes: profiles share one range between tags
+            // (the three TRCs are commonly one block), so copying every tag
+            // would multiply the profile by the tag count.
+            val tags = HashMap<String, Pair<Int, Int>>()
             val count = u32(bytes, 128)
             require(count <= 4096 && 132L + count * 12L <= bytes.size) { "Invalid ICC tag table" }
             repeat(count) { i ->
@@ -100,26 +103,30 @@ class IccMatrixTrcProfile private constructor(
                 val size = u32(bytes, base + 8)
                 require(offset >= 132 + count * 12 && size >= 8 && offset.toLong() + size <= bytes.size) { "Invalid ICC tag range" }
                 require(name !in tags) { "Duplicate ICC tag signature" }
-                tags[name] = bytes.copyOfRange(offset, offset + size)
+                tags[name] = offset to size
             }
             require(tags.keys.none { it.startsWith("A2B") || it.startsWith("B2A") }) {
                 "LUT-based ICC profiles are outside the matrix/TRC bridge"
             }
+            // Only the six tags the bridge reads are ever copied.
+            fun data(name: String): ByteArray {
+                val (offset, size) = tags.getValue(name)
+                return bytes.copyOfRange(offset, offset + size)
+            }
             val matrix = Matrix3(doubleArrayOf(
-                xyz(tags, "rXYZ", 0), xyz(tags, "gXYZ", 0), xyz(tags, "bXYZ", 0),
-                xyz(tags, "rXYZ", 1), xyz(tags, "gXYZ", 1), xyz(tags, "bXYZ", 1),
-                xyz(tags, "rXYZ", 2), xyz(tags, "gXYZ", 2), xyz(tags, "bXYZ", 2),
+                xyz(data("rXYZ"), 0), xyz(data("gXYZ"), 0), xyz(data("bXYZ"), 0),
+                xyz(data("rXYZ"), 1), xyz(data("gXYZ"), 1), xyz(data("bXYZ"), 1),
+                xyz(data("rXYZ"), 2), xyz(data("gXYZ"), 2), xyz(data("bXYZ"), 2),
             ))
             val curves = arrayOf(
-                curve(tags.getValue("rTRC")), curve(tags.getValue("gTRC")), curve(tags.getValue("bTRC")),
+                curve(data("rTRC")), curve(data("gTRC")), curve(data("bTRC")),
             )
             return IccMatrixTrcProfile(matrix, matrix.inverse(), curves)
         }
 
-        private fun xyz(tags: Map<String, ByteArray>, tag: String, row: Int): Double {
-            val data = tags.getValue(tag)
-            require(data.size >= 20) { "Truncated $tag" }
-            require(String(data, 0, 4, Charsets.US_ASCII) == "XYZ ") { "$tag is not XYZ" }
+        private fun xyz(data: ByteArray, row: Int): Double {
+            require(data.size >= 20) { "Truncated XYZ tag" }
+            require(String(data, 0, 4, Charsets.US_ASCII) == "XYZ ") { "Tag is not XYZ" }
             return s15Fixed16(data, 8 + row * 4)
         }
 

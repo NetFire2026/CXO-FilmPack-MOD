@@ -84,9 +84,6 @@ JAVA_HOME='/Applications/Android Studio.app/Contents/jbr/Contents/Home' \
 
 | 文件 | 内容 | 对构建的影响 |
 |---|---|---|
-| `asset-clearance.json` | DxO 来源素材的核查状态，当前 `pending` | 无 |
-| `dependency-clearance.json` | 依赖许可盘点结论 | 无 |
-| `publisher-info.json` | 发布者、反馈渠道、隐私说明位置 | 无 |
 | `dependency-license-review.md` | 许可盘点说明 | 无 |
 | `dependency-pom-evidence.json` | 许可取证数据 | 无 |
 | `dependency-license-review.csv` | 许可清单，**会打进 APK** 的 `assets/licenses/` | 删掉不报错，APK 静默少文件 |

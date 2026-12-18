@@ -2,8 +2,12 @@
 set -euo pipefail
 
 project_dir="$(cd "$(dirname "$0")/.." && pwd)"
-research_dir="/Users/chenyixuan/ReverseWork/DxOFilmPack"
-device="${ANDROID_SERIAL:-b549157b}"
+# The fixture photographs and the test device belong to whoever runs this,
+# not to the repository: both are named through the environment.
+: "${CXO_RESEARCH_DIR:?set CXO_RESEARCH_DIR to the checkout that holds pic/}"
+: "${ANDROID_SERIAL:?set ANDROID_SERIAL to the connected test device}"
+research_dir="$CXO_RESEARCH_DIR"
+device="$ANDROID_SERIAL"
 package="dev.cxo.filmpack.app"
 
 adb_cmd=(adb -s "$device")

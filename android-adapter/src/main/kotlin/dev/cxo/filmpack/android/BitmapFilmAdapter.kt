@@ -117,6 +117,13 @@ class BitmapFilmAdapter(
         val destinationRgb = FloatArray(tilePixels * 3)
         val alpha = IntArray(tilePixels)
         val packed = IntArray(tilePixels)
+        // An opaque 8-bit bitmap is read a whole tile at a time, into packed on
+        // its way in: both calls then return the stored bytes unchanged, and one
+        // call replaces a getPixel per pixel, each a JNI round trip. Anything
+        // else keeps the per-pixel call, whose unpremultiply and colour
+        // conversion getPixels is not documented to reproduce exactly.
+        val bulk = source.config == Bitmap.Config.ARGB_8888 && !source.hasAlpha()
+        val tile = TileSource()
 
         var top = 0
         while (top < metadata.outputHeight) {
@@ -125,6 +132,7 @@ class BitmapFilmAdapter(
             while (left < metadata.outputWidth) {
                 val copyWidth = minOf(tileWidth, metadata.outputWidth - left)
                 val count = copyWidth * copyHeight
+                if (bulk) readTile(source, metadata, left, top, copyWidth, copyHeight, packed, tile)
                 var index = 0
                 var y = 0
                 while (y < copyHeight) {
@@ -138,7 +146,8 @@ class BitmapFilmAdapter(
                         val sourceY = ExifOrientation.sourceY(
                             source.width, source.height, metadata.exifOrientation, outX, outY,
                         )
-                        val argb = source.getPixel(sourceX, sourceY)
+                        val argb = if (bulk) packed[(sourceY - tile.top) * tile.width + (sourceX - tile.left)]
+                            else source.getPixel(sourceX, sourceY)
                         val a = argb ushr 24
                         alpha[index] = a
                         val rgb = index * 3
@@ -192,9 +201,12 @@ class BitmapFilmAdapter(
         val destinationRgb = FloatArray(tilePixels * 3)
         val alpha = IntArray(tilePixels)
         val packed = IntArray(tilePixels)
-        val legacyF16Reader = if (
-            source.config == Bitmap.Config.RGBA_F16 && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
-        ) F16BitmapReader(source) else null
+        val floatSource = source.config == Bitmap.Config.RGBA_F16
+        // See render(): only an opaque 8-bit bitmap is read a tile at a time.
+        val bulk = source.config == Bitmap.Config.ARGB_8888 && !source.hasAlpha()
+        val tile = TileSource()
+        val legacyF16Reader = if (floatSource && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q)
+            F16BitmapReader(source) else null
 
         var completed = false
         try {
@@ -205,6 +217,7 @@ class BitmapFilmAdapter(
                 while (left < metadata.outputWidth) {
                     val copyWidth = minOf(tileWidth, metadata.outputWidth - left)
                     val count = copyWidth * copyHeight
+                    if (bulk) readTile(source, metadata, left, top, copyWidth, copyHeight, packed, tile)
                     var index = 0
                     var y = 0
                     while (y < copyHeight) {
@@ -218,10 +231,10 @@ class BitmapFilmAdapter(
                             val sourceY = ExifOrientation.sourceY(
                                 source.width, source.height, metadata.exifOrientation, outX, outY,
                             )
-                            val argb = source.getPixel(sourceX, sourceY)
                             val a: Int
                             val rgb = index * 3
-                            if (source.config == Bitmap.Config.RGBA_F16) {
+                            if (floatSource) {
+                                // Read as floats below; the Color int is never used.
                                 val converted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                     source.getColor(sourceX, sourceY).toSrgb()
                                 } else {
@@ -232,6 +245,8 @@ class BitmapFilmAdapter(
                                 sourceRgb[rgb + 1] = quantize16(converted.green()).toShort()
                                 sourceRgb[rgb + 2] = quantize16(converted.blue()).toShort()
                             } else {
+                                val argb = if (bulk) packed[(sourceY - tile.top) * tile.width + (sourceX - tile.left)]
+                                    else source.getPixel(sourceX, sourceY)
                                 a = argb ushr 24
                                 sourceRgb[rgb] = (Color.red(argb) * 257).toShort()
                                 sourceRgb[rgb + 1] = (Color.green(argb) * 257).toShort()
@@ -285,15 +300,20 @@ class BitmapFilmAdapter(
         val destinationRgb = FloatArray(tilePixels * 3)
         val alpha = IntArray(tilePixels)
         val row = ShortArray(metadata.outputWidth * channels)
-        val legacyF16Reader = if (
-            source.config == Bitmap.Config.RGBA_F16 && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
-        ) F16BitmapReader(source) else null
+        val floatSource = source.config == Bitmap.Config.RGBA_F16
+        // See render(): only an opaque 8-bit bitmap is read a tile at a time.
+        val bulk = source.config == Bitmap.Config.ARGB_8888 && !source.hasAlpha()
+        val staging = IntArray(tilePixels)
+        val tile = TileSource()
+        val legacyF16Reader = if (floatSource && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q)
+            F16BitmapReader(source) else null
 
         Rgb16TiffWriter.write(output, metadata.outputWidth, metadata.outputHeight, channels, iccProfile, software) { outY, destination ->
             var left = 0
             while (left < metadata.outputWidth) {
                 val copyWidth = minOf(tileWidth, metadata.outputWidth - left)
                 val count = copyWidth
+                if (bulk) readTile(source, metadata, left, outY, copyWidth, 1, staging, tile)
                 var index = 0
                 while (index < count) {
                     val outX = left + index
@@ -303,9 +323,9 @@ class BitmapFilmAdapter(
                     val sourceY = ExifOrientation.sourceY(
                         source.width, source.height, metadata.exifOrientation, outX, outY,
                     )
-                    val argb = source.getPixel(sourceX, sourceY)
                     val rgb = index * 3
-                    if (source.config == Bitmap.Config.RGBA_F16) {
+                    if (floatSource) {
+                        // Read as floats below; the Color int is never used.
                         val converted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                             source.getColor(sourceX, sourceY).toSrgb()
                         } else {
@@ -316,6 +336,8 @@ class BitmapFilmAdapter(
                         sourceRgb[rgb + 1] = quantize16(converted.green()).toShort()
                         sourceRgb[rgb + 2] = quantize16(converted.blue()).toShort()
                     } else {
+                        val argb = if (bulk) staging[(sourceY - tile.top) * tile.width + (sourceX - tile.left)]
+                            else source.getPixel(sourceX, sourceY)
                         alpha[index] = argb ushr 24
                         sourceRgb[rgb] = (Color.red(argb) * 257).toShort()
                         sourceRgb[rgb + 1] = (Color.green(argb) * 257).toShort()
@@ -369,6 +391,42 @@ class BitmapFilmAdapter(
     private fun checkedChannel(value: Float): Int {
         require(value.isFinite()) { "RGB transform produced a non-finite channel" }
         return (value.coerceIn(0f, 1f) * 255f).roundToInt()
+    }
+
+    /** Where in the source the rectangle read for a tile starts, and its width. */
+    private class TileSource { var left = 0; var top = 0; var width = 0 }
+
+    /**
+     * Reads into [into] the source rectangle that the output tile at
+     * ([left], [top]) covering [width] by [height] is cut from, and records
+     * its origin in [tile]. Every orientation is an axis-aligned flip or
+     * quarter turn, so a tile is always a rectangle in the source.
+     */
+    private fun readTile(source: Bitmap, metadata: BitmapFrameMetadata, left: Int, top: Int,
+                         width: Int, height: Int, into: IntArray, tile: TileSource) {
+        val lastX = left + width - 1
+        val lastY = top + height - 1
+        val w = source.width
+        val h = source.height
+        val orientation = metadata.exifOrientation
+        var leftMost = w
+        var topMost = h
+        var rightMost = -1
+        var bottomMost = -1
+        for (corner in 0..3) {
+            val outX = if (corner and 1 == 0) left else lastX
+            val outY = if (corner and 2 == 0) top else lastY
+            val x = ExifOrientation.sourceX(w, h, orientation, outX, outY)
+            val y = ExifOrientation.sourceY(w, h, orientation, outX, outY)
+            if (x < leftMost) leftMost = x
+            if (x > rightMost) rightMost = x
+            if (y < topMost) topMost = y
+            if (y > bottomMost) bottomMost = y
+        }
+        tile.left = leftMost
+        tile.top = topMost
+        tile.width = rightMost - leftMost + 1
+        source.getPixels(into, 0, tile.width, leftMost, topMost, tile.width, bottomMost - topMost + 1)
     }
 
     private fun Color.toSrgb(): Color {

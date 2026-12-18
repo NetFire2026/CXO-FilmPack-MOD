@@ -10,6 +10,10 @@
 #include <cstdint>
 #include <cstring>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace cxofilm {
 
 constexpr int kGridFloats = 17 * 91 * 12 * 3;
@@ -27,8 +31,11 @@ inline float fromBits(uint32_t bits) {
 inline float epsilon() { return fromBits(kEpsilonBits); }
 
 // kotlin.math.sqrt(Float) = java.lang.Math.sqrt(x.toDouble()).toFloat().
+// FSQRT.S is correctly rounded and binary64 holds more than 2*24+2 bits of a
+// binary32 sqrt, so rounding the double result to float cannot double-round:
+// the float instruction is bit-identical (same proof as raw_hsv_kernel.h).
 inline float sqrtF(float value) {
-    return static_cast<float>(std::sqrt(static_cast<double>(value)));
+    return ::sqrtf(value);
 }
 
 inline float maxF(float a, float b) { return a > b ? a : b; }
@@ -37,9 +44,12 @@ inline float clamp01(float v) { return std::min(1.f, std::max(0.f, v)); }
 inline float clampQ15(float v) { return std::min(kQ15, std::max(-32768.f, v)); }
 inline float maxEps(float v) { return v > epsilon() ? v : epsilon(); }
 
-// Kotlin Math.rint(value.toDouble()).toFloat()
+// Kotlin Math.rint(value.toDouble()).toFloat(). All call sites feed finite
+// values of magnitude far below 2^23 (Q15-encoded [0, 32767]), where the
+// binary32 and binary64 nearest-even roundings are the same integer and that
+// integer is exactly representable as binary32; FRINTN is bit-identical.
 inline float nearestEven(float value) {
-    return static_cast<float>(std::nearbyint(static_cast<double>(value)));
+    return std::nearbyint(value);
 }
 
 // Tables: grid[G], inverse[curve], post[curve], forward[curve],
@@ -99,7 +109,11 @@ inline void commonCurve(float* x, const float* table, float invQ15) {
     x[lo] = mappedLo; x[mid] = mappedMid; x[hi] = mappedHi;
 }
 
+// Kotlin `value % 360f` then negative wrap. fmod is exact and equal to value
+// whenever |value| < 360, so the common hue range skips the libm call; the
+// general path stays for out-of-range hues. (-0.0 keeps its sign: `< 0` false.)
 inline float modulo360(float value) {
+    if (value > -360.f && value < 360.f) return value < 0.f ? value + 360.f : value;
     const float remainder = std::fmod(value, 360.f);
     return remainder < 0.f ? remainder + 360.f : remainder;
 }
@@ -110,8 +124,14 @@ inline void rgbToHsv(float* x) {
     const float lo = minF(r, minF(g, b));
     const float delta = hi - lo;
     const float safe = maxEps(delta);
-    const float sector = hi == r ? (g - b) / safe
-        : (hi == g ? (b - r) / safe + 2.f : (r - g) / safe + 4.f);
+    // Branchless sector: one division of the selected numerator, then the same
+    // constant add as the reference per branch. When hi == r the original
+    // result is num/safe with no add, so keep it unmodified (bit-exact).
+    const bool isR = hi == r;
+    const bool isG = hi == g;
+    const float num = isR ? (g - b) : (isG ? (b - r) : (r - g));
+    const float scaled = num / safe;
+    const float sector = isR ? scaled : (isG ? scaled + 2.f : scaled + 4.f);
     x[0] = delta > 0.f ? modulo360(sector * 60.f) : 0.f;
     x[1] = hi > 0.f ? delta / maxEps(hi) : 0.f;
     x[2] = hi;
@@ -126,24 +146,125 @@ inline void hsvToRgb(float* x) {
     const float q = v * (1.f - s * f);
     const float t = v * (1.f - s * (1.f - f));
     // Kotlin `when (i % 6)`: negative remainders fall through to else.
-    switch (i % 6) {
-        case 0: x[0] = v; x[1] = t; x[2] = p; break;
-        case 1: x[0] = q; x[1] = v; x[2] = p; break;
-        case 2: x[0] = p; x[1] = v; x[2] = t; break;
-        case 3: x[0] = p; x[1] = q; x[2] = v; break;
-        case 4: x[0] = t; x[1] = p; x[2] = v; break;
-        default: x[0] = v; x[1] = p; x[2] = q; break;
-    }
+    // Branchless selects keep the exact same outputs as the switch (pure
+    // selection of already-computed p/q/t/v, no arithmetic reordering) so
+    // random pixel hues do not mispredict a jump/branch per pixel.
+    const int k = i % 6;
+    x[0] = k == 0 ? v : (k == 1 ? q : ((k == 2 || k == 3) ? p : (k == 4 ? t : v)));
+    x[1] = k == 0 ? t : ((k == 1 || k == 2) ? v : (k == 3 ? q : (k == 4 ? p : p)));
+    x[2] = (k == 0 || k == 1) ? p : (k == 2 ? t : ((k == 3 || k == 4) ? v : q));
 }
 
-inline void applyPixel(const Tables& t, float r, float g, float b, float* out, float strength) {
+// Trilinear HSV grid interpolation, all three components at once.
+// Scalar order is preserved bit for bit: every corner weight is (sw*hw)*vw
+// with the same scalar formulas, corners accumulate in the same (ds,dh,dv)
+// order, and the NEON path (ARM64) uses separate vmul/vadd (no FMA). One
+// 128-bit load per corner covers all three components; lane 3 over-reads into
+// the inverse curve that always follows the packed grid and is discarded.
+inline void lutInterp3(const float* grid, int si, int hi, int vi,
+                       float fs, float fh, float fv, float* out) {
+    const int base = ((si * 91 + hi) * 12 + vi) * 3;
+#if defined(__aarch64__)
+    constexpr int kShiftH = 12 * 3;
+    constexpr int kShiftS = 91 * 12 * 3;
+    const float* p = grid + base;
+    const float is = 1.f - fs, ih = 1.f - fh, iv = 1.f - fv;
+    float32x4_t acc = vdupq_n_f32(0.f);
+    auto addCorner = [&](const float* corner, float scale, float height, float depth) {
+        const float weight = (scale * height) * depth;
+        acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(corner), vdupq_n_f32(weight)));
+    };
+    addCorner(p, is, ih, iv);
+    addCorner(p + 3, is, ih, fv);
+    addCorner(p + kShiftH, is, fh, iv);
+    addCorner(p + kShiftH + 3, is, fh, fv);
+    addCorner(p + kShiftS, fs, ih, iv);
+    addCorner(p + kShiftS + 3, fs, ih, fv);
+    addCorner(p + kShiftS + kShiftH, fs, fh, iv);
+    addCorner(p + kShiftS + kShiftH + 3, fs, fh, fv);
+    float lanes[4];
+    vst1q_f32(lanes, acc);
+    out[0] = lanes[0];
+    out[1] = lanes[1];
+    out[2] = lanes[2];
+#else
+    out[0] = 0.f;
+    out[1] = 0.f;
+    out[2] = 0.f;
+    for (int ds = 0; ds <= 1; ++ds) {
+        for (int dh = 0; dh <= 1; ++dh) {
+            for (int dv = 0; dv <= 1; ++dv) {
+                const float sw = ds == 0 ? 1.f - fs : fs;
+                const float hw = dh == 0 ? 1.f - fh : fh;
+                const float vw = dv == 0 ? 1.f - fv : fv;
+                const float weight = (sw * hw) * vw;
+                const int corner = (((si + ds) * 91 + hi + dh) * 12 + vi + dv) * 3;
+                for (int c = 0; c < 3; ++c) out[c] += grid[corner + c] * weight;
+            }
+        }
+    }
+#endif
+}
+
+// Three-channel Q15 encode/decode: nearestEven(v*kQ15)/kQ15. FRINTN matches
+// the scalar rounding for the finite Q15 domain; vdivq is correctly rounded
+// like scalar FDIV.
+inline void quantizeRgbQ15(float& r, float& g, float& b) {
+#if defined(__aarch64__)
+    const float32x4_t q15 = vdupq_n_f32(kQ15);
+    const float32x4_t values = vdivq_f32(
+        vrndnq_f32(vmulq_n_f32(float32x4_t{r, g, b, 0.f}, kQ15)), q15);
+    float lanes[4];
+    vst1q_f32(lanes, values);
+    r = lanes[0];
+    g = lanes[1];
+    b = lanes[2];
+#else
+    r = nearestEven(r * kQ15) / kQ15;
+    g = nearestEven(g * kQ15) / kQ15;
+    b = nearestEven(b * kQ15) / kQ15;
+#endif
+}
+
+// Final Q15 encode with clampQ15: clampQ15(nearestEven(encoded*kQ15))/kQ15.
+// Vector order matches the scalar sequence exactly (mul, round, clamp, div).
+inline void finishRgbQ15(float e0, float e1, float e2, float* out) {
+#if defined(__aarch64__)
+    const float32x4_t q15 = vdupq_n_f32(kQ15);
+    float32x4_t rounded = vrndnq_f32(vmulq_n_f32(float32x4_t{e0, e1, e2, 0.f}, kQ15));
+    rounded = vminq_f32(q15, vmaxq_f32(vdupq_n_f32(-32768.f), rounded));
+    float lanes[4];
+    vst1q_f32(lanes, vdivq_f32(rounded, q15));
+    out[0] = lanes[0];
+    out[1] = lanes[1];
+    out[2] = lanes[2];
+#else
+    out[0] = clampQ15(nearestEven(e0 * kQ15)) / kQ15;
+    out[1] = clampQ15(nearestEven(e1 * kQ15)) / kQ15;
+    out[2] = clampQ15(nearestEven(e2 * kQ15)) / kQ15;
+#endif
+}
+
+// Uniform per-tile parameters (tone mode, channel post curve presence,
+// runtime BW, strength == 1) are template parameters so the hot per-pixel loop
+// no longer branches on them. Each instantiation keeps the exact scalar
+// operation order of the reference implementation.
+template <bool kTone1, bool kChannelPost, bool kRuntimeBw, bool kBlend>
+__attribute__((always_inline)) inline void applyPixelImpl(const Tables& t, float r, float g, float b, float* out, float strength) {
+    (void)strength;
     float x[9];
     const float invQ15 = static_cast<float>(1.0 / 32767.0);
-    x[0] = nearestEven(r * kQ15) / kQ15;
-    x[1] = nearestEven(g * kQ15) / kQ15;
-    x[2] = nearestEven(b * kQ15) / kQ15;
-    if (t.toneMode == 1) rational(x, true);
-    else for (int c = 0; c < 3; ++c) x[c] = curve(x[c], t.inverse, invQ15);
+    quantizeRgbQ15(r, g, b);
+    x[0] = r; x[1] = g; x[2] = b;
+    if constexpr (kTone1) {
+        // Entry's Q15 normalization can yield -32768/32767, just below zero.
+        // rational() takes sqrt(), so keep the domain inside [0,1].
+        for (int c = 0; c < 3; ++c) x[c] = clamp01(x[c]);
+        rational(x, true);
+        for (int c = 0; c < 3; ++c) x[c] = clamp01(x[c]);
+    } else {
+        for (int c = 0; c < 3; ++c) x[c] = curve(x[c], t.inverse, invQ15);
+    }
     const float originalR = x[0], originalG = x[1], originalB = x[2];
     rgbToHsv(x);
     const float h = x[0], s = x[1], v = x[2];
@@ -157,50 +278,74 @@ inline void applyPixel(const Tables& t, float r, float g, float b, float* out, f
     const float fs = cs - static_cast<float>(si);
     const float fh = ch - static_cast<float>(hi);
     const float fv = cv - static_cast<float>(vi);
-    x[3] = 0.f; x[4] = 0.f; x[5] = 0.f;
-    for (int ds = 0; ds <= 1; ++ds) {
-        for (int dh = 0; dh <= 1; ++dh) {
-            for (int dv = 0; dv <= 1; ++dv) {
-                // Kotlin evaluates the three factors strictly left to right.
-                const float sw = ds == 0 ? 1.f - fs : fs;
-                const float hw = dh == 0 ? 1.f - fh : fh;
-                const float vw = dv == 0 ? 1.f - fv : fv;
-                const float weight = (sw * hw) * vw;
-                const int base = (((si + ds) * 91 + hi + dh) * 12 + vi + dv) * 3;
-                for (int c = 0; c < 3; ++c) x[3 + c] += t.grid[base + c] * weight;
-            }
-        }
-    }
+    lutInterp3(t.grid, si, hi, vi, fs, fh, fv, &x[3]);
     x[0] = h + x[3]; x[1] = s * x[4]; x[2] = v * x[5];
     hsvToRgb(x);
     for (int c = 0; c < 3; ++c) x[c] = clamp01(x[c]);
-    if (t.channelPostR == nullptr) commonCurve(x, t.post, invQ15);
-    else {
+    if constexpr (kChannelPost) {
         x[0] = curve(x[0], t.channelPostR, invQ15);
         x[1] = curve(x[1], t.channelPostG, invQ15);
         x[2] = curve(x[2], t.channelPostB, invQ15);
+    } else {
+        commonCurve(x, t.post, invQ15);
     }
     for (int c = 0; c < 3; ++c) x[c] = clamp01(x[c]);
-    if (strength != 1.f) {
+    // De-saturate before the strength blend so the slider really fades BW in;
+    // blending first would force 100% BW at every strength below 100.
+    if constexpr (kRuntimeBw) {
+        const float gray = (x[0] * .390625f + 0.f + x[1] * .546875f) + x[2] * .0625f;
+        x[0] = gray; x[1] = gray; x[2] = gray;
+    }
+    if constexpr (kBlend) {
         x[0] = clamp01(originalR + (x[0] - originalR) * strength);
         x[1] = clamp01(originalG + (x[1] - originalG) * strength);
         x[2] = clamp01(originalB + (x[2] - originalB) * strength);
     }
-    if (t.runtimeBw) {
-        const float gray = (x[0] * .390625f + 0.f + x[1] * .546875f) + x[2] * .0625f;
-        x[0] = gray; x[1] = gray; x[2] = gray;
+    if constexpr (kTone1) {
+        for (int c = 0; c < 3; ++c) x[c] = clamp01(x[c]);
+        rational(x, false);
+        for (int c = 0; c < 3; ++c) x[c] = clamp01(x[c]);
     }
-    if (t.toneMode == 1) rational(x, false);
-    for (int c = 0; c < 3; ++c) {
-        const float encoded = t.toneMode == 0 ? curve(x[c], t.forward, invQ15) : x[c];
-        out[c] = clampQ15(nearestEven(encoded * kQ15)) / kQ15;
+    float encoded[3];
+    if constexpr (kTone1) {
+        encoded[0] = x[0]; encoded[1] = x[1]; encoded[2] = x[2];
+    } else {
+        for (int c = 0; c < 3; ++c) encoded[c] = curve(x[c], t.forward, invQ15);
+    }
+    finishRgbQ15(encoded[0], encoded[1], encoded[2], out);
+}
+
+template <bool kTone1, bool kChannelPost, bool kRuntimeBw>
+inline void renderMode(const Tables& t, const float* source, float* destination,
+    std::size_t pixels, float strength) {
+    if (strength == 1.f) {
+        for (std::size_t i = 0, base = 0; i < pixels; ++i, base += 3) {
+            applyPixelImpl<kTone1, kChannelPost, kRuntimeBw, false>(
+                t, source[base], source[base + 1], source[base + 2], destination + base, strength);
+        }
+    } else {
+        for (std::size_t i = 0, base = 0; i < pixels; ++i, base += 3) {
+            applyPixelImpl<kTone1, kChannelPost, kRuntimeBw, true>(
+                t, source[base], source[base + 1], source[base + 2], destination + base, strength);
+        }
     }
 }
 
 inline void render(const Tables& t, const float* source, float* destination, std::size_t pixels, float strength) {
-    for (std::size_t i = 0, base = 0; i < pixels; ++i, base += 3) {
-        applyPixel(t, source[base], source[base + 1], source[base + 2], destination + base, strength);
+#define CXOFILM_DISPATCH(TONE1) \
+    if (t.channelPostR != nullptr) { \
+        if (t.runtimeBw) renderMode<TONE1, true, true>(t, source, destination, pixels, strength); \
+        else renderMode<TONE1, true, false>(t, source, destination, pixels, strength); \
+    } else { \
+        if (t.runtimeBw) renderMode<TONE1, false, true>(t, source, destination, pixels, strength); \
+        else renderMode<TONE1, false, false>(t, source, destination, pixels, strength); \
     }
+    if (t.toneMode == 1) {
+        CXOFILM_DISPATCH(true)
+    } else {
+        CXOFILM_DISPATCH(false)
+    }
+#undef CXOFILM_DISPATCH
 }
 
 }  // namespace cxofilm
