@@ -299,7 +299,11 @@ class MainActivity : ComponentActivity() {
         safTreeUri = preferences.getString("export.safTreeUri", null)?.let(Uri::parse)
         safTreeLabel = preferences.getString("export.safTreeLabel", "") ?: ""
         histogramUserEnabled = preferences.getBoolean("editor.histogramEnabled", false)
-        libraryFlowMode = preferences.getBoolean("library.flowLayout", false)
+        // Square grid is the factory default; the waterfall is an explicit
+        // opt-in that must not be inherited from a previous install's
+        // remembered choice (the legacy "library.flowLayout" key stays behind
+        // so every build starts on the grid again).
+        libraryFlowMode = preferences.getBoolean("library.layoutFlow", false)
         restoredFilmToken = savedInstanceState?.getString("film")
         restoredIntensity = savedInstanceState?.getInt("intensity", 100)?.coerceIn(0, 200) ?: 100
         intensity = restoredIntensity
@@ -514,7 +518,14 @@ class MainActivity : ComponentActivity() {
             setMargins(dp(14), dp(2), dp(14), dp(6))
         })
 
-        val libraryContent = FrameLayout(this).apply { clipChildren = false; clipToPadding = false }
+        val libraryContent = FrameLayout(this).apply {
+            // clipChildren stays at its default (true): with clipping off, the
+            // GridView's scrolled content painted above its own top edge and
+            // covered the library header (title/buttons) as soon as the grid
+            // scrolled. Tickles always live inside this pane anyway.
+            clipToPadding = false
+            clipChildren = true
+        }
         libraryGrid = GridView(this).apply {
             tag = "library_grid"
             numColumns = if (landscape) 4 else 3
@@ -1536,7 +1547,7 @@ class MainActivity : ComponentActivity() {
     private fun setLibraryFlowMode(mode: Boolean) {
         if (libraryFlowMode == mode) return
         libraryFlowMode = mode
-        preferences.edit().putBoolean("library.flowLayout", mode).apply()
+        preferences.edit().putBoolean("library.layoutFlow", mode).apply()
         if (::libraryLayoutButton.isInitialized) {
             libraryLayoutButton.text = if (mode) "流式" else "方图"
             libraryLayoutButton.contentDescription = if (mode) "切换为方形网格" else "切换为流式全图"

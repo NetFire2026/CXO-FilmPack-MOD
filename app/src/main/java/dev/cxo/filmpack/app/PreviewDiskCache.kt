@@ -146,9 +146,17 @@ internal class PreviewDiskCache(context: Context) {
     private fun stamp(uri: Uri): String = PhotoIdentity.stamp(resolver, uri)
 
     private fun read(key: String): DecodedBase? {
-        val image = File(root, "$key.jpg")
+        val image = if (File(root, "$key.jpg").isFile) File(root, "$key.jpg") else {
+            // The JPEG-95 switch reused the same key, so an entry written by a
+            // build before it is still valid — and still lossless (PNG-100).
+            // Reading it keeps the instant reopen alive across the update; the
+            // entry is re-encoded as JPEG whenever the producer writes again.
+            val legacy = File(root, "$key.png")
+            if (!legacy.isFile) return null
+            legacy
+        }
         val sidecar = File(root, "$key.json")
-        if (!image.isFile || !sidecar.isFile) return null
+        if (!sidecar.isFile) return null
         var held: Bitmap? = null
         return try {
             val meta = JSONObject(sidecar.readText())

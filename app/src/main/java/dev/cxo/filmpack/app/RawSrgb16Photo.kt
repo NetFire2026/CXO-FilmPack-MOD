@@ -518,13 +518,14 @@ internal class RawPhotoStore(context: Context) : Closeable {
     }
 
     private fun decodeEmbedded(probe: RawCancellationProbe): ByteArray {
-        if (sandbox.enabled) {
-            try {
-                return sandbox.decodeEmbeddedJpeg(inputFile) { probe.isCancelled() }
-            } catch (_: RawSandboxClient.SandboxUnavailable) {
-                // in-process fallback
-            }
-        }
+        // Deliberately NOT routed through the sandbox: the service stages the
+        // input PFD with a full-file copy before LibRaw runs, and unpack_thumb
+        // pays that copy for a few hundred KB of embedded JPEG. The library
+        // thumbnail path calls this serially per photo right after an import,
+        // so a 211 MB medium-format file turned the grid's instant first paint
+        // into a seconds-per-photo crawl (regression of 2026-12-18). The
+        // extraction itself is the cheapest native call here (no unpack or
+        // demosaic), well inside the crash risk the sandbox is meant to contain.
         return NativeRawBridge.decodeEmbeddedJpeg(inputFile.absolutePath, probe)
     }
 

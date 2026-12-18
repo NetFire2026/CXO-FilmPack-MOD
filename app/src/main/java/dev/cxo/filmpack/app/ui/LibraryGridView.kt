@@ -209,11 +209,15 @@ internal class LibraryFlowLayout(context: Context) : ViewGroup(context) {
             childTops[i] = heights[shortest]
             heights[shortest] += child.measuredHeight + verticalGap
         }
-        var total = paddingTop + paddingBottom
+        // The bottom padding belongs below the last row: without it the
+        // waterfall's final row sat flush against the viewport edge and could
+        // not scroll clear of the navigation bar (the "clipped bottom" report).
+        var maxBottom = paddingTop
         for (c in 0 until cols) {
             val bottom = heights[c] - if (heights[c] > paddingTop) verticalGap else 0
-            if (bottom > total) total = bottom
+            if (bottom > maxBottom) maxBottom = bottom
         }
+        val total = maxBottom + paddingBottom
         setMeasuredDimension(width, resolveSize(total, heightMeasureSpec))
     }
 

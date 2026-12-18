@@ -325,10 +325,12 @@ std::string decodeLibRawCamera(const std::string &in,const std::string &out,Prob
 // FlashRaw's close() is unsafe on a handle whose open was refused (its
 // destructor frees a datastream the failed open already released), so the
 // vendored LibRaw metadata pass rejects linear/monochrome DNGs and frames over
-// the compat ceiling before FlashRaw sees them. It opens once; its refusals are
-// terminal (AdmissionRejected) so the caller does not open the same file again
-// in decodeLibRaw*, and a file the vendored LibRaw cannot open at all is still
-// handed to FlashRaw (outside LibRaw 0.22.3's camera list is why it exists).
+// the compat ceiling before FlashRaw sees them. A file the vendored LibRaw
+// cannot open at all is still handed to FlashRaw (outside LibRaw 0.22.3's
+// camera list is why it exists). The rejection itself is not terminal: it
+// fires before FlashRaw opens anything, so the caller falls through to
+// decodeLibRaw*, whose ceilings are wider (kMaxFramePixels on LP64 admits
+// Hasselblad X2D II 105 MP; the sRGB bridge develops monochrome DNGs).
 void requireFallbackEligible(const std::string &in,Probe &probe) {
     LibRaw metadata;
     metadata.set_progress_handler(progress,&probe);
@@ -426,7 +428,12 @@ Java_dev_cxo_filmpack_app_NativeRawBridge_decode(JNIEnv *env,jobject,jstring inp
             } catch(const Cancelled &) {
                 throw;
             } catch(const AdmissionRejected &) {
-                throw;
+                // Refused by the compat admission before FlashRaw opened
+                // anything (clean handle). Its ceiling is narrower than the
+                // vendored LibRaw's, which is the next decoder in this order:
+                // monochrome DNG and LP64 frames between kCompatMaxPixels and
+                // kMaxFramePixels decode here (X2D II 105 MP, Leica Q3 43 MONO).
+                metadata=decodeLibRawSrgb(in,out,probe);
             } catch(const std::exception &e) {
                 decoderError=e.what();
                 metadata=decodeLibRawSrgb(in,out,probe);
@@ -476,7 +483,11 @@ Java_dev_cxo_filmpack_app_NativeRawBridge_decodeCamera(JNIEnv *env,jobject,jstri
             } catch(const Cancelled &) {
                 throw;
             } catch(const AdmissionRejected &) {
-                throw;
+                // Same fall-through as decode(): a frame over the compat 64 MP
+                // ceiling still lands within the vendored LibRaw's LP64 limit.
+                // Monochrome DNGs come back through the sRGB bridge instead —
+                // decodeLibRawCamera rethrows its own diagnostic for them.
+                metadata=decodeLibRawCamera(in,out,probe);
             } catch(const std::exception &e) {
                 decoderError=e.what();
                 metadata=decodeLibRawCamera(in,out,probe);
