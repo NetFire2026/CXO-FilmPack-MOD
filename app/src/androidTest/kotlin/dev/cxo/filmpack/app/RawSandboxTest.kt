@@ -37,6 +37,11 @@ class RawSandboxTest : InstrumentationTestCase() {
         )
     }
 
+    /** `pfd` keeps the sandbox on but forces the original stream-copy transport. */
+    private fun setSandboxPfd() {
+        instrumentation.uiAutomation.executeShellCommand("setprop debug.cxo.sandbox pfd")
+    }
+
     private fun md5(file: File): String = MessageDigest.getInstance("MD5").let { md ->
         file.inputStream().use { input ->
             val buf = ByteArray(64 * 1024)
@@ -62,6 +67,68 @@ class RawSandboxTest : InstrumentationTestCase() {
         assertEquals("size parity", localOut.length(), sandboxOut.length())
         assertEquals("pixel parity", md5(localOut), md5(sandboxOut))
         Log.i("CXOSandbox", "PARITY md5=${md5(sandboxOut)} bytes=${sandboxOut.length()}")
+    }
+
+    /**
+     * Path transport (the default) must be bit-identical to both the PFD
+     * transport (`debug.cxo.sandbox=pfd`) and the in-process decoder, and must
+     * actually take the path route (no per-call staging directory on the
+     * service side).
+     */
+    fun testPathTransportMatchesPfdTransportAndInProcess() {
+        val source = staged("PreviewCpuPerf.ARW")
+        val pathOut = File(context.cacheDir, "raw-sandbox-fixtures/path.rgb16le")
+        val pfdOut = File(context.cacheDir, "raw-sandbox-fixtures/pfd.rgb16le")
+        val localOut = File(context.cacheDir, "raw-sandbox-fixtures/local2.rgb16le")
+        val client = RawSandboxClient.get(context)
+        try {
+            setSandbox(true)
+            assertTrue("sandbox must connect", client.connect(3000))
+            val pathMeta = client.decode(RawSandboxService.MODE_CAMERA, source, pathOut) { false }
+            assertNotNull("path transport metadata", pathMeta)
+
+            setSandboxPfd()
+            val pfdClient = RawSandboxClient.get(context)
+            pfdClient.disconnect()
+            assertTrue("sandbox must connect (pfd)", pfdClient.connect(3000))
+            val pfdMeta = pfdClient.decode(RawSandboxService.MODE_CAMERA, source, pfdOut) { false }
+            assertNotNull("pfd transport metadata", pfdMeta)
+
+            val localMeta = NativeRawBridge.decodeCamera(source.absolutePath, localOut.absolutePath, RawCancellationProbe { false })
+            assertEquals("path vs pfd metadata", pfdMeta, pathMeta)
+            assertEquals("path vs process metadata", localMeta, pathMeta)
+            assertEquals("size parity", localOut.length(), pathOut.length())
+            assertEquals("path vs pfd pixels", md5(pfdOut), md5(pathOut))
+            assertEquals("path vs process pixels", md5(localOut), md5(pathOut))
+
+            // probe transports: path and pfd must agree with each other and
+            // with the in-process probe.
+            setSandbox(true)
+            val pathProbe = client.probeRaw(source) { false }
+            val pathDims = client.probeDimensions(source) { false }
+            setSandboxPfd()
+            val pfdProbe = pfdClient.probeRaw(source) { false }
+            val pfdDims = pfdClient.probeDimensions(source) { false }
+            assertEquals("probeRaw path vs pfd", pfdProbe, pathProbe)
+            assertEquals("probeRaw path vs process", NativeRawBridge.probeRaw(source.absolutePath, RawCancellationProbe { false }), pathProbe)
+            assertEquals("probeDimensions path vs pfd", pfdDims, pathDims)
+
+            // RawPhotoStore end-to-end: the camera route through the path
+            // transport must produce the same frame as the in-process route.
+            setSandbox(true)
+            client.disconnect()
+            assertTrue(client.connect(3000))
+            val store = RawPhotoStore(context)
+            try {
+                val raw = requireNotNull(store.openCameraIfRaw(android.net.Uri.fromFile(source))) { "openCameraIfRaw" }
+                assertEquals(6000, raw.width); assertEquals(4000, raw.height)
+                raw.close()
+            } finally { store.close() }
+            Log.i("CXOSandbox", "PATH_PARITY md5=${md5(pathOut)} bytes=${pathOut.length()}")
+        } finally {
+            setSandbox(true)
+            client.disconnect()
+        }
     }
 
     fun testZSandboxCrashIsContainedAndRebinds() {
@@ -116,5 +183,44 @@ class RawSandboxTest : InstrumentationTestCase() {
         } catch (expected: CancellationException) {
             Log.i("CXOSandbox", "CANCEL propagated")
         }
+    }
+
+    /**
+     * A/B of the two sandbox transports on the same frame: stage + decode +
+     * result-transfer wall time for `sandbox=on` (path transport, no
+     * whole-file copies) vs `sandbox=pfd` (original stream-copy transport).
+     * Uses the 211 MB Hasselblad X2D II 105 MP frame when present in
+     * /data/local/tmp (falls back to PreviewCpuPerf.ARW); measurements only,
+     * no assertion on timing. Results are logged as SANDBOX_AB lines.
+     */
+    fun testPerfTransportAB() {
+        val x2d = try { staged("X2D2.3fr") } catch (_: Throwable) { null }
+        val source = x2d ?: staged("PreviewCpuPerf.ARW")
+        Log.i("CXOSandbox", "SANDBOX_AB fixture=${source.name} bytes=${source.length()}")
+        // MIUI freezes background instrumentation within seconds. Bring our
+        // own activity to the foreground through the authorized test shell so
+        // the long rounds below are not interrupted mid-decode.
+        val shell = instrumentation.uiAutomation.executeShellCommand(
+            "am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER " +
+                "-n ${context.packageName}/dev.cxo.filmpack.app.MainActivity")
+        ParcelFileDescriptor.AutoCloseInputStream(shell).use { it.readBytes() }
+        Thread.sleep(2_000)
+        val rounds = 3
+        for (round in 1..rounds) {
+            for (mode in listOf("path", "pfd")) {
+                if (mode == "path") setSandbox(true) else setSandboxPfd()
+                val store = RawPhotoStore(context)
+                try {
+                    val started = android.os.SystemClock.elapsedRealtime()
+                    val raw = requireNotNull(store.openCameraIfRaw(android.net.Uri.fromFile(source))) { "openCameraIfRaw ($mode)" }
+                    val elapsed = android.os.SystemClock.elapsedRealtime() - started
+                    Log.i("CXOSandbox", "SANDBOX_AB fixture=${source.name} transport=$mode round=$round grid=${raw.width}x${raw.height} elapsedMs=$elapsed")
+                    raw.close()
+                } finally {
+                    store.close()
+                }
+            }
+        }
+        setSandbox(true)
     }
 }

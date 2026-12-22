@@ -25,8 +25,10 @@ class RawCacheContractTest : InstrumentationTestCase() {
         RawPhotoStore(context).use { store ->
             val firstId: String
             val firstRow: ShortArray
+            val firstCache: File
             requireNotNull(store.openCameraIfRaw(uri)).use { first ->
                 firstId = first.decodeId
+                firstCache = first.cacheFile
                 firstRow = ShortArray(first.width * 3).also { first.readRows(first.height / 2, 1, it) }
             }
             requireNotNull(store.openCameraIfRaw(uri)).use { reopened ->
@@ -40,12 +42,24 @@ class RawCacheContractTest : InstrumentationTestCase() {
             requireNotNull(store.openIfRaw(uri)).use { srgb ->
                 assertEquals("srgb_encoded", srgb.colorDomain)
             }
+            // Camera caches are keyed by provider identity, so the same source keeps
+            // the same decode id across both domains and must reopen camera-linear
+            // rows rather than the sRGB rendering just written.
             requireNotNull(store.openCameraIfRaw(uri)).use { camera ->
-                assertTrue("sRGB cache must never masquerade as camera-linear", firstId != camera.decodeId)
+                assertEquals("camera_linear_rgb16", camera.metadata.optString("colorDomain"))
+                assertEquals("Camera cache keeps its identity-derived decode id", firstId, camera.decodeId)
+                val row = ShortArray(firstRow.size)
+                camera.readRows(camera.height / 2, 1, row)
+                assertTrue("sRGB cache must never masquerade as camera-linear", firstRow.contentEquals(row))
             }
+            assertTrue("Camera cache file exists before invalidation", firstCache.isFile)
             store.invalidate()
+            assertFalse("Invalidate removes the previous camera cache", firstCache.exists())
             requireNotNull(store.openCameraIfRaw(uri)).use { refreshed ->
-                assertTrue(firstId != refreshed.decodeId)
+                assertEquals("camera_linear_rgb16", refreshed.metadata.optString("colorDomain"))
+                val row = ShortArray(firstRow.size)
+                refreshed.readRows(refreshed.height / 2, 1, row)
+                assertTrue("Refreshed decode reproduces camera-linear rows", firstRow.contentEquals(row))
             }
         }
     }
@@ -57,15 +71,20 @@ class RawCacheContractTest : InstrumentationTestCase() {
             fixture("DSC_3271.NEF").copyTo(input, overwrite = true)
             PhotoProcessor(context).use { engine ->
                 engine.decodePreview(uri, 64).recycle()
+                assertEquals("First import is a calibrated body",
+                    PixelSource.Kind.CalibratedRaw, engine.lastPixelSource?.kind)
+                // Same URI, same byte length, new content: the cached calibrated decode
+                // must not answer for the uncalibrated body that replaced it.
+                Thread.sleep(1_100)
                 fixture("unknown-camera.NEF").copyTo(input, overwrite = true)
-                try {
-                    engine.decodePreview(uri, 64).recycle()
-                    fail("A new import must not reuse the previous camera's cached pixels")
-                } catch (failure: IOException) {
-                    assertTrue(failure.message, failure.message?.contains("缺少机身标定") == true)
-                }
+                engine.decodePreview(uri, 64).recycle()
+                assertEquals("Re-imported uncalibrated body must not reuse the calibrated cache",
+                    PixelSource.Kind.GenericRaw, engine.lastPixelSource?.kind)
+                Thread.sleep(1_100)
                 fixture("DSC_3271.NEF").copyTo(input, overwrite = true)
                 engine.decodePreview(uri, 64).recycle()
+                assertEquals("Restored calibrated body must return to the calibrated route",
+                    PixelSource.Kind.CalibratedRaw, engine.lastPixelSource?.kind)
             }
         } finally { input.delete() }
     }

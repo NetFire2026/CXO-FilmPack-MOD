@@ -93,6 +93,20 @@ class ExportSettingsUiTest : ForegroundEditorTest() {
         }
         waitFor("cancel unlock") {dialog(a)==null && tagged(a.window.decorView,"export_photo")!!.isEnabled}
     }
+    /** L6: the custom long edge must share the encoder's 65500 ceiling. */
+    fun testCustomEdgeRejectsValuesAboveEncoderLimit() {
+        val a = prepared(); val root = open(a)
+        onUi { (tagged(root,"export_resolution") as Spinner).setSelection(7) }
+        instrumentation.waitForIdleSync()
+        onUi {
+            (tagged(root,"export_custom_edge") as EditText).setText("65501")
+            tagged(root,"export_confirm")!!.performClick()
+            assertTrue(dialog(a)!!.isShowing)
+            assertNotNull((tagged(root,"export_custom_edge") as EditText).error)
+            tagged(root,"export_cancel")!!.performClick()
+        }
+        waitFor("cancel unlock") { dialog(a)==null && tagged(a.window.decorView,"export_photo")!!.isEnabled }
+    }
     fun testJpegAndTiffMenuReachRealEncoderWithSelectedSettings() {
         val a=prepared()
         for(format in ExportFormat.entries) {

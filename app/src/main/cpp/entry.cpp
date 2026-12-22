@@ -23,32 +23,6 @@ void fail(JNIEnv* env, const char* type, const char* message) {
     }
 }
 
-class ShortElements {
-public:
-    ShortElements(JNIEnv* env, jshortArray array) : env_(env), array_(array), data_(env->GetShortArrayElements(array, nullptr)) {}
-    ~ShortElements() { if (data_ != nullptr) env_->ReleaseShortArrayElements(array_, data_, JNI_ABORT); }
-    jshort* get() const { return data_; }
-    ShortElements(const ShortElements&) = delete;
-    ShortElements& operator=(const ShortElements&) = delete;
-private:
-    JNIEnv* env_;
-    jshortArray array_;
-    jshort* data_;
-};
-
-class FloatElements {
-public:
-    FloatElements(JNIEnv* env, jfloatArray array) : env_(env), array_(array), data_(env->GetFloatArrayElements(array, nullptr)) {}
-    ~FloatElements() { if (data_ != nullptr) env_->ReleaseFloatArrayElements(array_, data_, 0); }
-    jfloat* get() const { return data_; }
-    FloatElements(const FloatElements&) = delete;
-    FloatElements& operator=(const FloatElements&) = delete;
-private:
-    JNIEnv* env_;
-    jfloatArray array_;
-    jfloat* data_;
-};
-
 class RoundToNearest {
 public:
     RoundToNearest() : previous_(std::fegetround()), valid_(previous_ != -1 &&
@@ -228,13 +202,24 @@ Java_dev_cxo_filmpack_app_NativeEntryBridge_render(JNIEnv* env, jobject, jobject
         fail(env, "java/lang/IllegalStateException", "Cannot set exact entry rounding mode");
         return;
     }
-    const ShortElements input(env, source);
-    if (input.get() == nullptr) return; // JNI has already raised the allocation failure.
-    const FloatElements output(env, destination);
-    if (output.get() == nullptr) return;
+    // MP9: zero-copy critical regions; the kernel below performs no JNI calls
+    // and no allocation. An in-place call (same array object) shares one
+    // region and commits its written result with mode 0; out-of-place calls
+    // discard the source region and commit the destination region.
+    const bool inPlace = env->IsSameObject(source, destination) == JNI_TRUE;
+    void* sourceCritical = env->GetPrimitiveArrayCritical(source, nullptr);
+    if (sourceCritical == nullptr) return; // JNI has already raised the allocation failure.
+    void* destinationCritical = sourceCritical;
+    if (!inPlace) {
+        destinationCritical = env->GetPrimitiveArrayCritical(destination, nullptr);
+        if (destinationCritical == nullptr) {
+            env->ReleasePrimitiveArrayCritical(source, sourceCritical, JNI_ABORT);
+            return;
+        }
+    }
     const auto* grid = static_cast<const float*>(gridAddress);
-    const jshort* in = input.get();
-    jfloat* out = output.get();
+    const jshort* in = static_cast<const jshort*>(sourceCritical);
+    jfloat* out = static_cast<jfloat*>(destinationCritical);
     const jsize pixels = size / 3;
     const uint32_t origin = static_cast<uint32_t>(xOffset);
 #if defined(__aarch64__)
@@ -271,4 +256,6 @@ Java_dev_cxo_filmpack_app_NativeEntryBridge_render(JNIEnv* env, jobject, jobject
         sample(grid, in + p * 3, out + p * 3, laneZero);
     }
 #endif
+    env->ReleasePrimitiveArrayCritical(source, sourceCritical, inPlace ? 0 : JNI_ABORT);
+    if (!inPlace) env->ReleasePrimitiveArrayCritical(destination, destinationCritical, 0);
 }

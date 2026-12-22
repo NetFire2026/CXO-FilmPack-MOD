@@ -70,6 +70,13 @@ fn grey_world(d: &libraw_data_t, st: &State, cfa: &CfaModel) -> Option<[f32; 4]>
 }
 
 /// White-balance multipliers per LibRaw colour index for the current parameters.
+///
+/// Normalised by the smallest colour multiplier (so the least-gained channel reaches the
+/// white level), matching LibRaw's `scale_colors()` for `highlight == 0`. For the
+/// camera-linear domain (`output_color == 0`, `highlight == 1`) LibRaw instead normalises
+/// by the largest multiplier (`dmax`), which keeps the WB headroom of the other channels
+/// in the 16-bit carrier and reports `cameraLinearScale = 1 / min(preMul)`. That is the
+/// `wb_max_v2` contract shared with `raw_bridge.cpp`'s vendored-LibRaw path.
 fn multipliers(d: &libraw_data_t, auto: Option<[f32; 4]>) -> [f32; 4] {
     let p = &d.params;
     let c = &d.color;
@@ -100,9 +107,19 @@ fn multipliers(d: &libraw_data_t, auto: Option<[f32; 4]>) -> [f32; 4] {
         m[3] = if d.idata.colors < 4 { m[1] } else { 1.0 };
     }
     let n = (d.idata.colors.clamp(1, 4)) as usize;
-    let min = m[..n.max(3)].iter().copied().fold(f32::INFINITY, f32::min);
-    if min > 0.0 && min.is_finite() {
-        m.iter_mut().for_each(|v| *v /= min);
+    let span = &m[..n.max(3)];
+    // Camera-linear carrier with highlight=1: LibRaw divides pre_mul by max(pre_mul)
+    // (`scale_colors()`: `if (!highlight) dmax = dmin;`). Normalising by the largest
+    // multiplier leaves every channel below 1.0 at the sensor white and preserves the
+    // headroom the metadata's cameraLinearScale restores.
+    let by_max = d.params.output_color == 0 && d.params.highlight == 1;
+    let pivot = if by_max {
+        span.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+    } else {
+        span.iter().copied().fold(f32::INFINITY, f32::min)
+    };
+    if pivot > 0.0 && pivot.is_finite() {
+        m.iter_mut().for_each(|v| *v /= pivot);
     }
     m
 }

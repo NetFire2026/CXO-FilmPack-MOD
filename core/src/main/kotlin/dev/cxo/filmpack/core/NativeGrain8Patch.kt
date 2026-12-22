@@ -30,6 +30,11 @@ class NativeGrain8Patch(
         }
     }
 
+    /** Exact native port of the loops below. Null means "use the Kotlin
+     *  reference". Created after the init validation so a rejected patch never
+     *  publishes a native snapshot or a "ready" status. */
+    private val native = NativeGrain8Native.create(pixels, patchWidth, period, amplitude, monochrome)
+
     /**
      * Bridge from the film core's normalized internal encoded RGB to the Q15
      * grain node. This performs no ICC conversion: input and output stay in
@@ -43,6 +48,11 @@ class NativeGrain8Patch(
     ) {
         require(source.size % 3 == 0 && destination.size == source.size) { "Expected equal packed RGB buffers" }
         require(source.all { it.isFinite() && it in 0f..1f }) { "Expected normalized internal RGB" }
+        val kernel = native
+        if (kernel != null) {
+            kernel.renderNormalized(source, destination, width, xOffset, yOffset)
+            return
+        }
         val q15 = ShortArray(source.size) { index ->
             Math.rint((source[index] * 32767f).toDouble()).toInt().toShort()
         }
@@ -67,6 +77,11 @@ class NativeGrain8Patch(
             xOffset.toLong() + width - 1 <= Int.MAX_VALUE &&
             yOffset.toLong() + maxOf(0, height - 1) <= Int.MAX_VALUE) { "Invalid global coordinates" }
         require(source.all { it >= 0 }) { "Expected nonnegative Q15 input" }
+        val kernel = native
+        if (kernel != null) {
+            kernel.renderQ15(source, destination, width, xOffset, yOffset)
+            return
+        }
         for (row in 0 until height) {
             val patchY = (yOffset + row) % period
             for (column in 0 until width) {
@@ -103,6 +118,12 @@ class NativeGrain8Patch(
         xOffset: Int = 0, yOffset: Int = 0,
     ) {
         require(source.size == destination.size && source.all { it >= 0 }) { "Expected equal nonnegative Q15 buffers" }
+        val kernel = native
+        if (kernel != null) {
+            kernel.renderSourceLayoutQ15(source, destination, width, sourceWidth, sourceHeight,
+                outputOrientation, xOffset, yOffset)
+            return
+        }
         renderInSourceLayout(source.size,width,sourceWidth,sourceHeight,outputOrientation,xOffset,yOffset,
             read = { source[it] }, write = { index,value -> destination[index] = value })
     }
@@ -115,6 +136,12 @@ class NativeGrain8Patch(
     ) {
         require(source.size == destination.size && source.all { it.isFinite() && it in 0f..1f }) {
             "Expected equal normalized working-profile buffers"
+        }
+        val kernel = native
+        if (kernel != null) {
+            kernel.renderSourceLayoutNormalized(source, destination, width, sourceWidth, sourceHeight,
+                outputOrientation, xOffset, yOffset)
+            return
         }
         renderInSourceLayout(source.size,width,sourceWidth,sourceHeight,outputOrientation,xOffset,yOffset,
             read = { Math.rint((source[it]*32767f).toDouble()).toInt().toShort() },

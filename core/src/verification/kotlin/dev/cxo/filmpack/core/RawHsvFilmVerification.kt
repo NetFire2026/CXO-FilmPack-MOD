@@ -72,7 +72,9 @@ fun main(args: Array<String>) {
         // Cross-context exposure and gamut rounding may propagate a few Q15
         // codes; six is below .05 of an 8-bit output code.
         rawMetric(file.name + " full", working, f.expected, 6)
-        expectRawFailure { renderer.renderQ15(shortArrayOf(-1, 0, 0), ShortArray(3)) }
+        // Nonnegative Q15 is the producer's (RawSensorToWorking) invariant, no
+        // longer asserted per call; see RawHsvFilmRenderer.renderQ15. Shape and
+        // intensity still reject.
         expectRawFailure { renderer.renderQ15(ShortArray(2), ShortArray(2)) }
         expectRawFailure { renderer.renderQ15(ShortArray(3), ShortArray(6)) }
         expectRawFailure { RawHsvFilmRenderer(FloatArray(1), f.post) }

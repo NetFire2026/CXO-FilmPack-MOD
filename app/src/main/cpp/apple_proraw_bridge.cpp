@@ -26,6 +26,11 @@
 #include "dng_tag_values.h"
 #include "indigo_render.h"
 #include "raw_limits.h"
+#include "json_utf8.h"
+#include "row_parallel.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <cstdio>
 #include <cctype>
 #include <algorithm>
@@ -33,6 +38,7 @@
 #include <sstream>
 #include <iomanip>
 #include <cstdint>
+#include <chrono>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -41,6 +47,9 @@
 #include <mutex>
 #include <exception>
 #include <unistd.h>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 
 namespace {
 std::string path(JNIEnv *env, jstring value) {
@@ -50,13 +59,8 @@ std::string path(JNIEnv *env, jstring value) {
     std::string result(p); env->ReleaseStringUTFChars(value, p); return result;
 }
 std::string json(const char *value) {
-    std::string result;
-    while (*value) {
-        const unsigned char c = *value++;
-        if (c == '"' || c == '\\') result += '\\';
-        if (c >= 32) result += static_cast<char>(c);
-    }
-    return result;
+    // Shared escaping + UTF-8 sanitising (A-1); see json_utf8.h.
+    return cxo_json::escape(value);
 }
 // Depth of nested threaded-host worker scopes on this thread. Declared before
 // Cancellation because Sniff consults it; defined beside the threaded host so
@@ -93,8 +97,37 @@ public:
 // RepeatingTile alignment for filter tasks and gives the range-parallel task
 // (dng_jxl's runner) exactly one 16px column per thread — its Process derives
 // the work range from tile.l, so arbitrary strips would repeat work N times.
+// M13: differential verification switch. `debug.cxo.prorawthreads=0` runs the
+// ProRAW decode with a plain single-thread dng_host instead of this class, so
+// the same file can be decoded both ways and the RGB16 caches compared
+// byte-for-byte. Unset or any other value keeps the production threaded host.
+// The property is read once at host construction (not per task).
+bool prorawThreadedHostEnabled() {
+#if defined(__ANDROID__)
+    char value[32] = {0};
+    if (__system_property_get("debug.cxo.prorawthreads", value) > 0)
+        return std::strcmp(value, "0") != 0 && std::strcmp(value, "off") != 0;
+#endif
+    return true;
+}
+
+// P10-3: differential verification switch for the parallel RGB16 cache
+// writer. `debug.cxo.prorawwrite=0` (or "off") runs the ProRAW and Indigo
+// writers with the original serial per-row loop, so the same file can be
+// decoded both ways and the caches compared byte-for-byte. Unset or any
+// other value keeps the parallel writer.
+bool prorawParallelWriteEnabled() {
+#if defined(__ANDROID__)
+    char value[32] = {0};
+    if (__system_property_get("debug.cxo.prorawwrite", value) > 0)
+        return std::strcmp(value, "0") != 0 && std::strcmp(value, "off") != 0;
+#endif
+    return true;
+}
+
 class CxoThreadedHost final : public dng_host {
     const uint32 fThreads;
+    const bool fParallel = prorawThreadedHostEnabled();
 public:
     explicit CxoThreadedHost(dng_abort_sniffer *sniffer)
         : dng_host(nullptr, sniffer)
@@ -104,13 +137,19 @@ public:
           } ()) {}
 
     uint32 PerformAreaTaskThreads () override {
-        return fThreads;
+        return fParallel ? fThreads : 1u;
     }
 
     void PerformAreaTask (dng_area_task &task,
                           const dng_rect &area,
                           dng_area_task_progress *progress) override {
 
+        // M13 reference: the plain dng_host runs the task inline on the
+        // calling thread; any bypass must never spawn workers.
+        if (!fParallel) {
+            dng_area_task::Perform (task, area, &Allocator (), Sniffer (), progress);
+            return;
+        }
         const uint32 threads = std::min<uint32> (task.MaxThreads (), fThreads);
 
         if (threads <= 1) {
@@ -228,6 +267,85 @@ dng_temperature filmTemperature(const dng_negative &negative,
     }
     return dng_temperature(last);
 }
+
+// P10-3: Q15 quantization shared by the scalar and NEON row kernels. The
+// scalar chain is three std::fma calls in k order, then
+// nearbyint(clamp(value * baselineScale * 32767)). The NEON kernel must
+// reproduce that chain and rounding bit for bit; see prorawTransformRow.
+inline uint16_t q15Quantize(float value) {
+    return static_cast<uint16_t>(std::nearbyint(std::clamp(value, 0.0f, 32767.0f)));
+}
+
+// One row of interleaved RGB floats -> interleaved RGB16 Q15. Scalar fallback
+// and the arm64 NEON fast path agree bit for bit (NEON vfmaq_f32 is a fused
+// multiply-add, the same operation as std::fma; vcvtnq_s32_f32 is FCVTNS,
+// ties-to-even, matching nearbyint in the default FP rounding mode, and the
+// clamp is applied before the conversion). Only arm64 takes the vector path;
+// armeabi-v7a, x86 and x86_64 keep the scalar chain.
+void prorawTransformRow(const float *src, uint16_t *dst, int width,
+                        const float matrix[3][3], float baselineScale) {
+#if defined(__aarch64__)
+    const float32x4_t low = vdupq_n_f32(0.0f);
+    const float32x4_t high = vdupq_n_f32(32767.0f);
+    const float32x4_t bs = vdupq_n_f32(baselineScale);
+    const float32x4_t q = vdupq_n_f32(32767.0f);
+    const float32x4_t m00 = vdupq_n_f32(matrix[0][0]);
+    const float32x4_t m01 = vdupq_n_f32(matrix[0][1]);
+    const float32x4_t m02 = vdupq_n_f32(matrix[0][2]);
+    const float32x4_t m10 = vdupq_n_f32(matrix[1][0]);
+    const float32x4_t m11 = vdupq_n_f32(matrix[1][1]);
+    const float32x4_t m12 = vdupq_n_f32(matrix[1][2]);
+    const float32x4_t m20 = vdupq_n_f32(matrix[2][0]);
+    const float32x4_t m21 = vdupq_n_f32(matrix[2][1]);
+    const float32x4_t m22 = vdupq_n_f32(matrix[2][2]);
+    int x = 0;
+    for (; x + 4 <= width; x += 4) {
+        const float32x4x3_t rgb = vld3q_f32(src + size_t(x) * 3);
+        // Same operation order as the scalar chain: the first product is a
+        // plain rounded multiply (fma(v0,m0,0) == v0*m0), then each remaining
+        // k is folded in with one fused multiply-add.
+        const float32x4_t r = vfmaq_f32(vfmaq_f32(vmulq_f32(rgb.val[0], m00), rgb.val[1], m01),
+                                        rgb.val[2], m02);
+        const float32x4_t g = vfmaq_f32(vfmaq_f32(vmulq_f32(rgb.val[0], m10), rgb.val[1], m11),
+                                        rgb.val[2], m12);
+        const float32x4_t b = vfmaq_f32(vfmaq_f32(vmulq_f32(rgb.val[0], m20), rgb.val[1], m21),
+                                        rgb.val[2], m22);
+        // The scalar chain multiplies by baselineScale first and then by
+        // 32767; folding the two scales changes rounding, so keep two steps.
+        const float32x4_t scaled0 = vminq_f32(vmaxq_f32(vmulq_f32(vmulq_f32(r, bs), q), low), high);
+        const float32x4_t scaled1 = vminq_f32(vmaxq_f32(vmulq_f32(vmulq_f32(g, bs), q), low), high);
+        const float32x4_t scaled2 = vminq_f32(vmaxq_f32(vmulq_f32(vmulq_f32(b, bs), q), low), high);
+        const uint16x4_t u0 = vqmovun_s32(vcvtnq_s32_f32(scaled0));
+        const uint16x4_t u1 = vqmovun_s32(vcvtnq_s32_f32(scaled1));
+        const uint16x4_t u2 = vqmovun_s32(vcvtnq_s32_f32(scaled2));
+        const uint16x4x3_t packed = {{ u0, u1, u2 }};
+        // 4 lanes per channel = 12 uint16 values: store each channel's four
+        // samples at stride 3 (r0 g0 b0 r1 g1 b1 ...), which is exactly the
+        // interleaved layout the scalar loop writes.
+        vst3_lane_u16(dst + size_t(x) * 3, packed, 0);
+        vst3_lane_u16(dst + size_t(x) * 3 + 3, packed, 1);
+        vst3_lane_u16(dst + size_t(x) * 3 + 6, packed, 2);
+        vst3_lane_u16(dst + size_t(x) * 3 + 9, packed, 3);
+    }
+    for (; x < width; ++x) {
+        for (int c = 0; c < 3; ++c) {
+            float value = 0.0f;
+            for (int k = 0; k < 3; ++k)
+                value = std::fma(src[size_t(x) * 3 + k], matrix[c][k], value);
+            dst[size_t(x) * 3 + c] = q15Quantize(value * baselineScale * 32767.0f);
+        }
+    }
+#else
+    for (int x = 0; x < width; ++x) {
+        for (int c = 0; c < 3; ++c) {
+            float value = 0.0f;
+            for (int k = 0; k < 3; ++k)
+                value = std::fma(src[size_t(x) * 3 + k], matrix[c][k], value);
+            dst[size_t(x) * 3 + c] = q15Quantize(value * baselineScale * 32767.0f);
+        }
+    }
+#endif
+}
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -238,6 +356,7 @@ Java_dev_cxo_filmpack_app_NativeRawBridge_decodeAppleProRaw(
     try {
         const auto in = path(env, input); out = path(env, output);
         if (in == out) throw std::runtime_error("RAW cache must not overwrite source");
+        const auto perfStart = std::chrono::steady_clock::now();
         Cancellation cancellation(env, probe); cancellation.Sniff();
         // Metadata-only admission: never decode non-Apple/Bayer inputs here.
         // LibRaw identifies TIFF/DNG safely regardless of filename or byte order.
@@ -267,6 +386,7 @@ Java_dev_cxo_filmpack_app_NativeRawBridge_decodeAppleProRaw(
         negative->ReadStage1Image(host, stream, info);
         negative->BuildStage2Image(host); negative->BuildStage3Image(host);
         cancellation.Sniff();
+        const auto perfStage = std::chrono::steady_clock::now();
         // Preserve the decoded linear image. The DxO ProRAW color stage, film
         // rendering and output CMM operate after this point; dng_render would
         // bake an additional profile tone curve and sRGB output transform.
@@ -321,40 +441,54 @@ Java_dev_cxo_filmpack_app_NativeRawBridge_decodeAppleProRaw(
         using File = std::unique_ptr<FILE, int(*)(FILE *)>;
         File file(std::fopen(out.c_str(), "wb"), std::fclose);
         if (!file) throw std::runtime_error("Cannot create Apple ProRAW RGB16 cache");
-        std::vector<uint16_t> row(size_t(width) * 3);
-        std::vector<float> linearRow(row.size());
-        auto q15 = [](float value) -> uint16_t {
-            return static_cast<uint16_t>(std::nearbyint(std::clamp(value, 0.0f, 32767.0f)));
-        };
+        // P10-3: the per-row matrix + Q15 conversion is independent per row and
+        // reads the immutable Stage3 image (dng_image::Get is a const tile
+        // copy). Rows are processed in bounded chunks: workers fill the chunk
+        // buffer with the same std::fma chain and std::nearbyint rounding as
+        // the serial loop, and this thread writes each chunk in order, so the
+        // RGB16 cache is byte-identical to the serial loop.
+        // forRows parallelizes only when a call covers >= 64 rows, so chunks
+        // are sized to that floor; each chunk spawns its workers, fills the
+        // chunk buffer, and is then written in order by this thread.
         float matrix[3][3];
         for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c)
             matrix[r][c] = static_cast<float>(cameraToProPhoto[r][c]);
-        for (int y = 0; y < height; ++y) {
+        const int chunkRows = 64;
+        const bool parallelWrite = prorawParallelWriteEnabled();
+        std::vector<float> linearChunk(size_t(chunkRows) * width * 3);
+        std::vector<uint16_t> rowChunk(size_t(chunkRows) * width * 3);
+        for (int top = 0; top < height; top += chunkRows) {
             cancellation.Sniff();
-            dng_pixel_buffer buffer;
-            buffer.fArea = dng_rect(bounds.t + y, bounds.l, bounds.t + y + 1, bounds.r);
-            buffer.fPlane = 0; buffer.fPlanes = 3; buffer.fRowStep = width * 3;
-            buffer.fColStep = 3; buffer.fPlaneStep = 1; buffer.fPixelType = ttFloat;
-            buffer.fPixelSize = 4; buffer.fData = linearRow.data(); image->Get(buffer);
-            for (int x = 0; x < width; ++x) {
-                for (int c = 0; c < 3; ++c) {
-                    float value = 0.0f;
-                    for (int k = 0; k < 3; ++k)
-                        value = std::fma(linearRow[size_t(x) * 3 + k], matrix[c][k], value);
+            const int rows = std::min(chunkRows, height - top);
+            const auto processBand = [&](int begin, int end) {
+                for (int i = begin; i < end; ++i) {
+                    const int y = top + i;
+                    dng_pixel_buffer buffer;
+                    buffer.fArea = dng_rect(bounds.t + y, bounds.l, bounds.t + y + 1, bounds.r);
+                    buffer.fPlane = 0; buffer.fPlanes = 3; buffer.fRowStep = width * 3;
+                    buffer.fColStep = 3; buffer.fPlaneStep = 1; buffer.fPixelType = ttFloat;
+                    buffer.fPixelSize = 4;
+                    buffer.fData = linearChunk.data() + size_t(i) * width * 3;
+                    image->Get(buffer);
+                    const float *src = linearChunk.data() + size_t(i) * width * 3;
+                    uint16_t *dst = rowChunk.data() + size_t(i) * width * 3;
                     // Quantize only after the working-space matrix and baseline
                     // exposure; an early Q15 clamp destroys negative-EV headroom.
-                    // q15() expects the Q15 scale (0..32767), so rescale here.
-                    row[size_t(x) * 3 + c] = q15(value * baselineScale * 32767.0f);
+                    prorawTransformRow(src, dst, width, matrix, baselineScale);
                 }
-            }
+            };
+            if (parallelWrite) cxo_parallel::forRows(rows, processBand);
+            else processBand(0, rows);
             // All Android ABIs supported by this project are little endian.
-            if (std::fwrite(row.data(), sizeof(uint16_t), row.size(), file.get()) != row.size())
+            const size_t count = size_t(rows) * width * 3;
+            if (std::fwrite(rowChunk.data(), sizeof(uint16_t), count, file.get()) != count)
                 throw std::runtime_error("Cannot write Apple ProRAW RGB16 cache");
         }
         if (std::fflush(file.get()) || std::ferror(file.get()))
             throw std::runtime_error("Cannot flush Apple ProRAW RGB16 cache");
         FILE *finished = file.release();
         if (std::fclose(finished)) throw std::runtime_error("Cannot close Apple ProRAW RGB16 cache");
+        const auto perfWritten = std::chrono::steady_clock::now();
         cancellation.Sniff();
         std::ostringstream dngMetadata;
         dngMetadata << std::setprecision(17)
@@ -377,11 +511,24 @@ Java_dev_cxo_filmpack_app_NativeRawBridge_decodeAppleProRaw(
             dngMetadata << point.h << ',' << point.v;
         }
         dngMetadata << "],\"dngProfileName\":\"" << json(profile.Name().Get()) << "\"";
+        // perf breakdown: stage = LibRaw probe + DNG info/Stage1/2/3 full-frame build;
+        // write = per-pixel matrix + Q15 + fwrite of the RGB16 cache. A layered
+        // decoder can only remove `write`; `stage` is unavoidable for LinearRaw.
+        const auto ms = [](std::chrono::steady_clock::time_point a,
+                           std::chrono::steady_clock::time_point b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        char perf[220];
+        std::snprintf(perf, sizeof(perf),
+            ",\"perfStageMs\":%.1f,\"perfWriteMs\":%.1f,\"perfTotalMs\":%.1f,\"perfHostThreads\":%u",
+            ms(perfStart, perfStage), ms(perfStage, perfWritten), ms(perfStart, perfWritten),
+            static_cast<unsigned>(host.PerformAreaTaskThreads()));
         const std::string metadata = "{\"width\":" + std::to_string(width) +
             ",\"height\":" + std::to_string(height) + ",\"orientation\":" +
             std::to_string(negative->Orientation().GetTIFF()) +
             ",\"rawBps\":16,\"colorDomain\":\"prophoto_linear_q15\",\"make\":\"Apple\",\"model\":\"" +
-            json(model.c_str()) + "\",\"renderer\":\"Adobe DNG SDK 1.7.1\",\"embeddedProfile\":true" + dngMetadata.str() + "}";
+            json(model.c_str()) + "\",\"renderer\":\"Adobe DNG SDK 1.7.1\",\"embeddedProfile\":true" +
+            perf + dngMetadata.str() + "}";
         jstring result = env->NewStringUTF(metadata.c_str());
         if (!result) throw std::runtime_error("Cannot create Apple ProRAW metadata");
         return result;
@@ -679,20 +826,64 @@ Java_dev_cxo_filmpack_app_NativeRawBridge_decodeIndigoDng(
         using File = std::unique_ptr<FILE, int(*)(FILE *)>;
         File file(std::fopen(out.c_str(), "wb"), std::fclose);
         if (!file) throw std::runtime_error("Cannot create Indigo DNG RGB16 cache");
-        std::vector<uint16_t> out(size_t(width) * 3);         // interleaved RGB16LE
+        // P10-3: the row pipeline is independent per row (RenderRow reads the
+        // immutable Stage3 image and owns its scratch), and only the Q15
+        // conversion + fwrite order must stay serial. Rows are rendered in
+        // bounded chunks on cxo_parallel workers and the owner thread writes
+        // each chunk in order with the same std::nearbyint rounding as the
+        // serial loop, so the RGB16 cache is byte-identical. Cancellation is
+        // sniffed per chunk on the JNI thread (workers must not touch JNI);
+        // rows >= 64 make forRows spawn its workers, so the chunk floor is
+        // the same 64 rows.
+        const cxo_indigo::RowTables tables = cxo_indigo::PrepareRowTables(ctx);
         auto q15 = [](float value) -> uint16_t {
             return static_cast<uint16_t>(std::nearbyint(std::clamp(value, 0.0f, 32767.0f)));
         };
-        cxo_indigo::RenderRows(ctx,
-            [&cancellation] { cancellation.Sniff(); },
-            [&](const float *planar) {
-                for (int x = 0; x < width; ++x)
-                    for (int c = 0; c < 3; ++c)
-                        out[size_t(x) * 3 + c] = q15(planar[size_t(c) * width + x] * 32767.0f);
+        const int chunkRows = 64;
+        const bool parallelWrite = prorawParallelWriteEnabled();
+        std::vector<std::vector<uint16_t>> chunkOut(size_t(chunkRows),
+                                                    std::vector<uint16_t>(size_t(width) * 3));
+        if (parallelWrite) {
+            // Rows of a chunk are rendered in parallel; each worker band owns
+            // one scratch (RowScratch) and writes only its own disjoint rows of
+            // chunkOut, so no worker shares mutable state with another.
+            for (int top = 0; top < height; top += chunkRows) {
+                cancellation.Sniff();
+                const int rows = std::min(chunkRows, height - top);
+                cxo_parallel::forRows(rows, [&](int begin, int end) {
+                    cxo_indigo::RowScratch s;
+                    cxo_indigo::PrepareRowScratch(ctx, tables, s);
+                    for (int i = begin; i < end; ++i) {
+                        cxo_indigo::RenderRow(ctx, top + i, tables, s);
+                        const float *planar = s.row.data();
+                        uint16_t *dst = chunkOut[size_t(i)].data();
+                        for (int x = 0; x < width; ++x)
+                            for (int c = 0; c < 3; ++c)
+                                dst[size_t(x) * 3 + c] =
+                                    q15(planar[size_t(c) * width + x] * 32767.0f);
+                    }
+                });
                 // All Android ABIs supported by this project are little endian.
-                if (std::fwrite(out.data(), sizeof(uint16_t), out.size(), file.get()) != out.size())
-                    throw std::runtime_error("Cannot write Indigo DNG RGB16 cache");
-            });
+                for (int i = 0; i < rows; ++i) {
+                    const std::vector<uint16_t> &row = chunkOut[size_t(i)];
+                    if (std::fwrite(row.data(), sizeof(uint16_t), row.size(), file.get()) != row.size())
+                        throw std::runtime_error("Cannot write Indigo DNG RGB16 cache");
+                }
+            }
+        } else {
+            // Differential switch (debug.cxo.prorawwrite=0): the original
+            // serial RenderRows loop, byte-identical to the parallel writer.
+            std::vector<uint16_t> out(size_t(width) * 3);
+            cxo_indigo::RenderRows(ctx,
+                [&cancellation] { cancellation.Sniff(); },
+                [&](const float *planar) {
+                    for (int x = 0; x < width; ++x)
+                        for (int c = 0; c < 3; ++c)
+                            out[size_t(x) * 3 + c] = q15(planar[size_t(c) * width + x] * 32767.0f);
+                    if (std::fwrite(out.data(), sizeof(uint16_t), out.size(), file.get()) != out.size())
+                        throw std::runtime_error("Cannot write Indigo DNG RGB16 cache");
+                });
+        }
         if (std::fflush(file.get()) || std::ferror(file.get()))
             throw std::runtime_error("Cannot flush Indigo DNG RGB16 cache");
         FILE *finished = file.release();

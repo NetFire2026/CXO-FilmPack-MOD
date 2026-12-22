@@ -97,7 +97,10 @@ class EditorWorkbenchTest : ForegroundEditorTest() {
                 val location=IntArray(2)
                 instrumentation.runOnMainSync {photo.getLocationOnScreen(location)}
                 val pixel=screen.getPixel(location[0]+2,location[1]+2)
-                for(shift in intArrayOf(0,8,16))assertTrue("Focus overlay tinted photo canvas",kotlin.math.abs(((pixel ushr shift) and 255)-((dev.cxo.filmpack.app.ui.EditorPalette.background ushr shift) and 255))<=2)
+                // The canvas surround around the photograph is a neutral dark
+                // (photoBackground); the warm umber background belongs to chrome.
+                val surround=dev.cxo.filmpack.app.ui.EditorPalette.photoBackground
+                for(shift in intArrayOf(0,8,16))assertTrue("Focus overlay tinted photo canvas pixel=${Integer.toHexString(pixel)} expect=${Integer.toHexString(surround)}",kotlin.math.abs(((pixel ushr shift) and 255)-((surround ushr shift) and 255))<=2)
             } finally {screen.recycle()}
             screenshot("editor-portrait")
             val downTime=SystemClock.uptimeMillis()

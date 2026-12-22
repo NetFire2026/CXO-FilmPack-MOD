@@ -195,7 +195,11 @@ fun main(args: Array<String>) {
     reject { RawRgbGridBaker.bake(sample.parameters.copy(preMatrix = FloatArray(1))) }
     reject { RawRgbFilmRenderer(FloatArray(1)) }
     reject { RawRgbFilmRenderer(sample.nativeGrid.copyOf().also { it[3] = 1f }) }
-    reject { RawRgbFilmRenderer(sample.nativeGrid).renderQ15(shortArrayOf(-1, 0, 0), ShortArray(3)) }
+    // Nonnegative Q15 is the producer's (RawSensorToWorking) invariant, no
+    // longer asserted per call; see RawRgbFilmRenderer.renderQ15 and the
+    // matching change in RawHsvFilmRenderer/RawSensorToWorking. Shape and
+    // intensity still reject.
+    reject { RawRgbFilmRenderer(sample.nativeGrid).renderQ15(shortArrayOf(-1, 0, 0), ShortArray(3), 201) }
     reject { RawRgbFilmRenderer(sample.nativeGrid).renderQ15(ShortArray(2), ShortArray(2)) }
     reject { RawRgbFilmRenderer(sample.nativeGrid).renderQ15(ShortArray(3), ShortArray(6)) }
     RawRgbFilmRenderer(sample.nativeGrid).renderQ15(ShortArray(0), ShortArray(0))

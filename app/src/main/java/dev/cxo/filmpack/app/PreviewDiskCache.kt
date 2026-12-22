@@ -4,7 +4,9 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ColorSpace
+import android.graphics.ImageDecoder
 import android.net.Uri
+import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import org.json.JSONObject
@@ -25,11 +27,11 @@ import kotlin.math.abs
  * pure function of (file bytes, decode bounds), so it can be reused; only the
  * film look must be recomputed, because it depends on live settings.
  *
- * Lossless on purpose. The base feeds a colour-critical transform, so a lossy
- * cache would shift every rendered result. PNG keeps pixels bit-exact. Android's
- * PNG encoder does not persist the colour space or the density, so both travel
- * in a sidecar and are restored on load — otherwise a wide-gamut or
- * density-scaled base would come back subtly different.
+ * L10: the current producer writes JPEG-95 (display-only base, ~10x faster to
+ * encode and a fifth of the PNG size); old PNG-100 entries stay readable via
+ * the legacy `.png` path in [read]. The colour space and density do not
+ * survive the encode, so both travel in a sidecar and are restored on load,
+ * otherwise a wide-gamut or density-scaled base would come back shifted.
  *
  * Writes happen on a separate thread against a copy, so a cache miss costs a
  * memcpy rather than an encode on the open path.
@@ -158,13 +160,14 @@ internal class PreviewDiskCache(context: Context) {
         val sidecar = File(root, "$key.json")
         if (!sidecar.isFile) return null
         var held: Bitmap? = null
-        return try {
+        var damaged = false
+        val decoded = try {
             val meta = JSONObject(sidecar.readText())
-            val options = BitmapFactory.Options().apply {
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-                resolveColorSpace(meta.optString("cs"))?.let { inPreferredColorSpace = it }
-            }
-            val loaded = BitmapFactory.decodeFile(image.path, options) ?: return null
+            // C-1: ImageDecoder rejects a truncated JPEG; BitmapFactory (the
+            // API < 28 path) can return a partial bitmap instead. A failed
+            // decode lands in the catch below, which drops the damaged pair.
+            val loaded = decodeEntry(image, meta.optString("cs"))
+                ?: throw IOException("preview cache entry cannot be decoded")
             held = loaded
             if (loaded.width != meta.getInt("w") || loaded.height != meta.getInt("h")) {
                 loaded.recycle(); held = null; return null
@@ -185,8 +188,40 @@ internal class PreviewDiskCache(context: Context) {
             // A truncated or stale entry must degrade to a decode, never to a crash.
             Log.w(TAG, "previewCache=read-failed ${failure.message}")
             held?.recycle()
+            damaged = true
             null
         }
+        if (damaged) {
+            // L10: a bad entry would otherwise be retried and fail on every open;
+            // remove it so the next load rewrites a good one. Keep the sidecar
+            // if the image itself failed while the pair might be salvageable;
+            // both halves came from the same write, so drop the pair.
+            runCatching { image.delete() }
+            runCatching { sidecar.delete() }
+        }
+        return decoded
+    }
+
+    /** A complete decode of one cache entry, or null when the file cannot be
+     * decoded in full. API 28+ uses ImageDecoder, which fails a truncated JPEG
+     * instead of returning the partial top rows BitmapFactory would accept as
+     * a cache hit; older releases keep BitmapFactory. */
+    private fun decodeEntry(image: File, colorLabel: String): Bitmap? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val source = ImageDecoder.createSource(image)
+            return ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                // Only override the space when the sidecar names one, matching
+                // the BitmapFactory path's inPreferredColorSpace semantics.
+                resolveColorSpace(colorLabel)?.let { decoder.setTargetColorSpace(it) }
+                decoder.isMutableRequired = false
+            }
+        }
+        val options = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            resolveColorSpace(colorLabel)?.let { inPreferredColorSpace = it }
+        }
+        return BitmapFactory.decodeFile(image.path, options)
     }
 
     /** Returns bytes written, or -1 when the entry could not be stored. */

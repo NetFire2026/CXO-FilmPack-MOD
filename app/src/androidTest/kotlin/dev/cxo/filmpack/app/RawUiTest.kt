@@ -20,7 +20,8 @@ class RawUiTest : InstrumentationTestCase() {
     fun testPortraitFileAndOctetStreamContentRenderAndCompare() {
         val monitor=instrumentation.addMonitor(MainActivity::class.java.name,null,false)
         instrumentation.uiAutomation.executeShellCommand(
-            "am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n dev.cxo.filmpack.app/.MainActivity"
+            "am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER " +
+                "-n ${instrumentation.targetContext.packageName}/${MainActivity::class.java.name}"
         ).close()
         val screen=monitor.waitForActivityWithTimeout(30_000) as? MainActivity
             ?: throw AssertionError("MainActivity did not start within 30 seconds")

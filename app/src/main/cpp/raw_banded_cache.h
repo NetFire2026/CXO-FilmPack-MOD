@@ -45,8 +45,11 @@ struct CacheFile {
     explicit CacheFile(const char *path, size_t size) {
         fd = ::open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
         if (fd < 0) throw std::runtime_error("Cannot create RAW cache");
-        if (ftruncate(fd, static_cast<off_t>(size)))
+        if (ftruncate(fd, static_cast<off_t>(size))) {
+            close(fd);
+            fd = -1;
             throw std::runtime_error("Not enough RAW cache space");
+        }
     }
     ~CacheFile() { if (fd >= 0) close(fd); }
     CacheFile(const CacheFile &) = delete;

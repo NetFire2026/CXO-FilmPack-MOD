@@ -8,12 +8,35 @@ Java_dev_cxo_filmpack_app_NativeJpegBridge_isAArch64(JNIEnv*, jobject) { return 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_dev_cxo_filmpack_app_NativeRgbFilmBridge_isAArch64(JNIEnv*, jobject) { return JNI_FALSE; }
 extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_cxo_filmpack_app_NativeRgbFilmBridge_validate(JNIEnv*, jobject, jobject, jint) { return JNI_FALSE; }
+extern "C" JNIEXPORT jboolean JNICALL
 Java_dev_cxo_filmpack_app_NativeArgbPacker_isAArch64(JNIEnv*, jobject) { return JNI_FALSE; }
 extern "C" JNIEXPORT jboolean JNICALL
 Java_dev_cxo_filmpack_core_RawHsvFilmBridge_isAArch64(JNIEnv*, jobject) { return JNI_FALSE; }
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_cxo_filmpack_core_RawHsvFilmBridge_validate(JNIEnv*, jobject, jobject, jboolean) { return JNI_FALSE; }
 extern "C" JNIEXPORT void JNICALL
 Java_dev_cxo_filmpack_core_RawHsvFilmBridge_render(
     JNIEnv*, jobject, jobject, jshortArray, jshortArray, jint, jboolean, jboolean) { }
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_cxo_filmpack_core_RawRgbFilmBridge_isAArch64(JNIEnv*, jobject) { return JNI_FALSE; }
+extern "C" JNIEXPORT void JNICALL
+Java_dev_cxo_filmpack_core_RawRgbFilmBridge_render(
+    JNIEnv*, jobject, jobject, jshortArray, jshortArray, jint, jboolean) { }
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_cxo_filmpack_core_NativeGrain8Bridge_isAArch64(JNIEnv*, jobject) { return JNI_FALSE; }
+extern "C" JNIEXPORT void JNICALL
+Java_dev_cxo_filmpack_core_NativeGrain8Bridge_renderQ15(
+    JNIEnv*, jobject, jobject, jshortArray, jshortArray, jint, jint, jint, jint) { }
+extern "C" JNIEXPORT void JNICALL
+Java_dev_cxo_filmpack_core_NativeGrain8Bridge_renderNormalized(
+    JNIEnv*, jobject, jobject, jfloatArray, jfloatArray, jint, jint, jint, jint) { }
+extern "C" JNIEXPORT void JNICALL
+Java_dev_cxo_filmpack_core_NativeGrain8Bridge_renderSourceLayoutQ15(
+    JNIEnv*, jobject, jobject, jshortArray, jshortArray, jint, jint, jint, jint, jint, jint, jint) { }
+extern "C" JNIEXPORT void JNICALL
+Java_dev_cxo_filmpack_core_NativeGrain8Bridge_renderSourceLayoutNormalized(
+    JNIEnv*, jobject, jobject, jfloatArray, jfloatArray, jint, jint, jint, jint, jint, jint, jint) { }
 extern "C" JNIEXPORT jboolean JNICALL
 Java_dev_cxo_filmpack_core_NativeOutputCmmBridge_isAArch64(JNIEnv*, jobject) { return JNI_FALSE; }
 extern "C" JNIEXPORT void JNICALL
@@ -56,3 +79,14 @@ Java_dev_cxo_filmpack_app_NativeJpegBridge_finish(
 extern "C" JNIEXPORT void JNICALL
 Java_dev_cxo_filmpack_app_NativeJpegBridge_free(
     JNIEnv*, jobject, jlong) { }
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_cxo_filmpack_core_NativePostBridge_isAArch64(JNIEnv*, jobject) { return JNI_FALSE; }
+extern "C" JNIEXPORT void JNICALL
+Java_dev_cxo_filmpack_core_NativePostBridge_applyRgb16(
+    JNIEnv*, jobject, jshortArray, jfloatArray) { }
+extern "C" JNIEXPORT void JNICALL
+Java_dev_cxo_filmpack_core_NativePostBridge_applyLinearQ15(
+    JNIEnv*, jobject, jshortArray, jfloatArray, jfloatArray) { }
+extern "C" JNIEXPORT void JNICALL
+Java_dev_cxo_filmpack_core_NativePostBridge_applyGains(
+    JNIEnv*, jobject, jshortArray, jshortArray, jshortArray, jshortArray, jshortArray) { }

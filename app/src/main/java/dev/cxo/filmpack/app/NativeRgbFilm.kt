@@ -39,8 +39,12 @@ class NativeRgbFilm private constructor(
             val bytes = ByteBuffer.allocateDirect(packed.size * Float.SIZE_BYTES)
                 .order(ByteOrder.nativeOrder())
             bytes.asFloatBuffer().put(packed)
+            val tables = bytes.asReadOnlyBuffer().order(ByteOrder.nativeOrder())
+            // MP9: scan the packed table once here (native, finite entries only)
+            // so the per-call render entry no longer rescans 154k-252k floats.
+            NativeRgbFilmBridge.validate(tables, lut.postCurveChannels)
             return NativeRgbFilm(
-                bytes.asReadOnlyBuffer().order(ByteOrder.nativeOrder()),
+                tables,
                 lut.jpegToneMode,
                 lut.runtimeBw,
                 lut.postCurveChannels,
@@ -60,6 +64,7 @@ private object NativeRgbFilmBridge {
     }
 
     private external fun isAArch64(): Boolean
+    external fun validate(tables: ByteBuffer, postChannels: Int)
     external fun render(
         tables: ByteBuffer, source: FloatArray, destination: FloatArray,
         strength: Float, toneMode: Int, runtimeBw: Boolean, postChannels: Int,

@@ -15,6 +15,10 @@ import java.util.concurrent.atomic.AtomicReference
 internal object NativeJpegWriter {
     private const val STRIP_ROWS = 8
     private const val MAX_RING_BYTES = 4L * 1024 * 1024
+    /** Upper bound on waiting for the encoder thread to finish after the last
+     *  strip (M15). A healthy encoder drains within milliseconds; this only
+     *  trips when the output stream stalls. */
+    private const val ENCODER_JOIN_TIMEOUT_MS = 15_000L
 
     private class Strip(val buffer: IntArray?, val count: Int)
     private val EOF = Strip(null, -1)
@@ -135,12 +139,22 @@ internal object NativeJpegWriter {
         } finally {
             ready.offer(EOF)
             var interrupted = false
+            val deadline = System.nanoTime() + ENCODER_JOIN_TIMEOUT_MS * 1_000_000L
             while (encoder.isAlive) {
+                val remainingNanos = deadline - System.nanoTime()
+                if (remainingNanos <= 0L) break
                 try {
-                    encoder.join()
+                    encoder.join(maxOf(1L, remainingNanos / 1_000_000L))
                 } catch (_: InterruptedException) {
                     interrupted = true
                 }
+            }
+            if (encoder.isAlive) {
+                // M15: a stalled output stream must not hang the caller (the
+                // export UI stays on "正在取消…" forever). Abandon the wait and
+                // surface the stall as an I/O failure so the output is deleted.
+                DiagTrace.log("CXOPerf", "JPEG_ENCODER_JOIN_TIMEOUT width=$width height=$height")
+                error.compareAndSet(null, java.io.IOException("JPEG 编码线程未在限定时间内结束"))
             }
             if (interrupted) Thread.currentThread().interrupt()
         }

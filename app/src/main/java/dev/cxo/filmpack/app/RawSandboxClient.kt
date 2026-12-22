@@ -8,6 +8,7 @@ import android.os.DeadObjectException
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.RemoteException
+import android.os.SystemClock
 import android.util.Log
 import java.io.File
 import java.io.IOException
@@ -35,10 +36,23 @@ internal class RawSandboxClient private constructor(private val appContext: Cont
     private var connectLatch: CountDownLatch? = null
     private val tokenSeq = AtomicInteger(1)
 
+    /** Why the last [connect] returned false: `disabled`, `bind-failed`,
+     * `bind-timeout`, `bind-cooldown` or `interrupted`. Diagnostics only — the
+     * fallback policy still treats every one of them as "use the in-process
+     * decoder". */
+    @Volatile private var lastUnavailableReason: String = "unknown"
+
+    /** M7: after a bind times out the latch is dropped and a short cooldown
+     * stops every later decode from paying another 1.5 s wait against a
+     * service that is never going to connect (crash loop / ROM restriction).
+     * A late onServiceConnected still clears it, so a slow first bind recovers. */
+    @Volatile private var bindCooldownUntil: Long = 0L
+
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder) {
             synchronized(this@RawSandboxClient) {
                 binder = IRawSandbox.Stub.asInterface(service)
+                bindCooldownUntil = 0L
                 connectLatch?.countDown()
             }
             Log.i("CXOSandbox", "connected")
@@ -62,8 +76,17 @@ internal class RawSandboxClient private constructor(private val appContext: Cont
 
     /** Attempt to bind; returns true if a usable binder is present afterwards. */
     fun connect(timeoutMs: Long = 1500): Boolean {
-        if (!enabled) return false
+        if (!enabled) {
+            lastUnavailableReason = "disabled"
+            return false
+        }
         synchronized(this) { if (binder != null) return true }
+        // M7: inside the cooldown a bind that just timed out is not retried on
+        // every decode; the caller goes straight to the in-process decoder.
+        if (SystemClock.elapsedRealtime() < bindCooldownUntil) {
+            lastUnavailableReason = "bind-cooldown"
+            return false
+        }
         val latch = CountDownLatch(1)
         val intent = Intent(appContext, RawSandboxService::class.java)
         synchronized(this) {
@@ -76,17 +99,47 @@ internal class RawSandboxClient private constructor(private val appContext: Cont
                     Log.w("CXOSandbox", "bindService failed: ${error.message}")
                     false
                 }
-                if (!ok) connectLatch = null
+                if (!ok) {
+                    connectLatch = null
+                    lastUnavailableReason = "bind-failed"
+                }
             }
         }
         // Wait on whichever latch is currently in flight (may be another call's).
-        val active = synchronized(this) { connectLatch } ?: return false
-        return try {
+        val active = synchronized(this) { connectLatch }
+        if (active == null) {
+            lastUnavailableReason = "bind-failed"
+            return false
+        }
+        val awaited = try {
             active.await(timeoutMs, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
-            false
-        }.let { synchronized(this) { binder != null } }
+            lastUnavailableReason = "interrupted"
+            return false
+        }
+        val ready = synchronized(this) { binder != null }
+        if (!ready) {
+            // await() returning false means the bind did not complete in time.
+            // M7: drop the latch and cool down so the next decodes do not each
+            // wait another full timeout. A late onServiceConnected still works
+            // (it sets binder and clears the cooldown); the next connect then
+            // returns true immediately.
+            if (!awaited) {
+                lastUnavailableReason = "bind-timeout"
+                synchronized(this) {
+                    if (binder == null) {
+                        connectLatch = null
+                        // Drop the pending bind too, so the retry after the
+                        // cooldown starts from a clean ref count (a second
+                        // bindService without an unbind would leak a binding).
+                        try { appContext.unbindService(connection) } catch (_: Throwable) { }
+                    }
+                }
+                bindCooldownUntil = SystemClock.elapsedRealtime() + BIND_COOLDOWN_MS
+            }
+        }
+        return ready
     }
 
     /** Force a clean unbind (used by tests and on store close). */
@@ -107,7 +160,7 @@ internal class RawSandboxClient private constructor(private val appContext: Cont
      * [SandboxUnavailable] signals the caller to use the in-process fallback.
      */
     fun decode(mode: Int, input: File, output: File, cancelled: () -> Boolean): String? {
-        if (!connect()) throw SandboxUnavailable("RAW sandbox unavailable")
+        if (!connect()) throw unavailable()
         var lastCrash: Throwable? = null
         // One retry after a service crash: rebind, then run the same decode.
         for (attempt in 0..1) {
@@ -115,13 +168,25 @@ internal class RawSandboxClient private constructor(private val appContext: Cont
             val watcher = CancellationWatcher(token, cancelled)
             watcher.start()
             try {
-                val result = ParcelFileDescriptor.open(input, ParcelFileDescriptor.MODE_READ_ONLY).use { inPfd ->
-                    ParcelFileDescriptor.open(output,
-                        ParcelFileDescriptor.MODE_READ_WRITE or ParcelFileDescriptor.MODE_CREATE or
-                            ParcelFileDescriptor.MODE_TRUNCATE).use { outPfd ->
-                        currentBinder().decode(mode, inPfd, outPfd, token)
+                val result = if (pathTransportEnabled) {
+                    currentBinder().decodePath(mode, input.absolutePath, output.absolutePath, token)
+                } else {
+                    ParcelFileDescriptor.open(input, ParcelFileDescriptor.MODE_READ_ONLY).use { inPfd ->
+                        ParcelFileDescriptor.open(output,
+                            ParcelFileDescriptor.MODE_READ_WRITE or ParcelFileDescriptor.MODE_CREATE or
+                                ParcelFileDescriptor.MODE_TRUNCATE).use { outPfd ->
+                            currentBinder().decode(mode, inPfd, outPfd, token)
+                        }
                     }
                 }
+                // The path transport refused the shared-cache paths (never
+                // expected for the app's own cacheDir): fall back to the
+                // stream-copy transport once instead of failing the decode.
+                if (pathTransportEnabled && result.status == RawSandboxResult.STATUS_REJECTED) {
+                    Log.w("CXOSandbox", "path transport rejected: ${result.metadata}; using PFD")
+                    return decodePfd(mode, input, output, cancelled)
+                }
+                afterWatch(watcher)
                 return unwrap(result, cancelled)
             } catch (crash: DeadObjectException) {
                 lastCrash = crash
@@ -132,6 +197,11 @@ internal class RawSandboxClient private constructor(private val appContext: Cont
                 lastCrash = remote
                 disconnect(); connect(1000)
                 if (attempt == 1) throw IOException("RAW sandbox transport failed", remote)
+            } catch (security: SecurityException) {
+                // A path the sandbox process cannot open (never expected for the
+                // shared cache tree): fall back to the PFD transport once.
+                Log.w("CXOSandbox", "path transport refused: ${security.message}; using PFD")
+                return decodePfd(mode, input, output, cancelled)
             } finally {
                 watcher.stop()
             }
@@ -139,12 +209,43 @@ internal class RawSandboxClient private constructor(private val appContext: Cont
         throw IOException("RAW sandbox decode failed", lastCrash)
     }
 
-    fun probeRaw(input: File, cancelled: () -> Boolean): Boolean {
-        if (!connect()) throw SandboxUnavailable("RAW sandbox unavailable")
+    /** Original PFD transport: used when the path transport is disabled or a
+     * path is refused. Streams the input and output through the sandbox's
+     * private cache. */
+    private fun decodePfd(mode: Int, input: File, output: File, cancelled: () -> Boolean): String? {
         val token = tokenSeq.getAndIncrement()
         val watcher = CancellationWatcher(token, cancelled)
         watcher.start()
         try {
+            val result = ParcelFileDescriptor.open(input, ParcelFileDescriptor.MODE_READ_ONLY).use { inPfd ->
+                ParcelFileDescriptor.open(output,
+                    ParcelFileDescriptor.MODE_READ_WRITE or ParcelFileDescriptor.MODE_CREATE or
+                        ParcelFileDescriptor.MODE_TRUNCATE).use { outPfd ->
+                    currentBinder().decode(mode, inPfd, outPfd, token)
+                }
+            }
+            afterWatch(watcher)
+            return unwrap(result, cancelled)
+        } finally { watcher.stop() }
+    }
+
+    /** Path transport is the default; `debug.cxo.sandbox=pfd` restores the
+     * original stream-copy transport for A/B measurement. */
+    internal val pathTransportEnabled: Boolean
+        get() = DebugFlags.text("debug.cxo.sandbox")?.trim()?.lowercase() != "pfd"
+
+    fun probeRaw(input: File, cancelled: () -> Boolean): Boolean {
+        if (!connect()) throw unavailable()
+        val token = tokenSeq.getAndIncrement()
+        val watcher = CancellationWatcher(token, cancelled)
+        watcher.start()
+        try {
+            if (pathTransportEnabled) {
+                val result = currentBinder().probeRawPath(input.absolutePath, token)
+                if (result.status != RawSandboxResult.STATUS_REJECTED)
+                    return unwrap(result, cancelled)?.toBooleanStrictOrNull() ?: false
+                Log.w("CXOSandbox", "probeRawPath rejected: ${result.metadata}; using PFD")
+            }
             return ParcelFileDescriptor.open(input, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
                 unwrap(currentBinder().probeRaw(pfd, token), cancelled)?.toBooleanStrictOrNull() ?: false
             }
@@ -152,11 +253,17 @@ internal class RawSandboxClient private constructor(private val appContext: Cont
     }
 
     fun probeDimensions(input: File, cancelled: () -> Boolean): Long {
-        if (!connect()) throw SandboxUnavailable("RAW sandbox unavailable")
+        if (!connect()) throw unavailable()
         val token = tokenSeq.getAndIncrement()
         val watcher = CancellationWatcher(token, cancelled)
         watcher.start()
         try {
+            if (pathTransportEnabled) {
+                val result = currentBinder().probeDimensionsPath(input.absolutePath, token)
+                if (result.status != RawSandboxResult.STATUS_REJECTED)
+                    return unwrap(result, cancelled)?.toLongOrNull() ?: 0L
+                Log.w("CXOSandbox", "probeDimensionsPath rejected: ${result.metadata}; using PFD")
+            }
             return ParcelFileDescriptor.open(input, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
                 unwrap(currentBinder().probeDimensions(pfd, token), cancelled)?.toLongOrNull() ?: 0L
             }
@@ -164,16 +271,35 @@ internal class RawSandboxClient private constructor(private val appContext: Cont
     }
 
     fun decodeEmbeddedJpeg(input: File, cancelled: () -> Boolean): ByteArray {
-        if (!connect()) throw SandboxUnavailable("RAW sandbox unavailable")
+        if (!connect()) throw unavailable()
         val token = tokenSeq.getAndIncrement()
         val watcher = CancellationWatcher(token, cancelled)
         watcher.start()
+        // L16: the JPEG is transferred through a shared cache file instead of
+        // a Binder ByteArray (the transaction limit is ~1 MB; an embedded
+        // preview can be several MB). The temp lives under the app cache so
+        // the sandbox's sharedPath() accepts it.
+        val out = File(appContext.cacheDir, "raw-sandbox-embedded-${token}.jpg")
         try {
-            return ParcelFileDescriptor.open(input, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                currentBinder().decodeEmbeddedJpeg(pfd, token).jpeg
-                    ?: throw IOException("RAW sandbox returned no embedded JPEG")
+            var result = if (pathTransportEnabled) {
+                currentBinder().decodeEmbeddedJpegPathToFile(input.absolutePath, out.absolutePath, token)
+            } else null
+            if (pathTransportEnabled && result?.status == RawSandboxResult.STATUS_REJECTED) {
+                Log.w("CXOSandbox", "decodeEmbeddedJpegPathToFile rejected: ${result.metadata}; using PFD")
+                result = null
             }
-        } finally { watcher.stop() }
+            if (result == null) {
+                result = ParcelFileDescriptor.open(input, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                    currentBinder().decodeEmbeddedJpegToFile(pfd, out.absolutePath, token)
+                }
+            }
+            unwrap(result, cancelled)
+            if (result.status == RawSandboxResult.STATUS_OK && out.isFile) return out.readBytes()
+            throw IOException("RAW sandbox returned no embedded JPEG")
+        } finally {
+            out.delete()
+            watcher.stop()
+        }
     }
 
     /** Test hook: crash the sandbox process and confirm the main app survives. */
@@ -200,35 +326,122 @@ internal class RawSandboxClient private constructor(private val appContext: Cont
     }
 
     /** Binder calls are synchronous, so cancellation must be pumped from a
-     * separate thread: poll the caller's flag and flip the remote token once. */
+     * separate thread: poll the caller's flag and flip the remote token once.
+     * M6: also treat the caller thread's interrupt as cancellation (the
+     * in-process path checks it too via checkCancelled) and enforce a hard
+     * deadline so a stuck native decode cannot hold a worker forever.
+     * C-7: all watchers share one poller thread (25 ms tick over the active
+     * set) instead of creating a thread per binder call. */
     private inner class CancellationWatcher(private val token: Int, private val cancelled: () -> Boolean) {
         private val sent = AtomicBoolean(false)
-        private val thread = Thread({
-            try {
-                while (!sent.get()) {
-                    if (cancelled()) {
-                        try { currentBinder().cancel(token) } catch (_: Throwable) { }
-                        sent.set(true)
-                        break
-                    }
-                    Thread.sleep(25)
-                }
-            } catch (_: InterruptedException) { }
-        }, "cxo-sandbox-cancel").apply { isDaemon = true }
+        private val caller: Thread = Thread.currentThread()
+        private val deadline = SystemClock.elapsedRealtime() + DECODE_TIMEOUT_MS
+        @Volatile var timedOut: Boolean = false
+            private set
+        @Volatile var callerInterrupted: Boolean = false
+            private set
 
-        fun start() { thread.start() }
+        fun start() { SandboxCancelPump.register(this) }
 
         fun stop() {
             sent.set(true)
-            thread.interrupt()
+            SandboxCancelPump.unregister(this)
+        }
+
+        /** One poll tick from the shared pump; returns true once the watcher is
+         * finished and can be dropped from the active set. */
+        fun poll(): Boolean {
+            if (sent.get()) return true
+            val interrupted = caller.isInterrupted
+            val expired = SystemClock.elapsedRealtime() >= deadline
+            if (!(cancelled() || interrupted || expired)) return false
+            if (!cancelled()) {
+                if (expired) timedOut = true
+                else callerInterrupted = true
+            }
+            try { currentBinder().cancel(token) } catch (_: Throwable) { }
+            sent.set(true)
+            return true
+        }
+    }
+
+    /** C-7: single daemon poller shared by every CancellationWatcher. It starts
+     * on demand, ticks every 25 ms while watchers are registered, and parks
+     * (waiting on the monitor) when the set drains, so an idle process keeps
+     * no polling thread. */
+    private object SandboxCancelPump {
+        private val active = java.util.Collections.newSetFromMap(
+            java.util.concurrent.ConcurrentHashMap<CancellationWatcher, Boolean>())
+        private var thread: Thread? = null
+        private val lock = Any()
+
+        private fun ensureThread() {
+            synchronized(lock) {
+                if (thread != null) return
+                val worker = Runnable {
+                    while (true) {
+                        try {
+                            Thread.sleep(25)
+                        } catch (_: InterruptedException) { }
+                        val snapshot = active.toTypedArray()
+                        if (snapshot.isEmpty()) {
+                            synchronized(lock) {
+                                if (active.isEmpty()) {
+                                    thread = null
+                                    return@Runnable
+                                }
+                            }
+                            continue
+                        }
+                        for (watcher in snapshot) {
+                            val done = try { watcher.poll() } catch (_: Throwable) { true }
+                            if (done) active.remove(watcher)
+                        }
+                    }
+                }
+                thread = Thread(worker, "cxo-sandbox-cancel").apply { isDaemon = true }
+                thread!!.start()
+            }
+        }
+
+        fun register(watcher: CancellationWatcher) {
+            active.add(watcher)
+            ensureThread()
+        }
+
+        fun unregister(watcher: CancellationWatcher) {
+            active.remove(watcher)
+        }
+    }
+
+    /** Turns a watcher's timeout/interrupt outcome into the same exceptions the
+     * in-process path would produce, so callers need no extra branches. */
+    private fun afterWatch(watcher: CancellationWatcher) {
+        if (watcher.callerInterrupted) throw CancellationException("RAW 沙箱解码已取消")
+        if (watcher.timedOut) {
+            Log.w("CXOSandbox", "decode timed out after ${DECODE_TIMEOUT_MS}ms; token cancelled")
+            throw IOException("RAW 沙箱解码超时")
         }
     }
 
     /** Signals the caller to use the in-process decoder; never thrown on a
-     * service crash (those become IOException). */
+     * service crash (those become IOException). [reason] distinguishes a bind
+     * timeout from a disabled service for diagnostics; the fallback policy is
+     * deliberately the same for every reason. */
+    private fun unavailable(): SandboxUnavailable =
+        SandboxUnavailable("RAW sandbox unavailable (${lastUnavailableReason})")
+
     class SandboxUnavailable(message: String) : IOException(message)
 
     companion object {
+        /** M7: how long a timed-out bind is remembered before trying again. */
+        private const val BIND_COOLDOWN_MS = 10_000L
+        /** M6: a single binder decode that outlives this is treated as stuck;
+         * the watcher cancels the remote token and [afterWatch] throws an
+         * IOException("RAW 沙箱解码超时"). Callers only catch SandboxUnavailable
+         * to fall back in-process, so a timeout does NOT fall back: the caller
+         * fails fast instead of hanging the worker or risking the main process. */
+        private const val DECODE_TIMEOUT_MS = 120_000L
         @Volatile
         private var INSTANCE: RawSandboxClient? = null
 

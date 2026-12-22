@@ -33,21 +33,22 @@ class RawNegativeProviderProductTest : InstrumentationTestCase() {
                         for (id in ready) {
                             val film = choices.getValue(id)
                             val isBw = requireNotNull(catalog.film(id)).runtimeBw
-                            var checkedRows = 0
+                            // renderPreview splits rows across parallel chunk
+                            // workers, so the callback order is not row order.
+                            val checkedRows = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
                             val bitmap = pipeline.renderPreview(camera, film, 48, 2304, { false }) { row, width, rowY ->
-                                assertEquals(checkedRows, rowY)
+                                assertTrue("$name/$id duplicate row $rowY", checkedRows.add(rowY))
                                 assertEquals(width * 3, row.size)
                                 assertTrue("$name/$id finite output", row.all { it.isFinite() && it in 0f..1f })
                                 if (isBw) assertTrue("$name/$id gray before CMM", (row.indices step 3).all {
                                     row[it] == row[it + 1] && row[it] == row[it + 2]
                                 })
-                                checkedRows++
                             }
                             try {
                                 val pixels = IntArray(bitmap.width * bitmap.height)
                                 bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
                                 assertTrue("$name/$id image variation", pixels.toSet().size > 8)
-                                assertTrue(checkedRows > 0)
+                                assertEquals("$name/$id every output row", bitmap.height, checkedRows.size)
                             } finally { bitmap.recycle() }
                             Log.i("CXORaw", "static-provider-preview $name ${film.token} BW=$isBw passed")
                         }
@@ -76,18 +77,17 @@ class RawNegativeProviderProductTest : InstrumentationTestCase() {
                             assertTrue("$name/$id must use camera-linear RAW", pipeline.supports(camera, film))
                             val intent = pipeline.colorIntent(camera, film) { false }
                             assertTrue("$name/$id finite estimated intent", intent.isFinite() && intent in 0f..1f)
-                            var checkedRows = 0
+                            val checkedRows = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
                             val preview = pipeline.renderPreview(camera, film, 48, 2304, { false }) { row, width, y ->
-                                assertEquals(checkedRows, y)
+                                assertTrue("$name/$id duplicate row $y", checkedRows.add(y))
                                 assertEquals(width * 3, row.size)
                                 assertTrue("$name/$id finite working output", row.all { it.isFinite() && it in 0f..1f })
-                                checkedRows++
                             }
                             try {
                                 val pixels = IntArray(preview.width * preview.height)
                                 preview.getPixels(pixels, 0, preview.width, 0, 0, preview.width, preview.height)
                                 assertTrue("$name/$id image variation", pixels.toSet().size > 8)
-                                assertTrue(checkedRows > 0)
+                                assertEquals("$name/$id every output row", preview.height, checkedRows.size)
                             } finally { preview.recycle() }
                             pipeline.renderRows(camera, film, input, normalized, working, first) { false }
                             pipeline.renderRows(camera, film, input, normalized, working, second) { false }

@@ -62,6 +62,42 @@ void throwJava(JNIEnv* env, const char* type, const char* message) {
     }
 }
 
+// C-14: two-level lookup replacing the 8-step binary search over the
+// thresholds (the reference implementation lives in SrgbLinear.encode). The table
+// is strictly increasing (thresholds[k-1] = smallest linear with encoded >= k;
+// consecutive gaps are at least 5092 units in the 2^24 domain), and linear is
+// clamped to the table's domain [0, 2^24]. A 16385-entry directory
+// (index = linear >> 10) gives the first threshold that can exceed the query;
+// at most one threshold lies in a 1024-unit bucket, so the scan takes one or
+// two comparisons. The directory is rebuilt only when the table changes, which
+// for a given resampler is once at creation.
+struct LinearEncoder {
+    static constexpr int kScale = 1 << 24;
+    static constexpr int kShift = 10;
+    static constexpr int kBucketCount = (kScale >> kShift) + 2;
+    const int32_t* thresholds = nullptr;
+    std::vector<int32_t> firstAtOrAbove;  // per bucket: count of thresholds < bucket start
+
+    void build(const int32_t* table) {
+        thresholds = table;
+        firstAtOrAbove.assign(kBucketCount, 0);
+        int32_t count = 0;
+        for (int b = 0; b < kBucketCount; ++b) {
+            const int64_t start = static_cast<int64_t>(b) << kShift;
+            while (count < 255 && static_cast<int64_t>(table[count]) < start) ++count;
+            firstAtOrAbove[static_cast<size_t>(b)] = count;
+        }
+    }
+
+    inline int32_t encode(int64_t linear) const {
+        if (linear < 0) return 0;
+        if (linear >= kScale) return 255;
+        int32_t index = firstAtOrAbove[static_cast<size_t>(linear >> kShift)];
+        while (index < 255 && static_cast<int64_t>(thresholds[index]) <= linear) ++index;
+        return index;
+    }
+};
+
 struct Resampler {
     int32_t width = 0;
     int32_t height = 0;
@@ -79,6 +115,7 @@ struct Resampler {
     // Linear-light tables shared with the Kotlin caller.
     std::vector<int32_t> linear;      // 256: sRGB8 -> linear * 2^24
     std::vector<int32_t> thresholds;  // 255: min linear for encoded >= k+1
+    LinearEncoder encoder;            // C-14 two-level lookup over thresholds
     // Scratch for the current output row.
     std::vector<int64_t> vr;
     std::vector<int64_t> vg;
@@ -110,17 +147,6 @@ inline int64_t finishAverage(int64_t sum, int64_t area, int64_t halfArea, double
     return quota;
 }
 
-inline int32_t encodeLinear(const int32_t* thresholds, int64_t linear) {
-    int32_t low = 0;
-    int32_t high = 255;
-    while (low < high) {
-        const int32_t mid = (low + high) >> 1;
-        if (static_cast<int64_t>(thresholds[mid]) <= linear) low = mid + 1;
-        else high = mid;
-    }
-    return low;
-}
-
 void accumulateRowLinear(const Resampler& s, const jint* row,
     int64_t* vr, int64_t* vg, int64_t* vb, int32_t width, int32_t wy) {
     const int32_t* lut = s.linear.data();
@@ -138,16 +164,16 @@ void horizontalRow(const Resampler& s, int32_t* out) {
     const int64_t* vr = s.vr.data();
     const int64_t* vg = s.vg.data();
     const int64_t* vb = s.vb.data();
-    const int32_t* thresholds = s.thresholds.data();
+    const LinearEncoder& encoder = s.encoder;
     if (width == outWidth) {
         // Identity horizontal map: wx is width for the single source pixel.
         for (int32_t x = 0; x < outWidth; ++x) {
             const int64_t w = width;
-            const int32_t r = encodeLinear(thresholds,
+            const int32_t r = encoder.encode(
                 finishAverage(w * vr[x], s.area, s.halfArea, s.invArea));
-            const int32_t g = encodeLinear(thresholds,
+            const int32_t g = encoder.encode(
                 finishAverage(w * vg[x], s.area, s.halfArea, s.invArea));
-            const int32_t b = encodeLinear(thresholds,
+            const int32_t b = encoder.encode(
                 finishAverage(w * vb[x], s.area, s.halfArea, s.invArea));
             out[x] = static_cast<int32_t>(0xff000000u) |
                 (static_cast<uint32_t>(r) << 16) |
@@ -178,11 +204,11 @@ void horizontalRow(const Resampler& s, int32_t* out) {
                 hb += static_cast<int64_t>(outWidth) * vb[sx];
             }
         }
-        const int32_t r = encodeLinear(thresholds,
+        const int32_t r = encoder.encode(
             finishAverage(hr, s.area, s.halfArea, s.invArea));
-        const int32_t g = encodeLinear(thresholds,
+        const int32_t g = encoder.encode(
             finishAverage(hg, s.area, s.halfArea, s.invArea));
-        const int32_t b = encodeLinear(thresholds,
+        const int32_t b = encoder.encode(
             finishAverage(hb, s.area, s.halfArea, s.invArea));
         out[x] = static_cast<int32_t>(0xff000000u) |
             (static_cast<uint32_t>(r) << 16) |
@@ -262,6 +288,7 @@ bool createState(JNIEnv* env, jint width, jint height, jint outWidth, jint outHe
     }
     env->GetIntArrayRegion(linearLut, 0, 256, state->linear.data());
     env->GetIntArrayRegion(thresholds, 0, 255, state->thresholds.data());
+    if (!env->ExceptionCheck()) state->encoder.build(state->thresholds.data());
     if (env->ExceptionCheck()) {
         delete state;
         env->DeleteGlobalRef(readerGlobal);
@@ -333,7 +360,7 @@ Java_dev_cxo_filmpack_app_NativeAreaResamplerBridge_read(JNIEnv* env, jobject,
     jlong handle, jint top, jint count, jintArray argb) {
     auto* state = reinterpret_cast<Resampler*>(static_cast<intptr_t>(handle));
     if (state == nullptr || argb == nullptr || top < 0 || count < 1 || count > kStripRows ||
-        top + count > state->outHeight) {
+        static_cast<int64_t>(top) + count > static_cast<int64_t>(state->outHeight)) {
         throwJava(env, "java/lang/IllegalArgumentException", "Invalid area resampler batch");
         return;
     }

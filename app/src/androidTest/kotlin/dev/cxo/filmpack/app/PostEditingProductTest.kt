@@ -170,6 +170,11 @@ class PostEditingProductTest : ForegroundEditorTest() {
         PhotoProcessor(context).use {processor ->
             val film=processor.films.first {it.token=="KodakPortra400"}
             val placeholder=Bitmap.createBitmap(160,100,Bitmap.Config.ARGB_8888)
+            // The first render after a cold decode samples the full frame, while
+            // later renders sample the 1280 preview grid whose rows are nearest-
+            // decimated (853 rows: row 8 comes from row 37, not 40). Warm the grid
+            // so the compared renders below take the same path on any cache state.
+            processor.render(placeholder,film,{}, {false},rawUri=uri).recycle()
             val plain=processor.render(placeholder,film,{}, {false},rawUri=uri)
             val edited=processor.render(placeholder,film,{}, {false},rawUri=uri,post=post)
             val legacy=plain.copy(Bitmap.Config.ARGB_8888,true)
@@ -218,7 +223,7 @@ class PostEditingProductTest : ForegroundEditorTest() {
         val source=File(context.cacheDir,"post-IMG_3046.DNG")
         ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand(
             "cat /data/local/tmp/IMG_3046.DNG")).use {input -> source.outputStream().use {input.copyTo(it)}}
-        assertEquals("Stage the actual Apple RAW fixture",57_349_142L,source.length())
+        assertEquals("Stage the actual Apple RAW fixture",74_225_382L,source.length())
         val uri=Uri.fromFile(source)
         val output=File(context.cacheDir,"post-proraw-export.jpg")
         val post=PostEditingSettings(PostProcessSettings(exposureEv=-1f,temperature=12,highlights=-45,saturation=-15),

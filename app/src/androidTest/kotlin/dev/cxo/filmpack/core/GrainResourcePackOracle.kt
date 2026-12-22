@@ -49,7 +49,12 @@ fun verifyGrainResourcePackFailures(pack: File, directory: File): Int {
         val failure = runCatching {
             NativeGrain8Resources.open(file).use { if (readSource) it.readSource(definitions.first().grainEnum) }
         }.exceptionOrNull()
-        check(failure is IllegalArgumentException && failure.message?.contains(message) == true) {
+        // Newer JDKs (API 37) make ZipFile itself refuse entry paths containing
+        // "..", before the pack parser can report its own directory error. That
+        // is still a bounded rejection of the malformed archive.
+        val zipRejectsUnsafePath = failure is java.util.zip.ZipException &&
+            failure.message?.contains("Invalid zip entry path") == true
+        check((failure is IllegalArgumentException && failure.message?.contains(message) == true) || zipRejectsUnsafePath) {
             "Wrong rejection for ${file.name}: $failure"
         }
     }

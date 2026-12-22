@@ -159,7 +159,9 @@ class ExportPipelineTest : InstrumentationTestCase() {
                         assertEquals(camera.displayWidth to camera.displayHeight, result.width to result.height)
                         val pipeline = RawRenderPipeline(context)
                         assertTrue("Actual camera provider must support selected film", pipeline.supports(camera, film))
-                        val apply = pipeline.prepareRows(camera, film, 100) { false }
+                        // export() applies post.development inside the RAW row
+                        // transform; the reference must use the same settings.
+                        val apply = pipeline.prepareRows(camera, film, 100, settings.development) { false }
                         val cmm = FixedWideGamutToSrgb.read(context.assets.open("films/output-cmm/widegamut-to-srgb.lcmsbin").use { it.readBytes() })
                         val input = ShortArray(camera.width * 3)
                         val normalized = ShortArray(input.size); val working = ShortArray(input.size); val encoded = ShortArray(input.size)

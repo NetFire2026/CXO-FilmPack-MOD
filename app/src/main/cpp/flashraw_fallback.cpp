@@ -9,10 +9,12 @@
 
 #include "raw_fallback.h"
 #include "raw_limits.h"
+#include "row_parallel.h"
 
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
@@ -63,15 +65,10 @@ struct Mapping {
     }
 };
 
-std::string jsonSafe(const char *input) {
-    std::string result;
-    while (*input) {
-        const unsigned char c = *input++;
-        if (c == '"' || c == '\\') result += '\\';
-        if (c >= 32) result += static_cast<char>(c);
-    }
-    return result;
-}
+// A-1: escaping/UTF-8 sanitising now lives in json_utf8.h (cxo_json::escape),
+// applied by raw_bridge.cpp when it serialises Metadata into the JSON payload.
+// Keeping the raw strings in Metadata avoids escaping them twice.
+
 
 // FlashRaw's close() is not safe on a handle that never finished a decode: its
 // recycle_datastream() frees a datastream the rejected open already released,
@@ -80,7 +77,8 @@ std::string jsonSafe(const char *input) {
 // probability 1, so a handle whose open was refused is abandoned instead of
 // closed. The leak is one handle per rejected file per process, which is
 // bounded and far cheaper than a crash in the zoom path.
-void abandon(LibRaw *raw) { (void)raw; }
+static std::atomic<uint64_t> gAbandonedHandles{0};
+void abandon(LibRaw *raw) { (void)raw; gAbandonedHandles.fetch_add(1, std::memory_order_relaxed); }
 
 // Past a successful unpack the handle owns the decoded sensor data, and
 // abandoning it would leak that on every retry: a develop error, a cache that
@@ -99,18 +97,32 @@ struct Gate {
     bool cameraWb = true;  // false when the body ships no as-shot WB
 };
 
+// The single source of truth for the frame dimensions exposed by this decode.
+// Used both by fillMeta() and by the developed-size check below, so a change
+// to the crop contract cannot make the cache bounds disagree with the metadata.
+struct ExpectedSize {
+    int width;
+    int height;
+};
+ExpectedSize expectedSize(const Gate &gate) {
+    return {gate.cropWidth > 0 ? gate.cropWidth : gate.width,
+            gate.cropHeight > 0 ? gate.cropHeight : gate.height};
+}
+
 // Bodies without an as-shot WB (e.g. Canon EOS R8 Mark II: cam_mul 0/1/0/0)
-// develop through a fixed warm multiplier, kept identical to raw_bridge.cpp's
-// kNoAsShotWbMul so a switch between decoders never changes the white balance.
-constexpr float kNoAsShotWbMul[4] = {1.616f, 1.0f, 1.402f, 1.0f};
+// develop through a fixed warm multiplier, shared with raw_bridge.cpp via
+// raw_limits.h (C-19) so a switch between decoders never changes the WB.
+using cxo_raw::kNoAsShotWbMul;
 
 // Shared open + unpack stage. Throws Cancelled / std::runtime_error.
 LibRaw *openAndUnpack(const char *in, const Cb &cb, Gate &gate) {
     auto raw = new LibRaw;
+    bool opened = false;
     try {
         raw->imgdata.rawparams.max_raw_memory_mb = cxo_raw::kLibRawMaxMemoryMb;
         raw->set_progress_handler(trampoline, const_cast<Cb *>(&cb));
         check(raw->open_file(in), "RAW metadata");
+        opened = true;
         const auto sizes = raw->imgdata.sizes;
         if (!raw->imgdata.idata.filters)
             throw std::runtime_error("Linear or monochrome DNG is outside the Bayer decoder's support");
@@ -122,10 +134,9 @@ LibRaw *openAndUnpack(const char *in, const Cb &cb, Gate &gate) {
         // abandon() exists for.
         if (uint64_t(sizes.width) * sizes.height > cxo_raw::kCompatMaxPixels)
             throw std::runtime_error("RAW exceeds supported Bayer/64MP range");
-        constexpr int orientationFromFlip[8] = {1, 2, 4, 3, 5, 8, 6, 7};
         gate.width = sizes.width;
         gate.height = sizes.height;
-        gate.orientation = sizes.flip >= 0 && sizes.flip < 8 ? orientationFromFlip[sizes.flip] : 1;
+        gate.orientation = cxo_raw::orientationFromFlip(sizes.flip);
         gate.bits = raw->imgdata.color.raw_bps;
         // The compat develop ignores params.cropbox; apply the same Panasonic
         // inset crop raw_bridge.cpp requests from LibRaw, in the frame domain.
@@ -145,14 +156,19 @@ LibRaw *openAndUnpack(const char *in, const Cb &cb, Gate &gate) {
         gate.cameraWb = cm[0] > 0 && cm[1] > 0 && cm[2] > 0;
         return raw;
     } catch (...) {
-        abandon(raw);
+        // Only an open_file that was refused leaves a released datastream that
+        // libraw_close would free twice; once open succeeded, the handle owns
+        // its buffers (including anything unpack already allocated), so it is
+        // closed to avoid leaking the decoded frame on every retry.
+        if (opened) discard(raw); else abandon(raw);
         throw;
     }
 }
 
 void fillMeta(const LibRaw &raw, const Gate &gate, Metadata &meta) {
-    meta.width = gate.cropWidth > 0 ? gate.cropWidth : gate.width;
-    meta.height = gate.cropHeight > 0 ? gate.cropHeight : gate.height;
+    const auto size = expectedSize(gate);
+    meta.width = size.width;
+    meta.height = size.height;
     meta.orientation = gate.orientation;
     meta.bps = gate.bits;
     meta.warnings = raw.imgdata.process_warnings;
@@ -183,6 +199,11 @@ void fillMeta(const LibRaw &raw, const Gate &gate, Metadata &meta) {
             meta.camMul[3] = 1;
         }
     }
+    // Three-colour CFAs leave cam_mul[3] at zero. LibRaw still reports a usable
+    // pre_mul[3] (green for three-colour sensors); mirror that the same way the
+    // compat multipliers() does so the metadata's cameraLinearScale and the
+    // Kotlin 1/min(preMul) contract stay finite and consistent.
+    if (!(meta.camMul[3] > 0.0) && meta.camMul[1] > 0.0) meta.camMul[3] = meta.camMul[1];
     double wbMax = 0.0;
     for (int i = 0; i < 4; ++i) {
         if (meta.camMul[i] > wbMax) wbMax = meta.camMul[i];
@@ -191,17 +212,28 @@ void fillMeta(const LibRaw &raw, const Gate &gate, Metadata &meta) {
         throw std::runtime_error("Invalid camera white-balance scale");
     meta.wbMax = wbMax;
     for (int i = 0; i < 4; ++i) meta.preMul[i] = meta.camMul[i] / wbMax;
-    meta.model = jsonSafe(raw.imgdata.idata.model);
-    meta.make = jsonSafe(raw.imgdata.idata.make);
+    // Raw strings: raw_bridge.cpp escapes them once when it builds the JSON
+    // payload (escaping here too double-escaped quotes and backslashes, and
+    // escaping twice is not the identity for names such as `A\"B`).
+    // Both are fixed-size char arrays inside LibRaw (always non-null and
+    // NUL-terminated), so assign directly; a pointer test would warn.
+    meta.model = raw.imgdata.idata.model;
+    meta.make = raw.imgdata.idata.make;
 }
 
 // Copy the developed frame into `dst` (rows of dstWidth*3 samples), applying the
 // inset crop. `frame` holds full-width rows of 3-channel RGB16.
 void copyFrame(uint16_t *dst, const std::vector<uint16_t> &frame, int frameWidth, const Gate &gate) {
-    const int w = gate.cropWidth > 0 ? gate.cropWidth : gate.width;
-    const int h = gate.cropHeight > 0 ? gate.cropHeight : gate.height;
+    const auto size = expectedSize(gate);
+    const int w = size.width;
+    const int h = size.height;
     const int srcX = gate.cropWidth > 0 ? gate.cropLeft : 0;
     const int srcY = gate.cropHeight > 0 ? gate.cropTop : 0;
+    // Make the implicit source-layout contract explicit: a short frame must
+    // fail here rather than read past the end of the develop buffer.
+    if (frameWidth <= 0 || w <= 0 || h <= 0 || srcX < 0 || srcY < 0 ||
+        (size_t(srcY + h) * frameWidth + srcX) * 3 > frame.size())
+        throw std::runtime_error("RAW developed frame smaller than the admission gate");
     for (int y = 0; y < h; ++y) {
         const auto *src = frame.data() + (size_t(srcY + y) * frameWidth + srcX) * 3;
         std::memcpy(dst + size_t(y) * w * 3, src, size_t(w) * 6);
@@ -235,6 +267,10 @@ void configure(LibRaw &raw, const Gate &gate) {
 
 }  // namespace
 
+// L18: external-linkage diagnostic kept out of the anonymous namespace so the
+// declaration in raw_fallback.h resolves to this definition.
+uint64_t abandonedHandleCount() { return gAbandonedHandles.load(std::memory_order_relaxed); }
+
 Outcome decodeSrgb(const char *in, const char *out, int (*progress)(void *), void *progressData, Metadata &meta) {
     Cb cb{progress, progressData};
     Gate gate;
@@ -248,18 +284,42 @@ Outcome decodeSrgb(const char *in, const char *out, int (*progress)(void *), voi
         raw->get_mem_image_format(&w, &h, &colors, &bps);
         if (w <= 0 || h <= 0 || colors != 3 || bps != 16 || uint64_t(w) * h > cxo_raw::kCompatMaxPixels)
             throw std::runtime_error("Unsupported developed RAW format");
-        std::vector<uint16_t> frame(size_t(w) * h * 3);
-        check(raw->copy_mem_image(frame.data(), w * 6, 0), "RAW RGB conversion");
+        // copyFrame indexes the develop result with the gate's crop coordinates
+        // in the *frame* domain (gate.width x gate.height); the inset crop is
+        // applied afterwards by copyFrame. A decoder that returns a different
+        // frame grid must be rejected here instead of reading out of bounds.
+        if (w != gate.width || h != gate.height)
+            throw std::runtime_error("Developed RAW frame disagrees with admission gate");
         fillMeta(*raw, gate, meta);
         const size_t dstW = size_t(meta.width), dstH = size_t(meta.height);
         Mapping cache(out, dstW * dstH * 6);
-        copyFrame(static_cast<uint16_t *>(cache.data), frame, w, gate);
+        auto *pixels = static_cast<uint16_t *>(cache.data);
+        if (gate.cropWidth == 0 && size_t(w) == dstW && size_t(h) == dstH) {
+            // B-3: without an inset crop the developed frame IS the cache
+            // layout, so copy_mem_image writes the mapping directly and the
+            // whole-frame heap vector (384 MB at 64 MP) is never allocated.
+            check(raw->copy_mem_image(pixels, w * 6, 0), "RAW RGB conversion");
+        } else {
+            std::vector<uint16_t> frame(size_t(w) * h * 3);
+            check(raw->copy_mem_image(frame.data(), w * 6, 0), "RAW RGB conversion");
+            copyFrame(pixels, frame, w, gate);
+        }
         // Normalize the green-based WB scale to the LibRaw sRGB bridge brightness:
         // compat = LibRaw * max(cam_mul) uniformly (COMPARISON.md).
-        auto *pixels = static_cast<uint16_t *>(cache.data);
         const double inv = 1.0 / meta.wbMax;
-        for (size_t i = 0; i < dstW * dstH * 3; ++i)
-            pixels[i] = static_cast<uint16_t>(std::lround(pixels[i] * inv));
+        // L15: wbMax < 1 makes inv > 1, so the scaled value can exceed 65535.
+        // Clamp to the uint16 carrier instead of letting the conversion wrap.
+        // Each sample is an independent element-wise function of its input, so
+        // row-band parallelism is bit-identical to the serial loop.
+        cxo_parallel::forRows(static_cast<int>(dstH), [&](int begin, int end) {
+            for (int y = begin; y < end; ++y) {
+                auto *row = pixels + size_t(y) * dstW * 3;
+                for (size_t x = 0; x < dstW * 3; ++x) {
+                    const long value = std::lround(row[x] * inv);
+                    row[x] = static_cast<uint16_t>(value < 0 ? 0 : (value > 65535 ? 65535 : value));
+                }
+            }
+        });
         delete raw;
         return Outcome::Decoded;
     } catch (const Cancelled &) {
@@ -294,12 +354,25 @@ Outcome decodeCamera(const char *in, const char *out, int (*progress)(void *), v
         raw->get_mem_image_format(&w, &h, &colors, &bps);
         if (w <= 0 || h <= 0 || colors != 3 || bps != 16 || uint64_t(w) * h > cxo_raw::kCompatMaxPixels)
             throw std::runtime_error("Unsupported developed RAW format");
-        std::vector<uint16_t> frame(size_t(w) * h * 3);
-        check(raw->copy_mem_image(frame.data(), w * 6, 0), "RAW camera RGB conversion");
+        // copyFrame indexes the develop result with the gate's crop coordinates
+        // in the *frame* domain (gate.width x gate.height); the inset crop is
+        // applied afterwards by copyFrame. A decoder that returns a different
+        // frame grid must be rejected here instead of reading out of bounds.
+        if (w != gate.width || h != gate.height)
+            throw std::runtime_error("Developed RAW frame disagrees with admission gate");
         fillMeta(*raw, gate, meta);
         const size_t dstW = size_t(meta.width), dstH = size_t(meta.height);
         Mapping cache(out, dstW * dstH * 6);
-        copyFrame(static_cast<uint16_t *>(cache.data), frame, w, gate);
+        auto *pixels = static_cast<uint16_t *>(cache.data);
+        if (gate.cropWidth == 0 && size_t(w) == dstW && size_t(h) == dstH) {
+            // B-3: no inset crop, write the developed frame straight into the
+            // mapping instead of staging it in a full-frame heap vector.
+            check(raw->copy_mem_image(pixels, w * 6, 0), "RAW camera RGB conversion");
+        } else {
+            std::vector<uint16_t> frame(size_t(w) * h * 3);
+            check(raw->copy_mem_image(frame.data(), w * 6, 0), "RAW camera RGB conversion");
+            copyFrame(pixels, frame, w, gate);
+        }
         delete raw;
         return Outcome::Decoded;
     } catch (const Cancelled &) {

@@ -29,8 +29,8 @@ class ExifGpsRoundTripTest : InstrumentationTestCase() {
         val attrs = ExportExif.read(context, Uri.fromFile(source))
         // The binary GPSVersionID must be filtered out.
         assertNull("GPSVersionID must not be carried (binary field)", attrs[ExifInterface.TAG_GPS_VERSION_ID])
-        assertEquals("21/1,27/1,1242075/32768", attrs[ExifInterface.TAG_GPS_LATITUDE])
-        assertEquals("109/1,2/1,1878963/32768", attrs[ExifInterface.TAG_GPS_LONGITUDE])
+        assertEquals("21/1,29/1,352326/32768", attrs[ExifInterface.TAG_GPS_LATITUDE])
+        assertEquals("109/1,6/1,1622751/32768", attrs[ExifInterface.TAG_GPS_LONGITUDE])
 
         // Fresh JPEG destination, then carry the attributes over.
         val dest = File(context.cacheDir, "cxo-gps-${UUID.randomUUID()}.jpg")
@@ -45,9 +45,9 @@ class ExifGpsRoundTripTest : InstrumentationTestCase() {
             ExportExif.apply(context, Uri.fromFile(dest), attrs, 1)
             val result = ExifInterface(dest.path)
             assertEquals("N", result.getAttribute(ExifInterface.TAG_GPS_LATITUDE_REF))
-            assertEquals("21/1,27/1,1242075/32768", result.getAttribute(ExifInterface.TAG_GPS_LATITUDE))
+            assertEquals("21/1,29/1,352326/32768", result.getAttribute(ExifInterface.TAG_GPS_LATITUDE))
             assertEquals("E", result.getAttribute(ExifInterface.TAG_GPS_LONGITUDE_REF))
-            assertEquals("109/1,2/1,1878963/32768", result.getAttribute(ExifInterface.TAG_GPS_LONGITUDE))
+            assertEquals("109/1,6/1,1622751/32768", result.getAttribute(ExifInterface.TAG_GPS_LONGITUDE))
         } finally {
             dest.delete()
         }

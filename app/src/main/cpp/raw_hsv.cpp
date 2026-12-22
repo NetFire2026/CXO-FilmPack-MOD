@@ -1,6 +1,7 @@
 #include <jni.h>
 
 #include <cfenv>
+#include <cmath>
 #include <cstdint>
 
 #include "raw_hsv_kernel.h"
@@ -33,6 +34,36 @@ Java_dev_cxo_filmpack_core_RawHsvFilmBridge_isAArch64(JNIEnv*, jobject) {
 #else
     return JNI_FALSE;
 #endif
+}
+
+// MP9: validate the packed table snapshot once, when the native RAW HSV object
+// is created, instead of rescanning 88k-154k floats on every render call. The
+// render entry below trusts the private read-only direct buffer built by
+// RawHsvFilmNative.create from already-validated curves.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_cxo_filmpack_core_RawHsvFilmBridge_validate(
+    JNIEnv* env, jobject, jobject tablesBuffer, jboolean channelPost) {
+    if (tablesBuffer == nullptr) {
+        fail(env, "java/lang/IllegalArgumentException", "Expected packed RAW HSV tables");
+        return JNI_FALSE;
+    }
+    const jlong expectedFloats = static_cast<jlong>(cxorawhsv::kGridFloats) +
+        (channelPost == JNI_TRUE ? 3LL : 1LL) * cxorawhsv::kPostSamples;
+    const jlong capacity = env->GetDirectBufferCapacity(tablesBuffer);
+    const void* address = env->GetDirectBufferAddress(tablesBuffer);
+    if (capacity != static_cast<jlong>(expectedFloats * sizeof(float)) || address == nullptr ||
+        reinterpret_cast<uintptr_t>(address) % alignof(float) != 0) {
+        fail(env, "java/lang/IllegalArgumentException", "Expected aligned packed RAW HSV tables");
+        return JNI_FALSE;
+    }
+    const float* packed = static_cast<const float*>(address);
+    for (jlong i = 0; i < expectedFloats; ++i) {
+        if (!std::isfinite(packed[i])) {
+            fail(env, "java/lang/IllegalArgumentException", "Non-finite RAW HSV table entry");
+            return JNI_FALSE;
+        }
+    }
+    return JNI_TRUE;
 }
 
 // tables layout (native-order floats):
@@ -86,14 +117,21 @@ Java_dev_cxo_filmpack_core_RawHsvFilmBridge_render(
         runtimeBw == JNI_TRUE,
     };
     const float strength = static_cast<float>(intensity < 100 ? intensity : 100) / 100.f;
-    jshort* src = env->GetShortArrayElements(source, nullptr);
-    if (src == nullptr) return;
-    jshort* dst = env->GetShortArrayElements(destination, nullptr);
-    if (dst == nullptr) {
-        env->ReleaseShortArrayElements(source, src, JNI_ABORT);
-        return;
+    // MP9: zero-copy critical region; the kernel performs no JNI calls and no
+    // allocation. In-place calls share one region and write the result back.
+    const bool inPlace = env->IsSameObject(source, destination) == JNI_TRUE;
+    void* sourceCritical = env->GetPrimitiveArrayCritical(source, nullptr);
+    if (sourceCritical == nullptr) return;
+    void* destinationCritical = sourceCritical;
+    if (!inPlace) {
+        destinationCritical = env->GetPrimitiveArrayCritical(destination, nullptr);
+        if (destinationCritical == nullptr) {
+            env->ReleasePrimitiveArrayCritical(source, sourceCritical, JNI_ABORT);
+            return;
+        }
     }
-    cxorawhsv::renderQ15(tables, src, dst, static_cast<std::size_t>(size / 3), strength);
-    env->ReleaseShortArrayElements(source, src, JNI_ABORT);
-    env->ReleaseShortArrayElements(destination, dst, 0);
+    cxorawhsv::renderQ15(tables, static_cast<const short*>(sourceCritical),
+        static_cast<short*>(destinationCritical), static_cast<std::size_t>(size / 3), strength);
+    env->ReleasePrimitiveArrayCritical(source, sourceCritical, inPlace ? 0 : JNI_ABORT);
+    if (!inPlace) env->ReleasePrimitiveArrayCritical(destination, destinationCritical, 0);
 }

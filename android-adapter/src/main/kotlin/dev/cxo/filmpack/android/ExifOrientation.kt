@@ -36,7 +36,10 @@ object ExifOrientation {
      * Read EXIF orientation from a JPEG stream without buffering the image.
      * Non-JPEG, truncated, malformed, and orientation-less input returns NORMAL.
      */
-    fun readJpeg(input: InputStream): Int {
+    fun readJpeg(rawInput: InputStream): Int {
+        // L21: callers hand in a descriptor stream that is unbuffered; wrap it so
+        // the header walk does not issue one read() syscall per byte.
+        val input = if (rawInput is java.io.BufferedInputStream) rawInput else rawInput.buffered(4096)
         if (input.read() != 0xff || input.read() != 0xd8) return NORMAL
         while (true) {
             var marker = input.read()
@@ -58,6 +61,94 @@ object ExifOrientation {
                 return NORMAL
             }
         }
+    }
+
+    /**
+     * Read orientation from either a JPEG or a PNG stream (L21). The legacy
+     * API < 28 path uses this instead of [readJpeg] so a PNG carrying an eXIf
+     * chunk keeps its orientation. Anything else returns NORMAL.
+     */
+    fun read(rawInput: InputStream): Int {
+        val input = if (rawInput is java.io.BufferedInputStream) rawInput else rawInput.buffered(4096)
+        if (!input.markSupported()) return readJpeg(input)
+        input.mark(8)
+        val head = ByteArray(8)
+        var read = 0
+        while (read < 8) {
+            val n = input.read(head, read, 8 - read)
+            if (n < 0) break
+            read += n
+        }
+        input.reset()
+        val png = read == 8 && head[0] == 0x89.toByte() && head[1] == 0x50.toByte() &&
+            head[2] == 0x4e.toByte() && head[3] == 0x47.toByte() &&
+            head[4] == 0x0d.toByte() && head[5] == 0x0a.toByte() &&
+            head[6] == 0x1a.toByte() && head[7] == 0x0a.toByte()
+        return if (png) readPng(input) else readJpeg(input)
+    }
+
+    /**
+     * Read EXIF orientation from a PNG stream (L21). PNG stores EXIF in an eXIf
+     * chunk holding a TIFF header (classic or big-endian TIFF layout). On API < 28
+     * the managed decoder does not apply it, so the legacy path must read it
+     * itself instead of assuming orientation 1 for every PNG. Any non-PNG or
+     * malformed chunk stream returns NORMAL.
+     */
+    fun readPng(rawInput: InputStream): Int {
+        val input = if (rawInput is java.io.BufferedInputStream) rawInput else rawInput.buffered(4096)
+        val signature = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
+        for (expected in signature) if (input.read() != (expected.toInt() and 0xff)) return NORMAL
+        while (true) {
+            val length = readU32BigEndian(input) ?: return NORMAL
+            if (length > 64L * 1024 * 1024) return NORMAL
+            val type = ByteArray(4)
+            if (!readFully(input, type)) return NORMAL
+            val name = String(type, Charsets.US_ASCII)
+            if (name == "eXIf") {
+                val payload = ByteArray(length.toInt())
+                if (!readFully(input, payload)) return NORMAL
+                return parseTiff(payload, 0, payload.size) ?: NORMAL
+            }
+            if (!skipFully(input, (length + 4L).toInt())) return NORMAL // data + CRC
+            if (name == "IEND") return NORMAL
+        }
+    }
+
+    /** Parse an EXIF orientation tag from a TIFF payload starting at [start] (zero-based IFD offsets are relative to [start]). */
+    private fun parseTiff(payload: ByteArray, start: Int, end: Int): Int? {
+        if (end - start < 8) return null
+        val littleEndian = when (u16(payload, start, true)) {
+            0x4949 -> true
+            0x4d4d -> false
+            else -> return null
+        }
+        if (u16(payload, start + 2, littleEndian) != 42) return null
+        val ifdOffset = u32(payload, start + 4, littleEndian) ?: return null
+        if (ifdOffset > (end - start - 2).toLong()) return null
+        val ifd = start + ifdOffset.toInt()
+        val entryCount = u16(payload, ifd, littleEndian)
+        val entries = ifd + 2
+        if (entryCount > (end - entries) / 12) return null
+        repeat(entryCount) { index ->
+            val entry = entries + index * 12
+            if (u16(payload, entry, littleEndian) != 0x0112) return@repeat
+            val type = u16(payload, entry + 2, littleEndian)
+            val count = u32(payload, entry + 4, littleEndian) ?: return@repeat
+            if (type != 3 || count != 1L) return@repeat
+            val value = u16(payload, entry + 8, littleEndian)
+            return if (value in NORMAL..ROTATE_270) value else null
+        }
+        return null
+    }
+
+    private fun readU32BigEndian(input: InputStream): Long? {
+        var value = 0L
+        repeat(4) {
+            val b = input.read()
+            if (b < 0) return null
+            value = (value shl 8) or b.toLong()
+        }
+        return value
     }
 
     /** Parse one complete APP1 payload (including the Exif header). */

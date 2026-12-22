@@ -68,9 +68,13 @@ internal class RawHsvFilmNative private constructor(
             val bytes = ByteBuffer.allocateDirect(packed.size * Float.SIZE_BYTES)
                 .order(ByteOrder.nativeOrder())
             bytes.asFloatBuffer().put(packed)
+            val tables = bytes.asReadOnlyBuffer().order(ByteOrder.nativeOrder())
+            // MP9: scan the packed tables once here (native, finite entries only)
+            // so the per-call render entry no longer rescans 88k-154k floats.
+            RawHsvFilmBridge.validate(tables, channelPost != null)
             RawHsvFilmStatus.reason = "ready"
             return RawHsvFilmNative(
-                bytes.asReadOnlyBuffer().order(ByteOrder.nativeOrder()),
+                tables,
                 runtimeBw,
                 channelPost != null,
             )
@@ -95,6 +99,7 @@ private object RawHsvFilmBridge {
     }
 
     private external fun isAArch64(): Boolean
+    external fun validate(tables: ByteBuffer, channelPost: Boolean)
     external fun render(
         tables: ByteBuffer, source: ShortArray, destination: ShortArray,
         intensity: Int, runtimeBw: Boolean, channelPost: Boolean,

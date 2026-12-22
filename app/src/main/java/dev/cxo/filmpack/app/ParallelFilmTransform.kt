@@ -14,7 +14,7 @@ internal class ParallelFilmTransform(
     private val apply: (ShortArray, FloatArray, Int, Int) -> Unit,
     private val cancelled: () -> Boolean,
     private val after: (FloatArray,Int,Int,Int) -> Unit = { _,_,_,_ -> },
-    private val workers: Int = minOf(4,Runtime.getRuntime().availableProcessors()).coerceAtLeast(1),
+    private val workers: Int = CxoThreads.renderDefault(),
     private val chunksPerWorker: Int = 2,
 ) : Closeable {
     private val executor = if (workers > 1) Executors.newFixedThreadPool(workers) else null
@@ -43,11 +43,13 @@ internal class ParallelFilmTransform(
             val length = end-start
             val input = inputs[index]?.takeIf { it.size == length } ?: ShortArray(length).also { inputs[index] = it }
             val output = outputs[index]?.takeIf { it.size == length } ?: FloatArray(length).also { outputs[index] = it }
-            val copyStart = System.nanoTime()
-            source.copyInto(input,0,start,end)
-            RawStageProbe.copyIn.add(System.nanoTime() - copyStart)
             Callable {
                 checkCancellation()
+                // MP9: the input slice copy runs inside the worker, in parallel
+                // across slices, instead of serially on the owner before fan-out.
+                val copyStart = System.nanoTime()
+                source.copyInto(input,0,start,end)
+                RawStageProbe.copyIn.add(System.nanoTime() - copyStart)
                 apply(input,output,width,x)
                 after(output,width,x,y+start/3/width)
                 checkCancellation()

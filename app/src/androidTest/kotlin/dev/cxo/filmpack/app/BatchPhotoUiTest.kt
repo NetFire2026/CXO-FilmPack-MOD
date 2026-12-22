@@ -112,10 +112,13 @@ class BatchPhotoUiTest : ForegroundEditorTest() {
         snapshotCatalogAndPreferences()
         try {
             clearCatalog()
-            instrumentation.context.startActivity(
-                Intent().setClassName(instrumentation.context.packageName, BatchFixtureGrantActivity::class.java.name)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
+            // MIUI rejects startActivity() from an instrumentation process as a
+            // background launch, so the grant activity never runs. Start it through
+            // the shell (same path as ForegroundEditorTest launching MainActivity).
+            val component = "${instrumentation.context.packageName}/${BatchFixtureGrantActivity::class.java.name}"
+            android.os.ParcelFileDescriptor.AutoCloseInputStream(
+                instrumentation.uiAutomation.executeShellCommand("am start -W -n $component")
+            ).use { it.readBytes() }
             val deadline = SystemClock.elapsedRealtime() + 10000
             while (runCatching { outputs() }.isFailure) {
                 check(SystemClock.elapsedRealtime() < deadline) { "Test provider tree grant unavailable" }
@@ -417,10 +420,13 @@ class BatchPhotoUiTest : ForegroundEditorTest() {
     fun testAlbumImportAddsToLibrary() {
         val a = ready()
         val uri = Uri.fromFile(fixture("batch-album.png"))
-        val filter = if (Build.VERSION.SDK_INT >= 33)
-            IntentFilter(android.provider.MediaStore.ACTION_PICK_IMAGES)
-        else IntentFilter(Intent.ACTION_GET_CONTENT).apply { addCategory(Intent.CATEGORY_OPENABLE) }
-        filter.addDataType("image/*")
+        // The album path deliberately uses SAF (ACTION_OPEN_DOCUMENT, image/*)
+        // rather than the system photo picker, so the picker monitor must match
+        // the intent the app actually launches.
+        val filter = IntentFilter(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            addDataType("image/*")
+        }
         val monitor = Instrumentation.ActivityMonitor(
             filter,
             Instrumentation.ActivityResult(Activity.RESULT_OK, Intent().apply {

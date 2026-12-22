@@ -128,13 +128,38 @@ val stageBundledGrainAsset = tasks.register<StageBundledGrainAsset>("stageBundle
 
 // 本地签名材料（.cxo-release-signing.properties + keystore）不入版本库。
 // 没有它也能构建，但产物是未签名包，装不上。
+//
+// C-25: passwords may also come from the environment or from
+// ~/.gradle/gradle.properties instead of sitting in the project directory.
+// Precedence (highest first):
+//   1. environment: CXO_SIGNING_STORE_FILE, CXO_SIGNING_STORE_PASSWORD,
+//                   CXO_SIGNING_KEY_ALIAS, CXO_SIGNING_KEY_PASSWORD
+//   2. Gradle properties: cxoSigning.storeFile, cxoSigning.storePassword,
+//                         cxoSigning.keyAlias, cxoSigning.keyPassword
+//                         (e.g. in ~/.gradle/gradle.properties)
+//   3. legacy .cxo-release-signing.properties next to the project
+val publicSigningEnv = mapOf(
+    "storeFile" to "CXO_SIGNING_STORE_FILE",
+    "storePassword" to "CXO_SIGNING_STORE_PASSWORD",
+    "keyAlias" to "CXO_SIGNING_KEY_ALIAS",
+    "keyPassword" to "CXO_SIGNING_KEY_PASSWORD",
+)
 val publicSigningFile = rootProject.file(".cxo-release-signing.properties")
-val publicSigning = Properties().apply {
+val publicSigningLegacy = Properties().apply {
     if (publicSigningFile.isFile) publicSigningFile.inputStream().use(::load)
 }
-val publicSigningReady = listOf("storeFile", "storePassword", "keyAlias", "keyPassword")
-    .all { !publicSigning.getProperty(it).isNullOrBlank() }
-val publicSigningStore = publicSigning.getProperty("storeFile")?.let(rootProject::file)
+fun signingValue(key: String): String? =
+    publicSigningEnv[key]?.let { name ->
+        providers.environmentVariable(name).orNull
+            ?: providers.gradleProperty("cxoSigning.$key").orNull
+    }?.takeIf { it.isNotBlank() }
+        ?: publicSigningLegacy.getProperty(key)?.takeIf { it.isNotBlank() }
+val publicSigningStore = signingValue("storeFile")?.let(rootProject::file)
+val publicSigningStorePassword = signingValue("storePassword")
+val publicSigningKeyAlias = signingValue("keyAlias")
+val publicSigningKeyPassword = signingValue("keyPassword")
+val publicSigningReady = publicSigningStore != null && publicSigningStorePassword != null &&
+    publicSigningKeyAlias != null && publicSigningKeyPassword != null
 
 android {
     namespace = "dev.cxo.filmpack.app"
@@ -158,8 +183,8 @@ android {
             "dev.cxo.filmpack.dbg" else "dev.cxo.filmpack.mod"
         minSdk = 26
         targetSdk = 37
-        versionCode = 38
-        versionName = "1.2.2"
+        versionCode = 39
+        versionName = "1.2.3"
         ndk { abiFilters += listOf("arm64-v8a","armeabi-v7a","x86","x86_64") }
         externalNativeBuild { cmake { arguments += "-DANDROID_STL=c++_static" } }
         testInstrumentationRunner = "android.test.InstrumentationTestRunner"
@@ -176,9 +201,9 @@ android {
             enableV3Signing = true
             if (publicSigningReady) {
                 storeFile = publicSigningStore
-                storePassword = publicSigning.getProperty("storePassword")
-                keyAlias = publicSigning.getProperty("keyAlias")
-                keyPassword = publicSigning.getProperty("keyPassword")
+                storePassword = publicSigningStorePassword
+                keyAlias = publicSigningKeyAlias
+                keyPassword = publicSigningKeyPassword
             }
         }
     }
@@ -220,8 +245,8 @@ android {
 androidComponents.onVariants { variant ->
     if (variant.buildType == "stable" || variant.buildType == "perf") {
         variant.outputs.forEach { output ->
-            output.versionCode.set(38)
-            output.versionName.set("1.2.2")
+            output.versionCode.set(39)
+            output.versionName.set("1.2.3")
         }
     }
     variant.sources.assets?.addGeneratedSourceDirectory(stageProductFilmAssets) { it.assetsDirectory }

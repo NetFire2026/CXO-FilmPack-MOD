@@ -249,17 +249,25 @@ internal class PhotoLibraryStore(
             // Keep the last committed, valid catalog independently of the in-progress write.
             if (catalogFile.exists()) {
                 val old = readCatalog(catalogFile)
-                try {
-                    decodeCatalog(old)
-                } catch (unsupported: UnsupportedCatalogException) {
-                    blockedFailure = unsupported
-                    throw unsupported
-                } catch (invalid: Throwable) {
-                    val archived = archiveDamagedCatalog(old)
-                    damagedCatalogArchived = true
-                    val error = IOException("图库索引已损坏，未覆盖；原文件已保留为 ${archived.name}。请重新读取图库。", invalid)
-                    blockedFailure = error
-                    throw error
+                // The file still holds the exact bytes this instance loaded or wrote
+                // and already decoded: re-parsing it on every save only burns main-thread
+                // time. Any other content (or an externally modified file) still goes
+                // through the full validation below.
+                val knownGood = previous != null && committedIsOnDisk() &&
+                    old.size == previous.size && old.contentEquals(previous)
+                if (!knownGood) {
+                    try {
+                        decodeCatalog(old)
+                    } catch (unsupported: UnsupportedCatalogException) {
+                        blockedFailure = unsupported
+                        throw unsupported
+                    } catch (invalid: Throwable) {
+                        val archived = archiveDamagedCatalog(old)
+                        damagedCatalogArchived = true
+                        val error = IOException("图库索引已损坏，未覆盖；原文件已保留为 ${archived.name}。请重新读取图库。", invalid)
+                        blockedFailure = error
+                        throw error
+                    }
                 }
                 atomicWrite(lastGoodFile, old)
             }
@@ -365,8 +373,8 @@ internal class PhotoLibraryStore(
 
     private class UnsupportedCatalogException(message: String) : IOException(message)
 
-    fun createEntry(uri: Uri, defaultRecipe: PhotoRecipe): LibraryPhoto {
-        val name = queryDisplayName(uri)
+    fun createEntry(uri: Uri, defaultRecipe: PhotoRecipe, displayName: String? = null): LibraryPhoto {
+        val name = displayName ?: queryDisplayName(uri)
         return LibraryPhoto(
             id = UUID.randomUUID().toString(),
             uriString = uri.toString(),
@@ -376,6 +384,19 @@ internal class PhotoLibraryStore(
             edited = false,
             recipe = defaultRecipe,
         )
+    }
+
+    /** P15: resolve display names for a batch of imported URIs in one pass
+     * off the UI thread. Missing/failed entries are absent so createEntry()
+     * falls back to its own query. */
+    fun displayNames(uris: List<Uri>, cancelled: () -> Boolean): Map<Uri, String> {
+        if (uris.isEmpty()) return emptyMap()
+        val out = HashMap<Uri, String>(uris.size)
+        for (uri in uris) {
+            if (cancelled() || Thread.currentThread().isInterrupted) break
+            out[uri] = queryDisplayName(uri)
+        }
+        return out
     }
 
     // v3: every earlier generation is retired. v1 could hold OS thumbnails with the

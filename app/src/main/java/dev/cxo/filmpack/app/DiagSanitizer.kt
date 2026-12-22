@@ -15,7 +15,11 @@ internal object DiagSanitizer {
     private val contentUri = Regex("""content://\S+""")
     private val fileUri = Regex("""file://\S+""")
     private val windowsPath = Regex("""(?<![A-Za-z0-9])[A-Za-z]:[\\/](?:[^\s"',;:)\]}]|:(?!\S))*""")
-    private val posixPath = Regex("""(?<![\w@:%])/(?:[\w.\-+]+/)+[\w.\-+]*""")
+    // C-2: a segment may contain single spaces (album folders such as
+    // "My Album"); the greedy segment then stays part of the same match instead
+    // of leaving the folder name in the log. The final segment keeps the
+    // extension when it has one.
+    private val posixPath = Regex("""(?<![\w@:%])/(?:[\w.\-+]+(?: [\w.\-+]+)*/)+(?:[\w.\-+]+(?: [\w.\-+]+)*\.[A-Za-z0-9]+|[\w.\-+]*)""")
 
     /** Last path segment's extension, e.g. `.jpg`; empty when absent. */
     internal fun extension(token: String): String {

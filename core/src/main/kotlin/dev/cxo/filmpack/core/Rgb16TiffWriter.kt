@@ -37,15 +37,22 @@ object Rgb16TiffWriter {
             (if (channels == 4) 1 else 0) +
             (if (iccProfile != null) 1 else 0)
         val ifdEnd = 8 + 2 + entryCount * 12 + 4
+        // L7: every out-of-line payload starts on a word (even) boundary, as
+        // the TIFF 6.0 spec requires; an odd software or ICC length would
+        // otherwise push the next payload (and the strip) to an odd offset.
         var extraOffset = alignEven(ifdEnd)
         val bitsOffset = extraOffset
         extraOffset += bitsBytes.size
+        extraOffset = alignEven(extraOffset)
         val xResolutionOffset = extraOffset
         extraOffset += 8
+        extraOffset = alignEven(extraOffset)
         val yResolutionOffset = extraOffset
         extraOffset += 8
+        extraOffset = alignEven(extraOffset)
         val softwareOffset = extraOffset
         extraOffset += softwareBytes.size
+        extraOffset = alignEven(extraOffset)
         val iccOffset = if (iccProfile != null) extraOffset else 0
         if (iccProfile != null) extraOffset += iccProfile.size
         val pixelOffset = alignEven(extraOffset)
@@ -86,9 +93,10 @@ object Rgb16TiffWriter {
         output.write(header.array())
 
         val row = ShortArray(width * channels)
+        // L7: one reusable row buffer instead of one allocation per scanline.
+        val rowBytes = ByteArray(bytesPerRow)
         for (y in 0 until height) {
             rows.readRow(y, row)
-            val rowBytes = ByteArray(bytesPerRow)
             for (i in row.indices) {
                 val value = row[i].toInt() and 0xffff
                 rowBytes[i * 2] = value.toByte()

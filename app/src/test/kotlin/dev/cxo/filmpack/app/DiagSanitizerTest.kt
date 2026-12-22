@@ -37,6 +37,19 @@ class DiagSanitizerTest {
     }
 
     @Test
+    fun posixPathsWithSpacesAreRedactedToTheExtension() {
+        // C-2: an album name with a space used to stop the match at "My".
+        assertEquals(
+            "open [path.jpg] failed",
+            DiagSanitizer.sanitize("open /storage/emulated/0/DCIM/My Album/IMG_1.jpg failed"),
+        )
+        assertEquals(
+            "[path.png]",
+            DiagSanitizer.sanitize("/data/user/0/dev.cxo.filmpack.dbg/cache/raw fixtures/a b c.png"),
+        )
+    }
+
+    @Test
     fun metricsAndPlainMessagesPassThrough() {
         val plain = "render row y=1280 of 3024 elapsedMs=97 area=4096 scale=1/2"
         assertEquals(plain, DiagSanitizer.sanitize(plain))

@@ -194,6 +194,26 @@ class MainActivity : ComponentActivity() {
     // alongside the serial precise queue without competing for decoder memory.
     private val quickThumbExecutor = Executors.newFixedThreadPool(2)
     private val histogramExecutor = Executors.newSingleThreadExecutor()
+    /** Catalog writes stay off the UI thread: a single writer thread drains only
+     *  the latest snapshot, so a slider release or film-card tap never waits on
+     *  fsync. Lifecycle hooks and one-shot actions flush synchronously. */
+    private val librarySaveExecutor = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "cxo-library-save").apply { isDaemon = true }
+    }
+    /** Guards the queued snapshot state only; never held across disk I/O. */
+    private val librarySaveLock = Any()
+    private var pendingLibrarySnapshot: List<LibraryPhoto>? = null
+    private var librarySaveRunning = false
+    private var librarySaveGeneration = 0L
+    /** Serializes the actual store writes: the writer thread and a synchronous
+     *  flush can race, and an older snapshot must never land after a newer one. */
+    private val libraryWriteLock = Any()
+    private var libraryCommittedGeneration = 0L
+    /** Generation of the newest snapshot a synchronous flush has already attempted.
+     *  Any older queued snapshot is superseded and must not be written afterwards. */
+    private var libraryFlushedGeneration = 0L
+    /** Main-thread high-water mark so a stale writer callback cannot undo a newer outcome. */
+    private var librarySaveUiGeneration = 0L
     private var libraryLoadFailure: String? = null
     private var librarySaveFailure: String? = null
     private var libraryRecoveryDialog: AlertDialog? = null
@@ -1302,7 +1322,7 @@ class MainActivity : ComponentActivity() {
         } else {
             val created = libraryStore.createEntry(uri, currentRecipe())
             libraryPhotos.add(0, created)
-            saveLibrary()
+            saveLibrary(flush = true)
             refreshLibraryUi()
             created
         }
@@ -1345,7 +1365,15 @@ class MainActivity : ComponentActivity() {
         post = postSettings,
     )
 
-    private fun persistActiveRecipe(markEdited: Boolean = true): Boolean {
+    private fun persistActiveRecipe(markEdited: Boolean = true): Boolean =
+        persistActiveRecipeInternal(markEdited, flush = false)
+
+    /** Same state update as [persistActiveRecipe], but waits for the write: used by
+     *  one-shot actions whose Toast/result depends on the save having landed. */
+    private fun persistActiveRecipeNow(markEdited: Boolean = true): Boolean =
+        persistActiveRecipeInternal(markEdited, flush = true)
+
+    private fun persistActiveRecipeInternal(markEdited: Boolean, flush: Boolean): Boolean {
         val id = activePhotoId ?: return true
         val index = libraryPhotos.indexOfFirst { it.id == id }
         if (index < 0) return true
@@ -1354,33 +1382,123 @@ class MainActivity : ComponentActivity() {
             recipe = currentRecipe(),
             edited = existing.edited || markEdited,
         )
-        val saved = saveLibrary()
+        val saved = if (flush) flushLibrarySave() else saveLibrary()
         libraryAdapter?.notifyDataSetChanged()
         if (libraryFlowMode) syncLibraryFlow()
         refreshEditorFilmstrip()
         return saved
     }
 
-    /** Preserve edits in memory if storage fails and expose a retry from the library header. */
-    private fun saveLibrary(): Boolean {
-        return try {
+    /** Preserve edits in memory if storage fails and expose a retry from the library header.
+     *  With [flush] false the latest snapshot is queued for the writer thread and true only
+     *  means accepted; real failures surface from the writer callback. With [flush] true the
+     *  write happens now and the result is final. */
+    private fun saveLibrary(flush: Boolean = false): Boolean {
+        if (destroyed) return false
+        if (flush) return flushLibrarySave()
+        val snapshot = libraryPhotos.toList()
+        synchronized(librarySaveLock) {
+            pendingLibrarySnapshot = snapshot
+            librarySaveGeneration++
+            if (!librarySaveRunning) {
+                librarySaveRunning = true
+                librarySaveExecutor.execute(::drainLibrarySaves)
+            }
+        }
+        return true
+    }
+
+    /** Writer-thread loop: coalesces rapid edits into the newest snapshot, then reports
+     *  one outcome per committed state instead of one per slider tick. */
+    private fun drainLibrarySaves() {
+        while (true) {
+            val generation: Long
+            val snapshot: List<LibraryPhoto>
+            synchronized(librarySaveLock) {
+                val next = pendingLibrarySnapshot
+                if (next == null) {
+                    librarySaveRunning = false
+                    return
+                }
+                pendingLibrarySnapshot = null
+                snapshot = next
+                generation = librarySaveGeneration
+            }
+            var failure: Exception? = null
+            var skipped = false
+            synchronized(libraryWriteLock) {
+                if (generation < libraryCommittedGeneration || generation <= libraryFlushedGeneration) {
+                    // A synchronous flush already committed (or attempted) this state or a newer one.
+                    skipped = true
+                } else {
+                    try {
+                        libraryStore.save(snapshot)
+                        libraryCommittedGeneration = generation
+                    } catch (error: Exception) {
+                        failure = error
+                    }
+                }
+            }
+            if (skipped) continue
+            val outcome = failure
+            runOnUiThread { if (!destroyed) applyLibrarySaveOutcome(generation, outcome) }
+        }
+    }
+
+    /** Synchronously writes the newest snapshot (lifecycle pause/save/destroy, or a
+     *  one-shot action that must know the result before acting). Returns true when
+     *  the index on disk now matches memory. Safe to call from the main thread only. */
+    private fun flushLibrarySave(): Boolean {
+        val snapshot = libraryPhotos.toList()
+        val generation: Long
+        synchronized(librarySaveLock) {
+            pendingLibrarySnapshot = null
+            librarySaveGeneration++
+            generation = librarySaveGeneration
+        }
+        var failure: Exception? = null
+        synchronized(libraryWriteLock) {
+            libraryFlushedGeneration = generation
+            try {
+                libraryStore.save(snapshot)
+                libraryCommittedGeneration = generation
+            } catch (error: Exception) {
+                failure = error
+            }
+        }
+        val outcome = failure
+        if (outcome == null) {
+            // A queued writer may still be mid-write with an older snapshot. If it fails
+            // after this synchronous commit succeeded, its callback must not mark the
+            // library unsaved again.
+            if (generation > librarySaveUiGeneration) librarySaveUiGeneration = generation
+            if (!destroyed) applyLibrarySaveOutcome(generation, null)
+        } else if (!destroyed) {
+            applyLibrarySaveOutcome(generation, outcome)
+        }
+        return outcome == null
+    }
+
+    /** Applies a save result on the main thread. A stale writer callback never undoes
+     *  a newer outcome (a synchronous flush may have already reported the same state). */
+    private fun applyLibrarySaveOutcome(generation: Long, failure: Exception?) {
+        if (generation < librarySaveUiGeneration) return
+        librarySaveUiGeneration = generation
+        if (failure == null) {
             val hadFailure = librarySaveFailure != null
-            libraryStore.save(libraryPhotos.toList())
             librarySaveFailure = null
             if (hadFailure) {
                 if (::status.isInitialized && status.text.startsWith("图库保存失败：")) status.text = "设置已保存"
                 if (::librarySubtitle.isInitialized) refreshLibraryUi()
             }
-            true
-        } catch (failure: Exception) {
-            val reason = failure.message ?: "请检查可用存储空间"
-            val firstFailure = librarySaveFailure != reason
-            librarySaveFailure = reason
-            if (::status.isInitialized) status.text = "图库保存失败：$reason。当前设置仍在内存中，请重试。"
-            if (::librarySubtitle.isInitialized) refreshLibraryUi()
-            if (firstFailure && !destroyed) Toast.makeText(this, "图库保存失败，设置尚未保存", Toast.LENGTH_LONG).show()
-            false
+            return
         }
+        val reason = failure.message ?: "请检查可用存储空间"
+        val firstFailure = librarySaveFailure != reason
+        librarySaveFailure = reason
+        if (::status.isInitialized) status.text = "图库保存失败：$reason。当前设置仍在内存中，请重试。"
+        if (::librarySubtitle.isInitialized) refreshLibraryUi()
+        if (firstFailure && !destroyed) Toast.makeText(this, "图库保存失败，设置尚未保存", Toast.LENGTH_LONG).show()
     }
 
     private fun showLibraryRecovery() {
@@ -1446,7 +1564,7 @@ class MainActivity : ComponentActivity() {
             ?: startupFailure?.let { "资源准备失败 · 点此查看与重试" }
             ?: if (count == 0) "THE FILM WORKROOM" else "图库 · $count 张照片"
         librarySubtitle.setOnClickListener {
-            if (libraryLoadFailure != null) showLibraryRecovery() else if (librarySaveFailure != null) saveLibrary()
+            if (libraryLoadFailure != null) showLibraryRecovery() else if (librarySaveFailure != null) saveLibrary(flush = true)
             else startupFailure?.let { reason ->
                 AlertDialog.Builder(this).setTitle("资源准备失败").setMessage(reason)
                     .setPositiveButton("重新加载") { _, _ -> recreate() }
@@ -1486,6 +1604,12 @@ class MainActivity : ComponentActivity() {
         } else {
             libraryClipboardBar.visibility = View.GONE
         }
+        // P13: while editing, the library is hidden behind the editor. A blind
+        // notifyDataSetChanged() here ran on every updateControls() (every
+        // slider release and drag frame), rebinding every grid cell nobody can
+        // see. showLibrary() calls refreshLibraryUi() again when it becomes
+        // visible, and the flow layout is cheap to sync lazily there.
+        if (inEditor) return
         if (libraryFlowMode) syncLibraryFlow() else libraryAdapter?.notifyDataSetChanged()
     }
 
@@ -1505,6 +1629,15 @@ class MainActivity : ComponentActivity() {
         refreshEditorFilmstrip()
     }
 
+    /** P13: tiles are reused across rebinds unless the photo list itself
+     * changed. Every persistActiveRecipe()/thumbnail arrival used to
+     * removeAllViews() and recreate a tile per photo — each new tile also asks
+     * requestLibraryThumbnail again. Only the bind (bitmap, edited dot,
+     * active ring) repeats now. */
+    private var filmstripTileIds: List<String> = emptyList()
+    private var filmstripActiveId: String? = null
+    private val filmstripTiles = HashMap<String, EditorFilmstripTile>()
+
     private fun refreshEditorFilmstrip() {
         if (!::editorFilmstripScroll.isInitialized) return
         if (libraryPhotos.size <= 1 || !filmstripVisible) {
@@ -1512,21 +1645,36 @@ class MainActivity : ComponentActivity() {
             return
         }
         editorFilmstripScroll.visibility = View.VISIBLE
-        editorFilmstripRow.removeAllViews()
+        val ids = libraryPhotos.map { it.id }
+        if (ids != filmstripTileIds) {
+            filmstripTileIds = ids
+            filmstripTiles.clear()
+            editorFilmstripRow.removeAllViews()
+            for (item in libraryPhotos) {
+                val tile = EditorFilmstripTile(this)
+                tile.setOnClickListener { view ->
+                    val id = (view.tag as? String)?.removePrefix("filmstrip_tile_") ?: return@setOnClickListener
+                    val current = libraryPhotos.firstOrNull { it.id == id } ?: return@setOnClickListener
+                    if (current.id != activePhotoId && !exporting && !choosingDestination && !importingPack) {
+                        openLibraryPhoto(current)
+                    }
+                }
+                filmstripTiles[item.id] = tile
+                editorFilmstripRow.addView(tile, LinearLayout.LayoutParams(dp(42), dp(42)).apply { marginEnd = dp(6) })
+            }
+        }
         var activeView: View? = null
         for (item in libraryPhotos) {
-            val tile = EditorFilmstripTile(this)
+            val tile = filmstripTiles[item.id] ?: continue
             val isActive = item.id == activePhotoId
             tile.bind(item, requestLibraryThumbnail(item), isActive)
-            tile.setOnClickListener {
-                if (item.id != activePhotoId && !exporting && !choosingDestination && !importingPack) {
-                    openLibraryPhoto(item)
-                }
-            }
-            editorFilmstripRow.addView(tile, LinearLayout.LayoutParams(dp(42), dp(42)).apply { marginEnd = dp(6) })
             if (isActive) activeView = tile
         }
-        activeView?.let { target ->
+        // Only recentre when the active photo changed; a settings/thumbnail
+        // rebind must not yank the strip back while the user scrolled it.
+        if (activeView != null && filmstripActiveId != activePhotoId) {
+            filmstripActiveId = activePhotoId
+            val target = activeView
             editorFilmstripScroll.post {
                 val x = (target.left - (editorFilmstripScroll.width - target.width) / 2).coerceAtLeast(0)
                 editorFilmstripScroll.smoothScrollTo(x, 0)
@@ -1643,9 +1791,23 @@ class MainActivity : ComponentActivity() {
      * small enough that letting the collector reclaim it is the safe trade. */
     private fun showLibraryThumbnail(photo: LibraryPhoto, bitmap: Bitmap) {
         libraryThumbs[photo.id] = bitmap
-        libraryAdapter?.notifyDataSetChanged()
-        libraryFlowTiles[photo.id]?.let { tile ->
-            libraryPhotos.firstOrNull { it.id == photo.id }?.let { bindLibraryTile(tile, it) }
+        // P13: one thumbnail arriving used to rebind the entire grid. When the
+        // library is visible, refresh only that cell; when it is hidden behind
+        // the editor, showLibrary() will rebind everything on the way back.
+        if (!inEditor) {
+            val index = libraryPhotos.indexOfFirst { it.id == photo.id }
+            if (index >= 0 && !libraryFlowMode) {
+                // BaseAdapter has no per-item notify: rebind the one visible
+                // child in place, falling back to a full refresh if the cell
+                // is off screen (then it is bound from the map when shown).
+                val child = libraryGrid.getChildAt(index - libraryGrid.firstVisiblePosition)
+                if (child is LibraryPhotoTile) bindLibraryTile(child, photo)
+            } else {
+                libraryAdapter?.notifyDataSetChanged()
+            }
+            libraryFlowTiles[photo.id]?.let { tile ->
+                libraryPhotos.firstOrNull { it.id == photo.id }?.let { bindLibraryTile(tile, it) }
+            }
         }
         if (inEditor && libraryPhotos.size > 1) refreshEditorFilmstrip()
     }
@@ -1698,7 +1860,7 @@ class MainActivity : ComponentActivity() {
         if (activePhotoId in selectedPhotoIds) {
             libraryPhotos.firstOrNull { it.id == activePhotoId }?.let { applyRecipeToEditorState(it.recipe) }
         }
-        val saved = saveLibrary()
+        val saved = saveLibrary(flush = true)
         exitMultiSelect()
         if (saved) Toast.makeText(this, "已将设置粘贴到 $applied 张照片", Toast.LENGTH_SHORT).show()
     }
@@ -1739,7 +1901,10 @@ class MainActivity : ComponentActivity() {
         libraryPhotos.removeAll { it.id in toRemove }
         releaseUnreferencedGrants()
         for (id in toRemove) {
-            libraryThumbs.remove(id)?.recycle()
+            // Drop without recycling: a tile or the filmstrip may still be
+            // drawing this bitmap on the next frame (same convention as the
+            // LRU eviction above and showLibraryThumbnail).
+            libraryThumbs.remove(id)
             libraryStore.deleteThumbnail(id)
             if (activePhotoId == id) {
                 activePhotoId = null
@@ -1749,7 +1914,7 @@ class MainActivity : ComponentActivity() {
                 invalidateEditorWork()
             }
         }
-        val saved = saveLibrary()
+        val saved = saveLibrary(flush = true)
         exitMultiSelect()
         if (saved) Toast.makeText(this, "已从工作台移除 ${toRemove.size} 张照片（原图保留）", Toast.LENGTH_SHORT).show()
     }
@@ -1822,6 +1987,12 @@ class MainActivity : ComponentActivity() {
 
     private fun loadPhotoInternal(uri: Uri) {
         val engine = processor ?: return
+        // H1: a token describes the source that is actually on screen. The
+        // previous photo's token must stop matching the moment a new load
+        // starts, otherwise a render of the new placeholder during the decode
+        // window (2–5 s for RAW) is cached under the old photo's key and is
+        // served again when the user returns to that photo.
+        photoToken.set("")
         val generation = imageGeneration.incrementAndGet()
         previewGeneration.incrementAndGet()
         previewBarrier.incrementAndGet();pendingPreview=null;previewInteraction=false
@@ -1844,14 +2015,13 @@ class MainActivity : ComponentActivity() {
         // never recycled here because the ImageView keeps a reference.
         // libraryThumbs only holds the grid cells that were actually displayed;
         // opening a photo straight from a cold start (deep link, restore) may
-        // miss it. Fall back synchronously to loadQuickThumbnail, which costs
-        // milliseconds (cached thumb file or the MediaStore provider thumbnail).
-        // If even that yields nothing the canvas stays on the black placeholder
-        // until the decode finishes — there is nothing cheaper to show.
+        // miss it. P16: the fallback used to call loadQuickThumbnail()
+        // synchronously on the main thread (a MediaStore thumbnail IPC for RAW
+        // or an ImageDecoder decode for a PNG, up to ~100 ms). It now runs on
+        // the worker and is published as a placeholder if the decode has not
+        // finished first; until then the canvas keeps the black placeholder.
         val libraryItem = libraryPhotos.firstOrNull { it.uri == uri }
-        val quick = libraryItem?.let { item ->
-            libraryThumbs[item.id] ?: libraryStore.loadQuickThumbnail(item)
-        }
+        val quick = libraryItem?.let { item -> libraryThumbs[item.id] }
         original = quick
         updatePhoto()
         status.text = "正在读取照片…"
@@ -1863,6 +2033,24 @@ class MainActivity : ComponentActivity() {
         worker.execute {
             try {
                 val cancelled = { destroyed || generation != imageGeneration.get() }
+                // P16: the library's quick thumbnail (cache file, MediaStore
+                // thumbnail or decoder) is a placeholder only; fetch it off the
+                // main thread while the full decode runs. If it lands before
+                // the real pixels, publish it; a decode that finishes first
+                // wins and the placeholder is recycled.
+                if (quick == null && libraryItem != null) {
+                    val fallback = runCatching { libraryStore.loadQuickThumbnail(libraryItem) }.getOrNull()
+                    if (fallback != null) {
+                        runOnUiThread {
+                            if (!destroyed && generation == imageGeneration.get() && loading && original == null) {
+                                original = fallback
+                                updatePhoto()
+                            } else {
+                                fallback.recycle()
+                            }
+                        }
+                    }
+                }
                 val token = PhotoIdentity.token(contentResolver, uri)
                 engine.beginImport()
                 val base = previewDiskCache.load(uri, useGrain) {
@@ -1906,6 +2094,7 @@ class MainActivity : ComponentActivity() {
                         loading = false
                         updatePhoto()
                         refreshSourceBadge()
+                        updateControls()
                         renderPreview()
                         // The pixel-source badge is refreshed above; it stays
                         // visible for as long as this photo is open, including
@@ -1935,7 +2124,10 @@ class MainActivity : ComponentActivity() {
     private fun renderPreview(interactive: Boolean = false) {
         val source = original ?: return
         val film = selectedFilm ?: return
-        if(processor==null || destroyed || exporting || choosingDestination || importingPack)return
+        // H1: while a photo is still being decoded `original` is only the
+        // quick placeholder. Rendering it would put a blurred stand-in into
+        // the cache under a key that later reads as the real photo.
+        if(processor==null || destroyed || loading || exporting || choosingDestination || importingPack)return
         val generation=previewGeneration.incrementAndGet()
         // A quick tap/release should still show the latest small frame before
         // full-source statistics finish. Export remains locked until the exact follow-up.
@@ -2082,7 +2274,10 @@ class MainActivity : ComponentActivity() {
             val completed = tile
             runOnUiThread {
                 photo.removeCallbacks(hint)
-                if (detailStatusText != null && status.text == DETAIL_STATUS) {
+                // L12: only the request that currently owns the status may restore it.
+                // A superseded request finishing late must not overwrite the newer
+                // request's pending (or already restored) status text.
+                if (generation == detailGeneration.get() && detailStatusText != null && status.text == DETAIL_STATUS) {
                     status.text = detailStatusText; detailStatusText = null
                 }
                 if (!destroyed && generation == detailGeneration.get() && completed != null) {
@@ -2444,7 +2639,7 @@ class MainActivity : ComponentActivity() {
             recipeMenuDialog?.dismiss()
             val merged = copiedMask.apply(clip, currentRecipe())
             applyRecipeToEditorState(merged)
-            val saved = persistActiveRecipe(true)
+            val saved = persistActiveRecipeNow(true)
             if (grainSettings.enabled && grainPreview == null) sourceUri?.let(::loadPhotoInternal)
             else if (original != null) renderPreview()
             if (saved) Toast.makeText(this, "已粘贴设置", Toast.LENGTH_SHORT).show()
@@ -2463,7 +2658,7 @@ class MainActivity : ComponentActivity() {
                 val i = libraryPhotos.indexOfFirst { it.id == id }
                 if (i >= 0) {
                     libraryPhotos[i] = libraryPhotos[i].copy(edited = false, recipe = fresh)
-                    saved = saveLibrary()
+                    saved = saveLibrary(flush = true)
                     refreshLibraryUi()
                 }
             }
@@ -2578,7 +2773,7 @@ class MainActivity : ComponentActivity() {
                             edited = true,
                         )
                     }
-                    val saved = saveLibrary()
+                    val saved = saveLibrary(flush = true)
                     refreshLibraryUi()
                     refreshEditorFilmstrip()
                     if (saved) Toast.makeText(this@MainActivity, "已同步设置到全部 ${libraryPhotos.size} 张照片", Toast.LENGTH_SHORT).show()
@@ -2743,7 +2938,7 @@ class MainActivity : ComponentActivity() {
         body.addView(quality,LinearLayout.LayoutParams(-1,dp(64)))
         body.addView(label("输出分辨率 · 保持比例，只缩小",14f,EditorPalette.text))
         val edges = listOf(0,6000,4000,3000,2000,1600,1080,-1)
-        val storedEdge = preferences.getInt("export.longEdge",0).coerceIn(0,65535)
+        val storedEdge = preferences.getInt("export.longEdge",0).coerceIn(0,65500)
         val resolution = Spinner(this).apply {
             tag = "export_resolution"
             adapter = ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,
@@ -2753,7 +2948,7 @@ class MainActivity : ComponentActivity() {
         }
         body.addView(resolution,LinearLayout.LayoutParams(-1,dp(52)))
         val customEdge = EditText(this).apply {
-            tag = "export_custom_edge"; hint = "最长边像素，1–65535"
+            tag = "export_custom_edge"; hint = "最长边像素，1–65500"
             inputType = android.text.InputType.TYPE_CLASS_NUMBER
             setSingleLine(true); setTextColor(EditorPalette.text); setHintTextColor(EditorPalette.muted)
             if(storedEdge>0) setText(storedEdge.toString())
@@ -2776,8 +2971,8 @@ class MainActivity : ComponentActivity() {
         fun captureExportSettings(): ExportSettings? {
             val edge = if(resolution.selectedItemPosition==edges.lastIndex) {
                 val value = customEdge.text.toString().toIntOrNull()
-                if(value==null || value !in 1..65535) {
-                    customEdge.error = "请输入1到65535之间的像素数"
+                if(value==null || value !in 1..65500) {
+                    customEdge.error = "请输入1到65500之间的像素数"
                     return null
                 }
                 value
@@ -3086,7 +3281,13 @@ class MainActivity : ComponentActivity() {
             }
             if(candidate!=lastPublished || !tracking) {
                 grainSettings=candidate;lastPublished=candidate;grainSheetLive=candidate
-                updatePreview(tracking);updateControls()
+                updatePreview(tracking)
+                // P13: while a slider is being dragged every progress event used
+                // to call updateControls(), which rebuilds the film strip's card
+                // states and notifies the whole library adapter — dozens of view
+                // updates per drag. The sheet's own controls already show the live
+                // value; refresh the main UI on release or on discrete changes.
+                if(!tracking) updateControls()
             }
             true
         }
@@ -3162,38 +3363,63 @@ class MainActivity : ComponentActivity() {
             } else {
                 val existingUris = libraryPhotos.map { it.uriString }.toSet()
                 val baseRecipe = PhotoRecipe(filmToken = defaultFilm()?.token ?: "", intensity = 100)
-                val added = mutableListOf<LibraryPhoto>()
-                var temporaryAccess = 0
                 val wasEmpty = libraryPhotos.isEmpty()
                 // Free the quota first: a `take` past the per-app cap fails into
                 // the notice below and leaves an entry that cannot be reopened.
                 releaseUnreferencedGrants()
-                for (uri in selected) {
-                    if (uri.scheme == "content") {
-                        runCatching {
-                            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                // P15: the grant and display-name round-trips used to run one by
+                // one on the main thread (three binders per URI, and
+                // persistedUriPermissions returns the whole list every call).
+                // Do the whole batch on the worker and touch only the library
+                // list on the UI thread. The single grant snapshot below is
+                // read after releaseUnreferencedGrants() freed the quota.
+                val heldGrants = if (selected.any { it.scheme == "content" }) {
+                    runCatching {
+                        contentResolver.persistedUriPermissions
+                            .filter { it.isReadPermission }.mapTo(HashSet()) { it.uri }
+                    }.getOrDefault(emptySet())
+                } else emptySet()
+                worker.execute {
+                    val added = mutableListOf<LibraryPhoto>()
+                    var temporaryAccess = 0
+                    try {
+                        val pending = selected.filter { it.toString() !in existingUris }
+                        val names = libraryStore.displayNames(pending) { destroyed }
+                        for (uri in selected) {
+                            if (uri.scheme == "content") {
+                                runCatching {
+                                    contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                if (uri !in heldGrants) temporaryAccess++
+                            }
+                            if (uri.toString() !in existingUris) {
+                                added += libraryStore.createEntry(uri, baseRecipe, names[uri])
+                            }
                         }
-                        if (contentResolver.persistedUriPermissions.none { it.uri == uri && it.isReadPermission }) temporaryAccess++
+                    } catch (_: Throwable) {
+                        // Fall through with whatever was created; the UI notice
+                        // below still reflects what actually landed in the list.
                     }
-                    if (uri.toString() !in existingUris) {
-                        added += libraryStore.createEntry(uri, baseRecipe)
+                    val access = temporaryAccess
+                    runOnUiThread {
+                        if (destroyed) return@runOnUiThread
+                        if (added.isNotEmpty()) {
+                            libraryPhotos.addAll(0, added)
+                            saveLibrary(flush = true)
+                        }
+                        updateControls()
+                        refreshLibraryUi()
+                        if (wasEmpty && added.size == 1 && !multiSelectMode) {
+                            openLibraryPhoto(added.first())
+                        } else if (added.isNotEmpty() && librarySaveFailure == null) {
+                            Toast.makeText(this, "已导入 ${added.size} 张照片到图库", Toast.LENGTH_SHORT).show()
+                        } else if (added.isEmpty()) {
+                            Toast.makeText(this, "所选照片已在图库中", Toast.LENGTH_SHORT).show()
+                        }
+                        if (access > 0) Toast.makeText(this,
+                            "$access 张照片未获长期读取授权，重启后可能需要从文件重新选择。原图不会被复制。", Toast.LENGTH_LONG).show()
                     }
                 }
-                if (added.isNotEmpty()) {
-                    libraryPhotos.addAll(0, added)
-                    saveLibrary()
-                }
-                updateControls()
-                refreshLibraryUi()
-                if (wasEmpty && added.size == 1 && !multiSelectMode) {
-                    openLibraryPhoto(added.first())
-                } else if (added.isNotEmpty() && librarySaveFailure == null) {
-                    Toast.makeText(this, "已导入 ${added.size} 张照片到图库", Toast.LENGTH_SHORT).show()
-                } else if (added.isEmpty()) {
-                    Toast.makeText(this, "所选照片已在图库中", Toast.LENGTH_SHORT).show()
-                }
-                if (temporaryAccess > 0) Toast.makeText(this,
-                    "$temporaryAccess 张照片未获长期读取授权，重启后可能需要从文件重新选择。原图不会被复制。", Toast.LENGTH_LONG).show()
             }
         } else if (requestCode == REQUEST_BATCH_DESTINATION) {
             val directory = data?.data
@@ -3273,7 +3499,7 @@ class MainActivity : ComponentActivity() {
                     // The system may recreate the editor while its external picker is open.
                     // No render snapshot survives that event; remove the newly created empty
                     // document instead of leaving a misleading successful-looking file.
-                    worker.execute { PhotoProcessor(applicationContext).use { it.deleteOutput(destination) } }
+                    worker.execute { PhotoProcessor.deleteOutputUri(applicationContext, destination) }
                     status.text = "编辑状态已重建，本次保存已取消；照片就绪后请重新导出。"
                 } else status.text = "已取消保存"
                 updateControls()
@@ -3556,20 +3782,24 @@ class MainActivity : ComponentActivity() {
 
     private fun updateControls() {
         val locked = exporting || choosingDestination || importingPack
+        // H1: while the photo is still decoding, `original` is only the quick
+        // placeholder. Editing it would cache a blurred frame under the real
+        // photo's key; the grain panel already returned early on `loading`.
+        val editable = !locked && !loading
         importButton.isEnabled = processor != null && !locked
-        filmButton.isEnabled = films.isNotEmpty() && !locked
+        filmButton.isEnabled = films.isNotEmpty() && editable
         filmButton.text = selectedFilm?.let {
             "${it.name} · ${it.category}${if (it.experimental) " · 实验" else ""}"
         } ?: "选择胶片"
-        filmModuleButton.isEnabled=!locked
-        if (::grainModuleButton.isInitialized) grainModuleButton.isEnabled=!locked
-        postModuleButton.isEnabled=!locked
-        postPanel?.isEnabled=!locked
+        filmModuleButton.isEnabled=editable
+        if (::grainModuleButton.isInitialized) grainModuleButton.isEnabled=editable
+        postModuleButton.isEnabled=editable
+        postPanel?.isEnabled=editable
         exportButton.isEnabled = precisePreviewReady && rendered != null && selectedFilm != null && !loading && !rendering && !locked
-        intensitySlider.isEnabled = original != null && !locked
-        resetIntensityButton.isEnabled = original != null && !locked && intensity != 100
-        grainButton.isEnabled = processor != null && !locked
-        if (::editorRecipeButton.isInitialized) editorRecipeButton.isEnabled = processor != null && !locked
+        intensitySlider.isEnabled = original != null && editable
+        resetIntensityButton.isEnabled = original != null && editable && intensity != 100
+        grainButton.isEnabled = processor != null && editable
+        if (::editorRecipeButton.isInitialized) editorRecipeButton.isEnabled = processor != null && editable
         val grainText = if (!grainSettings.enabled) "颗粒 · 关闭" else
             "颗粒 ${grainSettings.intensity} · " + if (grainSettings.identifier.isEmpty()) "跟随胶片" else grainDisplayName(grainSettings.identifier)
         grainButton.text = grainText
@@ -3595,7 +3825,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        persistActiveRecipe(markEdited = false)
+        // Synchronous flush: the process may die right after this, so the newest
+        // editor state (and any queued import/removal) must be on disk before returning.
+        persistActiveRecipeNow(markEdited = false)
         super.onSaveInstanceState(outState)
         outState.putString("uri", sourceUri?.toString())
         outState.putString("film", selectedFilm?.token ?: restoredFilmToken)
@@ -3605,13 +3837,17 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
-        persistActiveRecipe(markEdited = false)
+        persistActiveRecipeNow(markEdited = false)
         photo.cancelComparison()
         super.onPause()
     }
 
     override fun onDestroy() {
         destroyed = true
+        // Make sure no queued catalog write outlives the Activity (a lingering
+        // write would land after the process is killed or after a teardown).
+        flushLibrarySave()
+        librarySaveExecutor.shutdown()
         histogramGeneration.incrementAndGet()
         imageGeneration.incrementAndGet()
         previewGeneration.incrementAndGet()

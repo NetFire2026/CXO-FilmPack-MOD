@@ -25,11 +25,18 @@ class RawStrengthProductTest : InstrumentationTestCase() {
 
     private fun choice(engine: PhotoProcessor, token: String) = engine.films.single { it.token == token }
 
-    fun testRepresentativeStrengthsBothCamerasAndCacheRevisit() {
+    // MIUI's background freezer kills the instrumentation process about five seconds
+    // after `am instrument` starts on this device; keep each camera's sweep as its
+    // own test method so every method finishes inside that window.
+    fun testRepresentativeStrengthsS9CameraAndCacheRevisit() = representativeStrengths("P1035087")
+
+    fun testRepresentativeStrengthsS1RiiCameraAndCacheRevisit() = representativeStrengths("P1040758")
+
+    private fun representativeStrengths(name: String) {
         PhotoProcessor(context).use { engine ->
             RawPhotoStore(context).use { store ->
                 val pipeline = RawRenderPipeline(context)
-                for (name in CAMERAS) {
+                run {
                     requireNotNull(store.openCameraIfRaw(Uri.fromFile(fixture(name)))).use { camera ->
                         val input = ShortArray(camera.width * 3)
                         camera.readRows(camera.height / 2, 1, input)
@@ -44,17 +51,27 @@ class RawStrengthProductTest : InstrumentationTestCase() {
                                 val output = ShortArray(input.size)
                                 pipeline.renderRows(camera, film, input, normalized, working, output, strength) { false }
                                 assertTrue("$name/$token/$strength bounded Q15", output.all { it >= 0 })
-                                if (token in BW_FILMS) assertTrue("$name/$token/$strength neutral working RGB",
+                                // Strength 0 is Original: the film is bypassed entirely, so its
+                                // BW neutrality contract only applies while the film is active.
+                                if (token in BW_FILMS && strength > 0) assertTrue("$name/$token/$strength neutral working RGB",
                                     (output.indices step 3).all { output[it] == output[it + 1] && output[it] == output[it + 2] })
                                 outputs[strength] = output
-                                var visited = 0
+                                // Multi-worker preview rendering calls back concurrently and the
+                                // rows arrive out of order across chunks; each row must still be
+                                // delivered exactly once and the callback must be thread-safe.
+                                val visited = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+                                var widthMismatch = false
+                                var bounded = true
                                 val preview = pipeline.renderPreview(camera, film, 48, 2304, { false }, strength) { row, width, y ->
-                                    assertEquals(visited++, y)
-                                    assertEquals(width * 3, row.size)
-                                    assertTrue(row.all { it.isFinite() && it in 0f..1f })
+                                    if (!visited.add(y)) throw AssertionError("$name/$token/$strength duplicate row $y")
+                                    if (width * 3 != row.size) widthMismatch = true
+                                    if (!row.all { it.isFinite() && it in 0f..1f }) bounded = false
                                 }
                                 try {
-                                    assertTrue(visited > 0)
+                                    assertTrue("$name/$token/$strength rows visited", visited.isNotEmpty())
+                                    assertFalse("$name/$token/$strength row width", widthMismatch)
+                                    assertTrue("$name/$token/$strength bounded preview rows", bounded)
+                                    assertEquals("$name/$token/$strength every output row", preview.height, visited.size)
                                     assertTrue(preview.width <= 48 && preview.height <= 48)
                                     previews[strength] = pixels(preview)
                                     assertTrue("$name/$token/$strength nonempty photo", previews.getValue(strength).toSet().size > 8)
@@ -87,12 +104,32 @@ class RawStrengthProductTest : InstrumentationTestCase() {
                     requireNotNull(store.openCameraIfRaw(uri)).use { camera ->
                         val film = choice(engine, token)
                         // Intentionally unrelated bitmap pixels: the camera-linear path must read rawUri.
-                        val placeholder = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888).apply { eraseColor(0xff135791.toInt()) }
-                        val expected = RawRenderPipeline(context).renderPreview(camera, film, 96, 9216, { false }, 50) { _, _, _ -> }
+                        // The placeholder keeps the camera's 3:2 display aspect, like the real
+                        // preview the editor passes, so targetDisplaySize yields the same 96x64 frame.
+                        val placeholder = Bitmap.createBitmap(96, 64, Bitmap.Config.ARGB_8888).apply { eraseColor(0xff135791.toInt()) }
+                        // engine.render() serves an ungrained preview from the persisted 1280 px
+                        // camera-linear grid when it exists, and from the full decode otherwise;
+                        // the reference must use the same statistics population.
+                        val pipeline = RawRenderPipeline(context)
+                        val grid = RawPreview16Cache(context).open(uri)
+                        val expected = if (grid != null) {
+                            try {
+                                pipeline.renderPreview(grid, film, 96, 9216, { false }, 50,
+                                    targetDisplaySize = 96 to 64) { _, _, _ -> }
+                            } finally { grid.close() }
+                        } else {
+                            // Without the persisted grid the reference must still
+                            // produce the same 96x64 frame the editor passes in;
+                            // otherwise floor(5424 * 96 / 8144) = 63 differs from
+                            // the bitmap-derived 64 for the 8144-wide S1RII.
+                            pipeline.renderPreview(camera, film, 96, 9216, { false }, 50,
+                                targetDisplaySize = 96 to 64) { _, _, _ -> }
+                        }
                         try {
                             val actual = engine.render(placeholder, film, {}, { false }, 50, rawUri = uri)
-                            try { assertSameBitmap("$name/$token PhotoProcessor rawUri50", expected, actual) }
-                            finally { actual.recycle() }
+                            try {
+                                assertSameBitmap("$name/$token PhotoProcessor rawUri50", expected, actual)
+                            } finally { actual.recycle() }
                         } finally { expected.recycle(); placeholder.recycle() }
                     }
                 }

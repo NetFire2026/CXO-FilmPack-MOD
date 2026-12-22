@@ -30,11 +30,18 @@ data class PostProcessSettings(
 class PostProcessTransform(val settings: PostProcessSettings) {
     private val grid by lazy { if (settings.isIdentity) FloatArray(0) else bake() }
     private val linearGrid by lazy { FloatArray(grid.size) { decode(grid[it]) } }
+    /** Native evaluator choice, read once per immutable transform instance. */
+    private val native by lazy { nativePostEnabled() }
 
     /** Encoded RGB16 input for the ordinary RGB film entry. */
     fun applyRgb16InPlace(pixels: ShortArray) {
         if (settings.isIdentity) return
         require(pixels.size % 3 == 0)
+        if (native) {
+            NativePostBridge.applyRgb16(pixels, grid)
+            NativePostBridge.pixels.addAndGet((pixels.size / 3).toLong())
+            return
+        }
         val result = FloatArray(3)
         for (i in pixels.indices step 3) {
             sample((pixels[i].toInt() and 65535) * (64f / 65535f),
@@ -92,10 +99,14 @@ class PostProcessTransform(val settings: PostProcessSettings) {
         require(sourceScale.isFinite() && sourceScale > 0.0)
         if (source.isEmpty()) return
         val gains = gainsFor(sourceScale)
-        for (i in source.indices step 3) {
-            destination[i] = gains[0][source[i].toInt() and 65535]
-            destination[i + 1] = gains[1][source[i + 1].toInt() and 65535]
-            destination[i + 2] = gains[2][source[i + 2].toInt() and 65535]
+        if (native) {
+            NativePostBridge.applyGains(source, destination, gains[0], gains[1], gains[2])
+        } else {
+            for (i in source.indices step 3) {
+                destination[i] = gains[0][source[i].toInt() and 65535]
+                destination[i + 1] = gains[1][source[i + 1].toInt() and 65535]
+                destination[i + 2] = gains[2][source[i + 2].toInt() and 65535]
+            }
         }
         rawResidual.applyLinearQ15InPlace(destination)
     }
@@ -107,6 +118,11 @@ class PostProcessTransform(val settings: PostProcessSettings) {
     fun applyLinearQ15InPlace(pixels: ShortArray) {
         if (settings.isIdentity) return
         require(pixels.size % 3 == 0)
+        if (native) {
+            NativePostBridge.applyLinearQ15(pixels, linearGrid, linearCoordinates)
+            NativePostBridge.pixels.addAndGet((pixels.size / 3).toLong())
+            return
+        }
         val result = FloatArray(3)
         val table = linearGrid
         for (i in pixels.indices step 3) {

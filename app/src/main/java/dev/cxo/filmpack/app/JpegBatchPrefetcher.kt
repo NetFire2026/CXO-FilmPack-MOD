@@ -44,6 +44,11 @@ internal class JpegBatchPrefetcher(
             internal set
     }
 
+    private companion object {
+        /** Upper bound on waiting for the prefetch worker in [close] (M15). */
+        const val WORKER_JOIN_TIMEOUT_MS = 15_000L
+    }
+
     private val lock = ReentrantLock()
     private val hasReady = lock.newCondition()
     private val hasFree = lock.newCondition()
@@ -105,12 +110,22 @@ internal class JpegBatchPrefetcher(
             hasReady.signalAll()
         }
         var interrupted = false
+        val deadline = System.nanoTime() + WORKER_JOIN_TIMEOUT_MS * 1_000_000L
         while (worker.isAlive) {
+            val remainingNanos = deadline - System.nanoTime()
+            if (remainingNanos <= 0L) break
             try {
-                worker.join()
+                worker.join(maxOf(1L, remainingNanos / 1_000_000L))
             } catch (_: InterruptedException) {
                 interrupted = true
             }
+        }
+        if (worker.isAlive) {
+            // M15: the worker can be stuck inside a stalled source read. Do not
+            // wait forever: interrupt it, warn, and let the daemon thread end
+            // whenever the read returns.
+            worker.interrupt()
+            DiagTrace.log("CXOPerf", "JPEG_PREFETCH_JOIN_TIMEOUT width=$width height=$height")
         }
         if (interrupted) Thread.currentThread().interrupt()
     }

@@ -37,14 +37,23 @@ class PhotoGrainLoader(
     private val loadSource: (NativeGrain8Catalog.Definition) -> ByteArray,
 ) {
     private data class Key(val identifier: String, val scaleBits: Int, val seed: Long, val orientation: Int)
+    /** A built kernel is immutable: the patch depends only on the preparation
+     *  key and the amplitude table on the definition. A cache hit reuses the
+     *  last kernel built for that preparation when intensity and flags match,
+     *  so the patch and amplitude table are not copied again per call. One
+     *  slot keeps the retained patch copies bounded while a slider moves. */
+    private class Cached(val result: NativeGrain8Prepare.Result) {
+        var variant: Int = -1
+        var kernel: NativeGrain8Patch? = null
+    }
     private var sourceIdentifier: String? = null
     private var sourceRgb: ByteArray? = null
     /** Two slots, not one: a zoomed 1:1 tile needs the *native* preparation
      * (invocationScale 0) while the preview keeps its level-grid one. A single
      * slot would re-synthesise a multi-megapixel patch every time the viewport
      * crossed the detail threshold, in both directions. */
-    private val preparations = object : java.util.LinkedHashMap<Key, NativeGrain8Prepare.Result>(4, .75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, NativeGrain8Prepare.Result>?): Boolean =
+    private val preparations = object : java.util.LinkedHashMap<Key, Cached>(4, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, Cached>?): Boolean =
             size > 2
     }
 
@@ -89,12 +98,19 @@ class PhotoGrainLoader(
             else loadSource(definition).copyOf()
         // Commit only a successfully hash-checked preparation. A failed resource
         // read/validation leaves the last valid cache usable.
-        val prepared = preparations.getOrPut(key) {
-            definition.prepare(source,patchScale,colorLut,request.seed,orientation)
+        val cached = preparations.getOrPut(key) {
+            Cached(definition.prepare(source,patchScale,colorLut,request.seed,orientation))
         }
         sourceIdentifier = definition.identifier; sourceRgb = source
-        val kernel = NativeGrain8Patch(prepared.bytes,prepared.size,prepared.size,prepared.period,
-            definition.amplitude(request.intensity),request.color,request.neutralizeRedBlue)
+        val prepared = cached.result
+        // The variant covers everything besides the prepared patch that changes
+        // the kernel: intensity (amplitude table), color and neutralize flags.
+        val variant = request.intensity shl 2 or (if (request.color) 2 else 0) or
+            (if (request.neutralizeRedBlue) 1 else 0)
+        val kernel = if (cached.variant == variant) requireNotNull(cached.kernel)
+            else NativeGrain8Patch(prepared.bytes,prepared.size,prepared.size,prepared.period,
+                definition.amplitude(request.intensity),request.color,request.neutralizeRedBlue)
+                .also { cached.variant = variant; cached.kernel = it }
         val rawWidth = if (scaled) (if (orientation >= 4) targetDisplayHeight else targetDisplayWidth) else width
         val rawHeight = if (scaled) (if (orientation >= 4) targetDisplayWidth else targetDisplayHeight) else height
         val displayWidth = if (scaled) targetDisplayWidth else nativeDisplayWidth

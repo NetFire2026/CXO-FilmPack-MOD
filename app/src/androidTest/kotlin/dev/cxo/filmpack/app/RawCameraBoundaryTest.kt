@@ -72,7 +72,7 @@ class RawCameraBoundaryTest : InstrumentationTestCase() {
         PhotoProcessor(context).use { engine ->
             RawPhotoStore(context).use { store ->
                 requireNotNull(store.openCameraIfRaw(Uri.fromFile(sonyFixture()))).use { photo ->
-                    assertEquals("ILCE-7M4", photo.model)
+                    assertEquals("ILCE-7M5", photo.model)
                     assertEquals(14, photo.rawBps)
                     assertEquals(7008, photo.width)
                     assertEquals(4672, photo.height)

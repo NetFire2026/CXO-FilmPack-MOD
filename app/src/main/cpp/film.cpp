@@ -1,6 +1,7 @@
 #include <jni.h>
 
 #include <cfenv>
+#include <cmath>
 #include <cstdint>
 
 #include "film_kernel.h"
@@ -33,6 +34,39 @@ Java_dev_cxo_filmpack_app_NativeRgbFilmBridge_isAArch64(JNIEnv*, jobject) {
 #else
     return JNI_FALSE;
 #endif
+}
+
+// MP9: validate the packed table snapshot once, when the native film object is
+// created, instead of rescanning 154k-252k floats on every render call. The
+// render entry below therefore trusts the snapshot; it is a private read-only
+// direct buffer created from HsvFilmLut.packTables() and never mutated.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_cxo_filmpack_app_NativeRgbFilmBridge_validate(
+    JNIEnv* env, jobject, jobject tablesBuffer, jint postChannels) {
+    if (tablesBuffer == nullptr || (postChannels != 1 && postChannels != 3)) {
+        fail(env, "java/lang/IllegalArgumentException", "Expected packed HSV film tables");
+        return JNI_FALSE;
+    }
+    const jlong expectedFloats = static_cast<jlong>(cxofilm::kTableFloats) +
+        (postChannels == 3 ? 3LL * cxofilm::kCurveSamples : 0LL);
+    const jlong capacity = env->GetDirectBufferCapacity(tablesBuffer);
+    const void* address = env->GetDirectBufferAddress(tablesBuffer);
+    if (capacity != static_cast<jlong>(expectedFloats * sizeof(float)) || address == nullptr ||
+        reinterpret_cast<uintptr_t>(address) % alignof(float) != 0) {
+        fail(env, "java/lang/IllegalArgumentException", "Expected aligned packed HSV film tables");
+        return JNI_FALSE;
+    }
+    const float* packed = static_cast<const float*>(address);
+    // The kernel derives curve indices from table contents, so a non-finite
+    // entry would be undefined behaviour. The Kotlin loader already rejects
+    // non-finite tables; this is the native defence-in-depth check, paid once.
+    for (jlong i = 0; i < expectedFloats; ++i) {
+        if (!std::isfinite(packed[i])) {
+            fail(env, "java/lang/IllegalArgumentException", "Non-finite HSV film table entry");
+            return JNI_FALSE;
+        }
+    }
+    return JNI_TRUE;
 }
 
 // tables layout (native-order floats):
@@ -88,14 +122,24 @@ Java_dev_cxo_filmpack_app_NativeRgbFilmBridge_render(
         toneMode,
         runtimeBw == JNI_TRUE,
     };
-    jfloat* src = env->GetFloatArrayElements(source, nullptr);
-    if (src == nullptr) return;
-    jfloat* dst = env->GetFloatArrayElements(destination, nullptr);
-    if (dst == nullptr) {
-        env->ReleaseFloatArrayElements(source, src, JNI_ABORT);
-        return;
+    // MP9: the kernel has no JNI calls and no allocation, so it runs inside one
+    // critical region instead of copying the tile through GetFloatArrayElements.
+    // An in-place call (same array object) shares one region and commits its
+    // written result with mode 0; out-of-place calls discard the source region.
+    const bool inPlace = env->IsSameObject(source, destination) == JNI_TRUE;
+    void* sourceCritical = env->GetPrimitiveArrayCritical(source, nullptr);
+    if (sourceCritical == nullptr) return;
+    void* destinationCritical = sourceCritical;
+    if (!inPlace) {
+        destinationCritical = env->GetPrimitiveArrayCritical(destination, nullptr);
+        if (destinationCritical == nullptr) {
+            env->ReleasePrimitiveArrayCritical(source, sourceCritical, JNI_ABORT);
+            return;
+        }
     }
+    const float* src = static_cast<const float*>(sourceCritical);
+    float* dst = static_cast<float*>(destinationCritical);
     cxofilm::render(tables, src, dst, static_cast<std::size_t>(size / 3), strength);
-    env->ReleaseFloatArrayElements(source, src, JNI_ABORT);
-    env->ReleaseFloatArrayElements(destination, dst, 0);
+    env->ReleasePrimitiveArrayCritical(source, sourceCritical, inPlace ? 0 : JNI_ABORT);
+    if (!inPlace) env->ReleasePrimitiveArrayCritical(destination, destinationCritical, 0);
 }

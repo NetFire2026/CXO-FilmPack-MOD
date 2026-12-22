@@ -76,13 +76,17 @@ Java_dev_cxo_filmpack_app_NativeArgbPacker_quantizeF32ToArgb(
             env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"), "Arrays too small for the pixel count");
         return;
     }
-    jfloat* src = env->GetFloatArrayElements(source, nullptr);
-    if (src == nullptr) return;
-    jint* dst = env->GetIntArrayElements(destination, nullptr);
-    if (dst == nullptr) {
-        env->ReleaseFloatArrayElements(source, src, JNI_ABORT);
+    // MP9: zero-copy critical region; the kernel performs no JNI calls and no
+    // allocation. A failed Get*ArrayCritical raises OutOfMemoryError in JNI.
+    void* sourceCritical = env->GetPrimitiveArrayCritical(source, nullptr);
+    if (sourceCritical == nullptr) return;
+    void* destinationCritical = env->GetPrimitiveArrayCritical(destination, nullptr);
+    if (destinationCritical == nullptr) {
+        env->ReleasePrimitiveArrayCritical(source, sourceCritical, JNI_ABORT);
         return;
     }
+    const jfloat* src = static_cast<const jfloat*>(sourceCritical);
+    jint* dst = static_cast<jint*>(destinationCritical);
     jint i = 0;
 #if defined(__aarch64__)
     for (; i + 4 <= pixels; i += 4) {
@@ -96,6 +100,6 @@ Java_dev_cxo_filmpack_app_NativeArgbPacker_quantizeF32ToArgb(
         const jint b = quantize(p[2]);
         dst[i] = static_cast<jint>(0xFF000000u) | (r << 16) | (g << 8) | b;
     }
-    env->ReleaseIntArrayElements(destination, dst, 0);
-    env->ReleaseFloatArrayElements(source, src, JNI_ABORT);
+    env->ReleasePrimitiveArrayCritical(source, sourceCritical, JNI_ABORT);
+    env->ReleasePrimitiveArrayCritical(destination, destinationCritical, 0);
 }

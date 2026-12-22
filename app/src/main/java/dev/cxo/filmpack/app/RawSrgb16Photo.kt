@@ -16,7 +16,9 @@ import java.io.IOException
 import java.io.RandomAccessFile
 import java.util.concurrent.CancellationException
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 internal object NativeRawBridge {
     init {
@@ -55,6 +57,9 @@ internal object NativeRawBridge {
     /** Deliberate native fault, called only inside the isolated sandbox from
      * androidTest crash-injection. Never reachable from the product UI. */
     external fun nativeCrashForTest()
+
+    /** L18 diagnostic: FlashRaw fallback handles abandoned instead of closed. */
+    external fun nativeAbandonedHandleCount(): Long
 }
 
 internal class RawCancellationProbe(private val cancelled: () -> Boolean) {
@@ -85,23 +90,46 @@ internal class RawSrgb16Photo private constructor(
     private val file = RandomAccessFile(rgbFile, "r")
     private val bytes = ByteArray(width * 6)
     private val shorts = ShortArray(width * 3)
+    /** MP4: one batch get per row instead of a per-sample byte loop. The cache
+     * is headerless RGB16LE, so a little-endian short view is the exact same
+     * value the loop produced (low byte | high byte << 8). */
+    private val shortView = java.nio.ByteBuffer.wrap(bytes)
+        .order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer()
     private var closed = false
+    /** A profiled keyed slot may be evicted while a zoom worker still holds a
+     * sibling handle. Mirror the camera grid's lease so unlink is deferred to
+     * the last close instead of breaking a re-open by path. */
+    private val openPath = rgbFile.absolutePath
+
+    init {
+        openCounts.computeIfAbsent(openPath) { AtomicInteger(0) }.incrementAndGet()
+    }
 
     fun readRows(top: Int, count: Int, dst: ShortArray) {
         check(!closed) { "RAW photo is closed" }
         require(top >= 0 && count > 0 && top.toLong() + count <= height)
-        require(dst.size >= width * count * 3)
+        require(dst.size.toLong() >= width.toLong() * count * 3L)
         file.seek(top.toLong() * rowBytes)
         for (row in 0 until count) {
             file.readFully(bytes)
-            var byteIndex = 0
-            var shortIndex = row * width * 3
-            repeat(width * 3) {
-                dst[shortIndex++] = ((bytes[byteIndex].toInt() and 255) or
-                    ((bytes[byteIndex + 1].toInt() and 255) shl 8)).toShort()
-                byteIndex += 2
-            }
+            shortView.clear()
+            shortView.get(dst, row * width * 3, width * 3)
         }
+    }
+
+    /** P10: column-window read on the sRGB bridge handle (mirrors
+     * RawCameraLinear16Photo.readRowWindow). Same single-thread contract as
+     * [readRows]. */
+    fun readRowWindow(top: Int, left: Int, pixels: Int, dst: ShortArray) {
+        check(!closed) { "RAW photo is closed" }
+        require(top in 0 until height)
+        require(left >= 0 && pixels >= 1 && left.toLong() + pixels <= width)
+        require(dst.size.toLong() >= pixels.toLong() * 3L)
+        val windowBytes = pixels * 6
+        file.seek(top.toLong() * rowBytes + left.toLong() * 6L)
+        file.readFully(bytes, 0, windowBytes)
+        shortView.position(0)
+        shortView.get(dst, 0, pixels * 3)
     }
 
     private fun previewInternal(maxEdge: Int, maxPixels: Long, cancelled: () -> Boolean, level: Int?): Bitmap {
@@ -176,10 +204,40 @@ internal class RawSrgb16Photo private constructor(
         if (!closed) {
             closed = true
             file.close()
+            synchronized(evictionLock) {
+                val remaining = openCounts[openPath]?.decrementAndGet() ?: 0
+                if (remaining <= 0) {
+                    openCounts.remove(openPath)
+                    pendingEviction.remove(openPath)?.let { sidecar ->
+                        runCatching { File(openPath).delete() }
+                        runCatching { sidecar.delete() }
+                    }
+                }
+            }
         }
     }
 
     companion object {
+        /** Live handles by cache path; unlink is deferred until the last one closes
+         * (see RawCameraLinear16Photo for the same contract). */
+        private val openCounts = ConcurrentHashMap<String, AtomicInteger>()
+        private val pendingEviction = ConcurrentHashMap<String, File>()
+        /** L14: guards the open/markForEviction/close counter transitions. */
+        private val evictionLock = Any()
+
+        internal fun markForEviction(image: File, sidecar: File) {
+            val path = image.absolutePath
+            synchronized(evictionLock) {
+                if ((openCounts[path]?.get() ?: 0) == 0) {
+                    image.delete()
+                    sidecar.delete()
+                } else {
+                    pendingEviction[path] = sidecar
+                    Log.i("CXOPerf", "ProRAW-decode eviction deferred path=${path.takeLast(24)}")
+                }
+            }
+        }
+
         private fun checkCancelled(cancelled: () -> Boolean) {
             if (cancelled() || Thread.currentThread().isInterrupted) throw CancellationException("RAW 操作已取消")
         }
@@ -192,10 +250,17 @@ internal class RawSrgb16Photo private constructor(
             require(width in 1..65535 && height in 1..65535 && rawBps in 1..16) { "RAW native metadata unsupported" }
             val expected = width.toLong() * height * 6L
             require(expected <= MAX_RGB_BYTES) { "RAW RGB16 cache exceeds the ${MAX_RGB_BYTES / 1_000_000}MB limit" }
-            require(rgbFile.isFile && rgbFile.length() == expected) { "RAW RGB16 cache is incomplete" }
             val domain = metadata.optString("colorDomain", "srgb_encoded")
             require(domain == "srgb_encoded" || domain == "prophoto_linear_q15") { "Unsupported RGB16 cache domain" }
-            return RawSrgb16Photo(rgbFile, width, height, orientation, metadata.optString("model"), rawBps, domain, metadata)
+            // L14: register the handle and open the file under the same lock
+            // markForEviction() and close() use. Without it, a concurrent
+            // eviction could see zero handles, then this constructor's
+            // increment could land after the check and leave the evicted file
+            // open (or the eviction could unlink it between check and open).
+            return synchronized(evictionLock) {
+                require(rgbFile.isFile && rgbFile.length() == expected) { "RAW RGB16 cache is incomplete" }
+                RawSrgb16Photo(rgbFile, width, height, orientation, metadata.optString("model"), rawBps, domain, metadata)
+            }
         }
     }
 }
@@ -229,27 +294,46 @@ internal class RawCameraLinear16Photo private constructor(
     private val rowBytes = width.toLong() * 6L
     private val file = RandomAccessFile(rgbFile, "r")
     private val bytes = ByteArray(width * 6)
+    /** MP4: a little-endian short view of the row buffer; one bulk get per row
+     * replaces the per-sample byte loop with identical values. */
+    private val shortView = java.nio.ByteBuffer.wrap(bytes)
+        .order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer()
     private var closed = false
+    private val openPath = rgbFile.absolutePath
+
+    init {
+        openCounts.computeIfAbsent(openPath) { AtomicInteger(0) }.incrementAndGet()
+    }
 
     fun readRows(top: Int, count: Int, dst: ShortArray) {
         check(!closed) { "RAW camera photo is closed" }
         require(top >= 0 && count > 0 && top.toLong() + count <= height)
-        require(dst.size >= width * count * 3)
+        require(dst.size.toLong() >= width.toLong() * count * 3L)
         file.seek(top.toLong() * rowBytes)
         for (row in 0 until count) {
             file.readFully(bytes)
-            var byteIndex = 0
-            var shortIndex = row * width * 3
-            repeat(width * 3) {
-                dst[shortIndex++] = ((bytes[byteIndex].toInt() and 255) or
-                    ((bytes[byteIndex + 1].toInt() and 255) shl 8)).toShort()
-                byteIndex += 2
-            }
+            shortView.clear()
+            shortView.get(dst, row * width * 3, width * 3)
         }
     }
 
     override fun close() {
-        if (!closed) { closed = true; file.close() }
+        if (!closed) {
+            closed = true
+            file.close()
+            synchronized(evictionLock) {
+                val remaining = openCounts[openPath]?.decrementAndGet() ?: 0
+                if (remaining <= 0) {
+                    openCounts.remove(openPath)
+                    // A lease may have deferred eviction of this very file; finish
+                    // it now that no reader can still seek/follow the old path.
+                    pendingEviction.remove(openPath)?.let { sidecar ->
+                        runCatching { rgbFile.delete() }
+                        runCatching { sidecar.delete() }
+                    }
+                }
+            }
+        }
     }
 
     /** Read one column span of a single row. A detail tile covers a few hundred
@@ -259,21 +343,41 @@ internal class RawCameraLinear16Photo private constructor(
     fun readRowWindow(top: Int, left: Int, pixels: Int, dst: ShortArray) {
         check(!closed) { "RAW camera photo is closed" }
         require(top in 0 until height)
-        require(left >= 0 && pixels >= 1 && left + pixels <= width)
-        require(dst.size >= pixels * 3)
+        require(left >= 0 && pixels >= 1 && left.toLong() + pixels <= width)
+        require(dst.size.toLong() >= pixels.toLong() * 3L)
         val windowBytes = pixels * 6
         file.seek(top.toLong() * rowBytes + left.toLong() * 6L)
         file.readFully(bytes, 0, windowBytes)
-        var byteIndex = 0
-        var shortIndex = 0
-        repeat(pixels * 3) {
-            dst[shortIndex++] = ((bytes[byteIndex].toInt() and 255) or
-                ((bytes[byteIndex + 1].toInt() and 255) shl 8)).toShort()
-            byteIndex += 2
-        }
+        shortView.position(0)
+        shortView.get(dst, 0, pixels * 3)
     }
 
     companion object {
+        /**
+         * Live handles by cache path. Eviction may unlink a file that still has
+         * an open reader (the fd stays valid), but a later re-open by path must
+         * not succeed against a half-retired entry, so the deletion is deferred
+         * until the last handle closes. Several handles can exist for one file
+         * (a cache hit opens a fresh instance), hence the counter.
+         */
+        private val openCounts = ConcurrentHashMap<String, AtomicInteger>()
+        private val pendingEviction = ConcurrentHashMap<String, File>()
+        /** L14: guards the open/markForEviction/close counter transitions. */
+        private val evictionLock = Any()
+
+        internal fun markForEviction(image: File, sidecar: File) {
+            val path = image.absolutePath
+            synchronized(evictionLock) {
+                if ((openCounts[path]?.get() ?: 0) == 0) {
+                    image.delete()
+                    sidecar.delete()
+                } else {
+                    pendingEviction[path] = sidecar
+                    Log.i("CXOPerf", "RAW-decode eviction deferred path=${path.takeLast(24)}")
+                }
+            }
+        }
+
         internal fun open(rgbFile: File, metadata: JSONObject): RawCameraLinear16Photo {
             require(metadata.optString("colorDomain") == "camera_linear_rgb16") {
                 "Expected camera-linear RGB16 metadata"
@@ -282,7 +386,6 @@ internal class RawCameraLinear16Photo private constructor(
             val height = metadata.getInt("height")
             val expected = width.toLong() * height * 6L
             require(width in 1..65535 && height in 1..65535 && expected <= MAX_RGB_BYTES)
-            require(rgbFile.isFile && rgbFile.length() == expected) { "RAW camera RGB16 cache is incomplete" }
             val rawBps = metadata.getInt("rawBps")
             val black = metadata.getInt("black")
             val maximum = metadata.getInt("maximumAfterProcess")
@@ -303,15 +406,20 @@ internal class RawCameraLinear16Photo private constructor(
                 }
                 else -> error("Unsupported camera-linear encoding")
             }
-            return RawCameraLinear16Photo(
-                rgbFile, width, height, metadata.optInt("orientation", 1).coerceIn(1, 8),
-                metadata.optString("model"), metadata.optString("make"), rawBps, black,
-                maximum, dataMaximum,
-                floats("camMul"), floats("preMul"),
-                cameraLinearScale,
-                metadata.optString("decodeId", rgbFile.absolutePath),
-                metadata,
-            )
+            // L14: same lock as markForEviction()/close() so the handle count
+            // transition and the file open are atomic with respect to eviction.
+            return synchronized(evictionLock) {
+                require(rgbFile.isFile && rgbFile.length() == expected) { "RAW camera RGB16 cache is incomplete" }
+                RawCameraLinear16Photo(
+                    rgbFile, width, height, metadata.optInt("orientation", 1).coerceIn(1, 8),
+                    metadata.optString("model"), metadata.optString("make"), rawBps, black,
+                    maximum, dataMaximum,
+                    floats("camMul"), floats("preMul"),
+                    cameraLinearScale,
+                    metadata.optString("decodeId", rgbFile.absolutePath),
+                    metadata,
+                )
+            }
         }
     }
 }
@@ -328,6 +436,12 @@ internal class RawPhotoStore(context: Context) : Closeable {
      * and reused URIs miss instead of serving stale pixels. */
     private val cameraDirectory = File(directory, "camera")
     private val cameraSlots = LinkedHashMap<String, File>(4, .75f, true)
+    /** Profiled linear DNGs (Apple ProRAW / Indigo) share the single-slot
+     * rgbFile during native decode, then publish a named keyed copy here so
+     * A→B→A gallery swipes reopen the cache instead of re-running the ~1.5 s
+     * full-frame DNG build. Same identity/budget rules as cameraSlots. */
+    private val profiledDirectory = File(directory, "profiled")
+    private val profiledSlots = LinkedHashMap<String, File>(4, .75f, true)
     private var stagedUri: String? = null
     private var currentUri: String? = null
     private var currentMetadata: JSONObject? = null
@@ -353,6 +467,7 @@ internal class RawPhotoStore(context: Context) : Closeable {
         val probe = RawCancellationProbe(cancelled)
         try {
             if (!stageRawSource(uri, probe)) return null
+            checkCapacityForStagedRaw(probe)
             val output = decodeSrgb(cancelled, probe)
             probe.isCancelled().let { if (it) throw CancellationException("RAW 解码已取消") }
             val metadata = JSONObject(output)
@@ -377,7 +492,30 @@ internal class RawPhotoStore(context: Context) : Closeable {
      * through the Bayer route. */
     @Synchronized
     fun isAppleProRaw(uri: Uri): Boolean = !closed && uri.toString() == currentUri &&
-        rgbFile.isFile && currentMetadata?.optString("colorDomain") == "prophoto_linear_q15"
+        currentMetadata?.optString("colorDomain") == "prophoto_linear_q15"
+
+    /** A named keyed copy, so a swipe back reopens the ~1.5 s DNG build's output
+     * instead of paying for it again. Same deferred-unlink contract as the
+     * camera grid: a stale sidecar/raster pair is dropped and rebuilt. */
+    private fun profiledHit(key: String): RawSrgb16Photo? {
+        val image = profiledSlots[key] ?: return null
+        val sidecar = File(profiledDirectory, "$key.json")
+        if (!image.isFile || !sidecar.isFile) {
+            profiledSlots.remove(key); image.delete(); sidecar.delete(); return null
+        }
+        return try {
+            val metadata = JSONObject(sidecar.readText())
+            require(metadata.optString("colorDomain") == "prophoto_linear_q15") {
+                "Profiled cache holds a different domain"
+            }
+            RawSrgb16Photo.open(image, metadata).also {
+                Log.i("CXOPerf", "ProRAW-decode cacheHit=true key=${key.take(8)} grid=${it.width}x${it.height}")
+            }
+        } catch (failure: Throwable) {
+            Log.w("CXOPerf", "ProRAW-decode cacheBroken ${failure.message}")
+            profiledSlots.remove(key); image.delete(); sidecar.delete(); null
+        }
+    }
 
     /** Explicit profiled DNG route (Apple ProRAW, then Indigo advanced-config),
      * separate from camera-calibrated Bayer RAW. */
@@ -385,28 +523,59 @@ internal class RawPhotoStore(context: Context) : Closeable {
     fun openAppleProRaw(uri: Uri, cancelled: () -> Boolean = { false }): RawSrgb16Photo? {
         check(!closed) { "RAW photo store is closed" }
         checkCancelled(cancelled)
-        val key = uri.toString()
-        if (key == currentUri && rgbFile.isFile) {
-            return if (currentMetadata?.optString("colorDomain") == "prophoto_linear_q15")
-                RawSrgb16Photo.open(rgbFile, currentMetadata!!) else null
+        val uriKey = uri.toString()
+        val key = cameraKey(uri)
+        profiledHit(key)?.let { hit ->
+            currentUri = uriKey; currentMetadata = hit.metadata
+            return hit
         }
+        // MP2: a photo already decoded through the calibrated Bayer route is
+        // known not to be Apple ProRAW/Indigo (those return non-null before the
+        // camera route is ever tried). Skip staging + the DNG profile probe so
+        // a prefetched RAW is not re-staged just to be rejected again.
+        if (cameraSlots[key]?.let { image ->
+                image.isFile && File(cameraDirectory, "$key.json").isFile
+            } == true) return null
         val probe = RawCancellationProbe(cancelled)
         try {
-            if (stagedUri != key || !inputFile.isFile) {
+            if (stagedUri != uriKey || !inputFile.isFile) {
                 clearCurrent(deleteFiles = true)
                 if (!stageRawSource(uri, probe)) return null
-                stagedUri = key
+                stagedUri = uriKey
             }
+            checkCapacityForStagedRaw(probe)
             val output = decodeProfiLEDng(probe)
                 ?: return null // Keep the staged source for the calibrated RAW decoder.
             checkCancelled(cancelled)
             val metadata = JSONObject(output).put("decodeId", UUID.randomUUID().toString())
-            val photo = RawSrgb16Photo.open(rgbFile, metadata)
-            metadataFile.writeText(metadata.toString())
+            profiledDirectory.mkdirs()
+            val image = File(profiledDirectory, "$key.rgb16le")
+            val sidecar = File(profiledDirectory, "$key.json")
+            val tempImage = File(profiledDirectory, "$key.rgb16le.tmp")
+            val tempSidecar = File(profiledDirectory, "$key.json.tmp")
+            try {
+                // Native wrote the single-slot file; rename is atomic on the same
+                // filesystem, so publishing a 292 MB frame costs no copy. Raster
+                // first, sidecar second: a crash never leaves "new index / old raster".
+                if (!rgbFile.renameTo(tempImage)) throw IOException("ProRAW 缓存落盘失败")
+                tempSidecar.writeText(metadata.toString())
+                if (!tempImage.renameTo(image)) throw IOException("ProRAW 栅格提交失败")
+                if (!tempSidecar.renameTo(sidecar)) {
+                    image.delete()
+                    throw IOException("ProRAW 索引提交失败")
+                }
+            } finally {
+                tempImage.delete(); tempSidecar.delete()
+            }
             inputFile.delete(); stagedUri = null
-            currentUri = key; currentMetadata = metadata
+            val photo = RawSrgb16Photo.open(image, metadata)
+            registerProfiled(key, image)
+            currentUri = uriKey; currentMetadata = metadata
             Log.i("CXOPerf", "Profiled-DNG decoded ${photo.width}x${photo.height} " +
-                "renderer=${metadata.optString("renderer", "Adobe DNG SDK 1.7.1")}")
+                "renderer=${metadata.optString("renderer", "Adobe DNG SDK 1.7.1")} " +
+                "perfStageMs=${metadata.optDouble("perfStageMs", -1.0)} " +
+                "perfWriteMs=${metadata.optDouble("perfWriteMs", -1.0)} " +
+                "perfTotalMs=${metadata.optDouble("perfTotalMs", -1.0)}")
             return photo
         } catch (failure: Throwable) {
             clearCurrent(deleteFiles = true)
@@ -438,6 +607,7 @@ internal class RawPhotoStore(context: Context) : Closeable {
         val tempSidecar = File(cameraDirectory, "$key.json.tmp")
         try {
             if (!alreadyStaged && !stageRawSource(uri, probe)) return null
+            checkCapacityForStagedRaw(probe)
             val staged = SystemClock.elapsedRealtime()
             // Above 50 MP the LibRaw unpack/develop workspace dominates process
             // memory. Let the UI release resident thumbnail bitmaps before the
@@ -452,13 +622,19 @@ internal class RawPhotoStore(context: Context) : Closeable {
             // reopen of the same untouched file instead of being recomputed.
             val metadata = JSONObject(output).put("decodeId", key)
             tempSidecar.writeText(metadata.toString())
-            if (!tempSidecar.renameTo(sidecar)) throw IOException("RAW 解码索引落盘失败")
+            // The sidecar is the commit marker: publish the raster first so a
+            // crash can never leave a "new index / old or missing raster" pair.
             if (!tempImage.renameTo(image)) throw IOException("RAW 解码缓存落盘失败")
+            if (!tempSidecar.renameTo(sidecar)) {
+                image.delete()
+                throw IOException("RAW 解码索引落盘失败")
+            }
             inputFile.delete(); stagedUri = null
             val opened = RawCameraLinear16Photo.open(image, metadata)
             registerCamera(key, image)
             Log.i("CXOPerf", "RAW-decode cacheHit=false grid=${opened.width}x${opened.height} stageMs=${staged - start} " +
-                "nativeMs=${SystemClock.elapsedRealtime() - staged} elapsedMs=${SystemClock.elapsedRealtime() - start}")
+                "nativeMs=${SystemClock.elapsedRealtime() - staged} elapsedMs=${SystemClock.elapsedRealtime() - start} " +
+                "sandbox=${if (sandbox.enabled) (if (sandbox.pathTransportEnabled) "path" else "pfd") else "off"}")
             return opened
         } catch (failure: Throwable) {
             tempImage.delete(); tempSidecar.delete()
@@ -476,12 +652,24 @@ internal class RawPhotoStore(context: Context) : Closeable {
 
     private val sandbox: RawSandboxClient get() = RawSandboxClient.get(context)
 
+    /** Logs each distinct sandbox-unavailable reason once so a bind timeout is
+     * visible in the field without spamming one line per decode. */
+    private val sandboxFallbackLogged = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    private fun logSandboxFallback(failure: RawSandboxClient.SandboxUnavailable) {
+        val reason = failure.message ?: "unavailable"
+        if (sandboxFallbackLogged.add(reason)) {
+            Log.w("CXOPerf", "RAW-decode sandbox=off-fallback reason=$reason")
+        }
+    }
+
     private fun decodeSrgb(cancelled: () -> Boolean, probe: RawCancellationProbe): String {
         if (sandbox.enabled) {
             try {
                 return sandbox.decode(RawSandboxService.MODE_SRGB, inputFile, rgbFile, cancelled)
                     ?: throw IOException("RAW sandbox sRGB decoder returned no metadata")
-            } catch (_: RawSandboxClient.SandboxUnavailable) {
+            } catch (unavailable: RawSandboxClient.SandboxUnavailable) {
+                logSandboxFallback(unavailable)
                 // service not usable -> unchanged in-process path
             }
         }
@@ -494,7 +682,8 @@ internal class RawPhotoStore(context: Context) : Closeable {
             try {
                 return sandbox.decode(RawSandboxService.MODE_CAMERA, inputFile, tempImage, cancelled)
                     ?: throw IOException("RAW sandbox camera decoder returned no metadata")
-            } catch (_: RawSandboxClient.SandboxUnavailable) {
+            } catch (unavailable: RawSandboxClient.SandboxUnavailable) {
+                logSandboxFallback(unavailable)
                 // in-process fallback
             }
         }
@@ -509,7 +698,8 @@ internal class RawPhotoStore(context: Context) : Closeable {
                 sandbox.decode(RawSandboxService.MODE_INDIGO, inputFile, rgbFile) { probe.isCancelled() }
                     ?.let { return it }
                 return null
-            } catch (_: RawSandboxClient.SandboxUnavailable) {
+            } catch (unavailable: RawSandboxClient.SandboxUnavailable) {
+                logSandboxFallback(unavailable)
                 // in-process fallback below
             }
         }
@@ -533,7 +723,8 @@ internal class RawPhotoStore(context: Context) : Closeable {
         if (sandbox.enabled) {
             try {
                 return sandbox.probeRaw(inputFile) { probe.isCancelled() }
-            } catch (_: RawSandboxClient.SandboxUnavailable) {
+            } catch (unavailable: RawSandboxClient.SandboxUnavailable) {
+                logSandboxFallback(unavailable)
                 // in-process fallback
             }
         }
@@ -603,19 +794,36 @@ internal class RawPhotoStore(context: Context) : Closeable {
         }
     }
 
-    /** Keeps the last few decodes, oldest evicted first, under both a slot count
-     * and a byte budget: a 24 MP frame is 144 MB, so three slots alone would be
-     * 432 MB of cacheDir on a phone that must also hold an export. */
+    /** Keeps recent decodes, oldest evicted first, under a pure byte budget
+     * (no slot cap): a small 12 MP frame (69 MB) can stack up to ~11 frames,
+     * while the budget only trims once a third slot would join (size > 2), so
+     * any pair of frames — e.g. 60 MP + 105 MP ≈ 950 MB or two 105 MP frames —
+     * still coexists for A→B→A swiping. */
     private fun registerCamera(key: String, image: File) {
         cameraSlots[key] = image
         fun bytes(): Long = cameraSlots.values.sumOf { it.length() }
-        while (cameraSlots.size > MAX_SLOTS || (cameraSlots.size > 1 && bytes() > MAX_BYTES)) {
+        while (cameraSlots.size > 2 && bytes() > MAX_BYTES) {
             val eldest = cameraSlots.entries.first()
-            eldest.value.delete()
-            File(cameraDirectory, "${eldest.key}.json").delete()
+            // Defer deletion when a reader still holds this file; an unlink is
+            // harmless to an open fd but a re-open by path must not see a stale
+            // slot. The last close() finishes the eviction.
+            RawCameraLinear16Photo.markForEviction(
+                eldest.value, File(cameraDirectory, "${eldest.key}.json"))
             cameraSlots.remove(eldest.key)
         }
         Log.i("CXOPerf", "RAW-decode slots=${cameraSlots.size} bytes=${bytes()}")
+    }
+
+    private fun registerProfiled(key: String, image: File) {
+        profiledSlots[key] = image
+        fun bytes(): Long = profiledSlots.values.sumOf { it.length() }
+        while (profiledSlots.size > 2 && bytes() > MAX_PROFILED_BYTES) {
+            val eldest = profiledSlots.entries.first()
+            RawSrgb16Photo.markForEviction(
+                eldest.value, File(profiledDirectory, "${eldest.key}.json"))
+            profiledSlots.remove(eldest.key)
+        }
+        Log.i("CXOPerf", "ProRAW-decode slots=${profiledSlots.size} bytes=${bytes()}")
     }
 
     @Synchronized
@@ -705,6 +913,53 @@ internal class RawPhotoStore(context: Context) : Closeable {
         require(memory.availMem >= MIN_FREE_BYTES) { "可用内存不足，RAW 解码至少需要约 1GB" }
     }
 
+    /**
+     * Size-aware admission for large frames. The fixed 1GB floor above cannot
+     * cover a 200MP decode (RGB16 cache alone is 1.2GB, plus the develop
+     * workspace), so probe the staged file once and estimate from the pixel
+     * count. Kept behind a flag so a device can disable it without a rebuild.
+     *
+     * Only large sources pay for the extra metadata open: a 200MP frame is
+     * always far above the threshold, while a typical 24MP raw is already
+     * bounded by the fixed floor. Probe failure degrades to the old check
+     * rather than blocking a decode we previously accepted.
+     */
+    private fun checkCapacityForStagedRaw(probe: RawCancellationProbe) {
+        if (!DebugFlags.flag("debug.cxo.raw.sizegate", true)) return
+        val inputBytes = inputFile.length()
+        if (inputBytes <= SIZE_GATE_MIN_INPUT_BYTES) return
+        val pixels = try {
+            if (sandbox.enabled) {
+                try {
+                    sandbox.probeDimensions(inputFile) { probe.isCancelled() }
+                } catch (unavailable: RawSandboxClient.SandboxUnavailable) {
+                logSandboxFallback(unavailable)
+                    NativeRawBridge.probeRawDimensions(inputFile.absolutePath, probe)
+                }
+            } else {
+                NativeRawBridge.probeRawDimensions(inputFile.absolutePath, probe)
+            }
+        } catch (failure: Throwable) {
+            Log.w("CXOPerf", "RAW-size-gate probe failed ${failure.message}")
+            return
+        }
+        if (pixels <= 0) return
+        // Six bytes per pixel for the RGB16 cache, eight for LibRaw's develop
+        // workspace, plus the staged source itself.
+        val needed = maxOf(MIN_FREE_BYTES, pixels * 14L + inputBytes)
+        val stat = android.os.StatFs(directory.absolutePath)
+        require(stat.availableBytes >= needed) {
+            "存储空间不足：${pixels / 1_000_000}MP RAW 解码约需 ${needed / (1024 * 1024)}MB"
+        }
+        val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val memory = ActivityManager.MemoryInfo()
+        manager.getMemoryInfo(memory)
+        require(memory.availMem >= needed) {
+            "可用内存不足：${pixels / 1_000_000}MP RAW 解码约需 ${needed / (1024 * 1024)}MB"
+        }
+        Log.i("CXOPerf", "RAW-size-gate pixels=$pixels neededMB=${needed / (1024 * 1024)}")
+    }
+
     private fun clearCurrent(deleteFiles: Boolean) {
         stagedUri = null
         currentUri = null
@@ -721,6 +976,8 @@ internal class RawPhotoStore(context: Context) : Closeable {
         clearCurrent(deleteFiles = true)
         cameraSlots.clear()
         cameraDirectory.listFiles()?.forEach { it.delete() }
+        profiledSlots.clear()
+        profiledDirectory.listFiles()?.forEach { it.delete() }
     }
 
     private fun checkCancelled(cancelled: () -> Boolean) {
@@ -733,6 +990,7 @@ internal class RawPhotoStore(context: Context) : Closeable {
             closed = true
             clearCurrent(deleteFiles = true)
             cameraSlots.clear()
+            profiledSlots.clear()
             directory.deleteRecursively()
         }
     }
@@ -754,14 +1012,19 @@ internal class RawPhotoStore(context: Context) : Closeable {
         private val CLEANED = AtomicBoolean(false)
         private const val MAX_INPUT_BYTES = 256L * 1024L * 1024L
         private const val MIN_FREE_BYTES = 1L * 1024L * 1024L * 1024L
+        /** Sources below this size are covered by the fixed 1GB floor; no probe. */
+        private const val SIZE_GATE_MIN_INPUT_BYTES = 32L * 1024L * 1024L
         private const val CAMERA_SCHEMA = "raw-camera-v1"
-        /** Three recent frames, but never more than ~400 MB: at 24 MP one frame
-         * is 144 MB, so the byte budget usually settles on two; one 64 MP
-         * frame (384 MB) still fits and evicts the rest. The budget applies
-         * only while more than one frame is cached, so a medium-format frame
-         * above it (600 MB at 100 MP) is kept on its own: such a frame is
-         * bounded by MAX_RGB_BYTES, not by this pool. */
-        private const val MAX_SLOTS = 3
-        private const val MAX_BYTES = 400L * 1024L * 1024L
+        /** Pure byte budget, no slot cap: 12 MP (69 MB) → ~11 frames, 24 MP
+         * (137 MB) → 5, 48 MP (275 MB) → 2, 60 MP (344 MB) → 2, 105 MP (602 MB)
+         * → 2. The budget applies only while more than two frames are cached,
+         * so any pair of frames is kept even when it exceeds 800 MiB (e.g.
+         * two 105 MP frames ≈ 1.2 GB): over-budget single frames are bounded by
+         * MAX_RGB_BYTES. */
+        private const val MAX_BYTES = 800L * 1024L * 1024L
+        /** ProRAW frames are larger (48-100 MP → 292-600 MB). Same rule as the
+         * camera pool: pure byte budget with a two-frame floor, so A→B→A and
+         * pairs of large sensors (e.g. 60 MP + 105 MP) coexist. */
+        private const val MAX_PROFILED_BYTES = 800L * 1024L * 1024L
     }
 }

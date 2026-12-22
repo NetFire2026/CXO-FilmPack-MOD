@@ -97,7 +97,7 @@ internal class NativeJpegSourceHandle(
 
     /** Same contract as RegionSrgbPhoto.readRows; rows may be requested in any order. */
     fun readRows(top: Int, count: Int, argb: IntArray) {
-        require(top >= 0 && count > 0 && top + count <= height && argb.size >= width * count)
+        require(top >= 0 && count > 0 && top.toLong() + count <= height && argb.size.toLong() >= width.toLong() * count)
         val current = checkNotNull(handle.takeIf { it != 0L }) { "JPEG source is closed" }
         NativeJpegSourceBridge.read(current, top, count, argb)
         NativeJpegSource.stats.addAndGet(width.toLong() * count)

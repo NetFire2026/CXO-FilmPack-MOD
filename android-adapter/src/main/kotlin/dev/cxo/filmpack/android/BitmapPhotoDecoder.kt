@@ -50,7 +50,20 @@ object BitmapPhotoDecoder {
         // ordinary 8-bit container was decoded; embedded wide-gamut/16-bit
         // sources retain their decoded precision through this copy.
         if (decoded.config == Bitmap.Config.RGBA_F16) return decoded
-        val converted = decoded.copy(Bitmap.Config.RGBA_F16, true)
+        // L19: copy() can throw OutOfMemoryError; release the decoded bitmap in
+        // that path instead of leaking it until the GC collects the wrapper.
+        val converted = try {
+            decoded.copy(Bitmap.Config.RGBA_F16, true)
+        } catch (failure: Throwable) {
+            decoded.recycle()
+            throw failure
+        }
+        // copy() is a platform type; a null result must not be returned as a
+        // valid bitmap. Release the source and fail with a clear message.
+        if (converted == null) {
+            decoded.recycle()
+            throw IllegalStateException("Cannot convert decoded image to RGBA_F16")
+        }
         decoded.recycle()
         return converted
     }

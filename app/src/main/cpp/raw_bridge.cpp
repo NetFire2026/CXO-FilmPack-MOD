@@ -25,6 +25,12 @@
 #include "raw_fallback.h"
 #include "raw_limits.h"
 #include "raw_banded_cache.h"
+#include "json_utf8.h"
+#include "row_parallel.h"
+
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
 
 namespace {
 struct Cancelled : std::exception {};
@@ -113,13 +119,8 @@ const std::array<uint16_t,65536> &srgbTable() {
     return table;
 }
 std::string jsonSafe(const char *input) {
-    std::string result;
-    while (*input) {
-        const unsigned char c = *input++;
-        if (c == '"' || c == '\\') result+='\\';
-        if (c >= 32) result+=static_cast<char>(c);
-    }
-    return result;
+    // Shared escaping + UTF-8 sanitising (A-1); see json_utf8.h.
+    return cxo_json::escape(input);
 }
 // An as-shot white balance is usable only when all three channel multipliers
 // are positive and finite. Degenerate reports (e.g. Canon EOS R8 Mark II sends
@@ -133,12 +134,67 @@ bool asShotWhiteBalanceValid(const float (&mul)[4]) {
            std::isfinite(mul[1]) && mul[1] > 0.0f &&
            std::isfinite(mul[2]) && mul[2] > 0.0f;
 }
-constexpr float kNoAsShotWbMul[4] = {1.616f, 1.0f, 1.402f, 1.0f};
+// C-19: shared with flashraw_fallback.cpp via raw_limits.h.
+using cxo_raw::kNoAsShotWbMul;
 void applyNoAsShotWb(libraw_output_params_t &p) {
     p.use_camera_wb = 0; p.use_auto_wb = 0;
     for (int i = 0; i < 4; ++i) p.user_mul[i] = kNoAsShotWbMul[i];
 }
 
+// P7: LibRaw OpenMP team budget. The vendored LibRaw team defaults to one
+// thread per core, which oversubscribes against the export workers, the
+// lookahead decode and up to three concurrent RawSandboxService decodes.
+// `debug.cxo.omp=<n>` caps the team (clamped to 1..16); `0` or `off` forces
+// a single-thread team (serial fallback); an unset/other property leaves
+// OpenMP at its own default (core count). The cap is applied around each
+// LibRaw decode so the rest of the process is unaffected.
+int librawOmpThreads() {
+#if defined(__ANDROID__)
+    char value[32] = {0};
+    if (__system_property_get("debug.cxo.omp", value) > 0) {
+        if (std::strcmp(value, "off") == 0) return 1;
+        char *end = nullptr;
+        const long parsed = std::strtol(value, &end, 10);
+        if (end != value && *end == '\0') {
+            if (parsed <= 1) return 1;
+            return int(parsed > 16 ? 16 : parsed);
+        }
+    }
+#else
+    if (const char *env = std::getenv("CXO_OMP")) {
+        if (std::strcmp(env, "off") == 0) return 1;
+        char *end = nullptr;
+        const long parsed = std::strtol(env, &end, 10);
+        if (end != env && *end == '\0') {
+            if (parsed <= 1) return 1;
+            return int(parsed > 16 ? 16 : parsed);
+        }
+    }
+#endif
+    return 0;
+}
+
+#if defined(_OPENMP)
+struct OmpTeamScope {
+    int previous = -1;
+    explicit OmpTeamScope(int threads) {
+        if (threads > 0) {
+            previous = omp_get_max_threads();
+            omp_set_num_threads(threads);
+        }
+    }
+    ~OmpTeamScope() {
+        if (previous > 0) omp_set_num_threads(previous);
+    }
+    OmpTeamScope(const OmpTeamScope &) = delete;
+    OmpTeamScope &operator=(const OmpTeamScope &) = delete;
+};
+#else
+struct OmpTeamScope {
+    explicit OmpTeamScope(int) {}
+};
+#endif
+}
 // Message PhotoProcessor.isUnusableRaw matches on; it also carries the ceiling
 // of this build, which differs between 32-bit and LP64.
 std::string frameRangeError() {
@@ -148,6 +204,7 @@ std::string frameRangeError() {
 // The established LibRaw sRGB bridge. Throws Cancelled / std::exception.
 std::string decodeLibRawSrgb(const std::string &in,const std::string &out,Probe &probe) {
     probe.check();
+    const OmpTeamScope ompTeam(librawOmpThreads());
     LibRaw raw;
     raw.set_progress_handler(progress,&probe);
     raw.imgdata.rawparams.max_raw_memory_mb=cxo_raw::kLibRawMaxMemoryMb;
@@ -159,6 +216,12 @@ std::string decodeLibRawSrgb(const std::string &in,const std::string &out,Probe 
     p.gamm[0]=1; p.gamm[1]=1;
     p.no_auto_bright=1; p.bright=1; p.highlight=0;
     p.user_qual=3; p.half_size=0; p.user_flip=0;
+    // M2: pin the same threshold as the FlashRaw fallback (flashraw_fallback.cpp)
+    // and COMPARISON.md. LibRaw's default 0.75 lowers maximum to data_maximum
+    // whenever data_maximum > 0.75*maximum, shifting the sRGB bridge domain
+    // (which scales by maximum) by ~1.3%; 0 keeps the file white as maximum on
+    // both decoders so the primary and fallback paths agree.
+    p.adjust_maximum_thr=0.0f;
     check(raw.open_file(in.c_str()),"RAW metadata"); probe.check();
     // Monochrome DNG (Leica Monochrom etc.) reports colors==1 and filters==0.
     // LibRaw develops it as a single channel; expand it to neutral RGB below.
@@ -172,11 +235,11 @@ std::string decodeLibRawSrgb(const std::string &in,const std::string &out,Probe 
     const auto sizes=raw.imgdata.sizes;
     if (!raw.imgdata.idata.filters && !monochrome)
         throw std::runtime_error("Linear or monochrome DNG is outside the Bayer decoder's support");
-    if (uint64_t(sizes.width)*sizes.height>cxo_raw::kMaxFramePixels)
+    if (sizes.width <= 0 || sizes.height <= 0 ||
+        uint64_t(sizes.width)*sizes.height>cxo_raw::kMaxFramePixels)
         throw std::runtime_error(frameRangeError());
     const int flip=sizes.flip;
-    constexpr int orientationFromFlip[8]={1,2,4,3,5,8,6,7};
-    const int orientation=flip>=0 && flip<8 ? orientationFromFlip[flip] : 1;
+    const int orientation=cxo_raw::orientationFromFlip(flip);
     const unsigned bits=raw.imgdata.color.raw_bps;
     const auto model=jsonSafe(raw.imgdata.idata.model);
     // Panasonic's inset is the intended camera crop, not masked-border data.
@@ -230,6 +293,7 @@ std::string decodeLibRawSrgb(const std::string &in,const std::string &out,Probe 
 // The established LibRaw camera-linear bridge (wb_max_v2). Throws likewise.
 std::string decodeLibRawCamera(const std::string &in,const std::string &out,Probe &probe) {
     probe.check();
+    const OmpTeamScope ompTeam(librawOmpThreads());
     BandedLibRaw raw;
     raw.set_progress_handler(progress,&probe);
     raw.imgdata.rawparams.max_raw_memory_mb=cxo_raw::kLibRawMaxMemoryMb;
@@ -242,17 +306,20 @@ std::string decodeLibRawCamera(const std::string &in,const std::string &out,Prob
     // The metadata scale restores the established camera units at render time,
     // after user exposure has been applied and before any Q15 clipping.
     p.user_qual=3; p.half_size=0; p.user_flip=0;
+    // M2: same pin as the sRGB bridge and the FlashRaw fallback so the
+    // camera-linear domain does not depend on which decoder admitted the file.
+    p.adjust_maximum_thr=0.0f;
     check(raw.open_file(in.c_str()),"RAW metadata"); probe.check();
     const bool fixedWb = !asShotWhiteBalanceValid(raw.imgdata.color.cam_mul);
     if (fixedWb) applyNoAsShotWb(p);
     const auto sizes=raw.imgdata.sizes;
     if (!raw.imgdata.idata.filters)
         throw std::runtime_error("Linear or monochrome DNG is outside the Bayer decoder's support");
-    if (uint64_t(sizes.width)*sizes.height>cxo_raw::kMaxFramePixels)
+    if (sizes.width <= 0 || sizes.height <= 0 ||
+        uint64_t(sizes.width)*sizes.height>cxo_raw::kMaxFramePixels)
         throw std::runtime_error(frameRangeError());
     const int flip=sizes.flip;
-    constexpr int orientationFromFlip[8]={1,2,4,3,5,8,6,7};
-    const int orientation=flip>=0 && flip<8 ? orientationFromFlip[flip] : 1;
+    const int orientation=cxo_raw::orientationFromFlip(flip);
     const unsigned bits=raw.imgdata.color.raw_bps;
     const auto model=jsonSafe(raw.imgdata.idata.model);
     const auto make=jsonSafe(raw.imgdata.idata.make);
@@ -342,7 +409,8 @@ void requireFallbackEligible(const std::string &in,Probe &probe) {
     const auto sizes = metadata.imgdata.sizes;
     if (!metadata.imgdata.idata.filters)
         throw AdmissionRejected("Linear (non-Bayer) DNG is outside the Bayer decoder's support");
-    if (uint64_t(sizes.width) * sizes.height > cxo_raw::kCompatMaxPixels)
+    if (sizes.width <= 0 || sizes.height <= 0 ||
+        uint64_t(sizes.width) * sizes.height > cxo_raw::kCompatMaxPixels)
         throw AdmissionRejected("RAW exceeds supported Bayer/64MP range");
 }
 
@@ -357,11 +425,16 @@ std::string decodeFallbackSrgb(const std::string &in,const std::string &out,Prob
     {
         Reopened cache(out.c_str(),size_t(meta.width)*meta.height*6);
         const auto &table=srgbTable(); auto *pixels=static_cast<uint16_t *>(cache.data);
-        for(int y=0;y<meta.height;++y) {
-            if((y&31)==0) probe.check();
-            auto *row=pixels+size_t(y)*meta.width*3;
-            for(int x=0;x<meta.width*3;++x) row[x]=table[row[x]];
-        }
+        // B-3: element-wise table lookup, so row bands run in parallel and are
+        // bit-identical to the serial loop. The cancellation probe is only
+        // touched on this (the caller's) thread before and after the bands.
+        probe.check();
+        cxo_parallel::forRows(meta.height, [&](int begin, int end) {
+            for(int y=begin;y<end;++y) {
+                auto *row=pixels+size_t(y)*meta.width*3;
+                for(int x=0;x<meta.width*3;++x) row[x]=table[row[x]];
+            }
+        });
         probe.check();
     }
     char fields[256];
@@ -376,17 +449,25 @@ std::string decodeFallbackCamera(const std::string &in,const std::string &out,Pr
     const auto outcome=cxo_fallback::decodeCamera(in.c_str(),out.c_str(),fallbackProgress,&probe,meta);
     if (outcome==cxo_fallback::Outcome::Cancelled) throw Cancelled();
     if (outcome!=cxo_fallback::Outcome::Decoded) throw std::runtime_error(librawError);
-    // COMPARISON.md: the compat domain already is wb_max_v2 camera units
-    // (green-normalised WB over the file white), so the scale is exactly 1.
-    // black is reported post-subtraction, as the LibRaw path does.
+    // wb_max_v2: the compat camera develop normalises the WB multipliers by their
+    // largest value (highlight == 1, as LibRaw's scale_colors does), so the carrier
+    // keeps the headroom of the other channels. The scale restores the pre-clip
+    // camera units exactly like decodeLibRawCamera: 1 / min(1, preMul). black is
+    // reported post-subtraction, as the LibRaw path does.
+    double minimumPreMul = 1.0;
+    for (int channel = 0; channel < 4; ++channel) {
+        const double v = meta.preMul[channel];
+        if (std::isfinite(v) && v > 0.0) minimumPreMul = std::fmin(minimumPreMul, v);
+    }
+    const double cameraLinearScale = 1.0 / minimumPreMul;
     char fields[1200];
     std::snprintf(fields,sizeof(fields),
         "{\"width\":%d,\"height\":%d,\"orientation\":%d,\"rawBps\":%u,"
         "\"warnings\":%u,\"decoder\":\"%s\",\"colorDomain\":\"camera_linear_rgb16\","
-        "\"cameraLinearEncoding\":\"wb_max_v2\",\"cameraLinearScale\":1,\"black\":0,\"maximumAfterProcess\":%u,\"dataMaximumAfterProcess\":%u,"
+        "\"cameraLinearEncoding\":\"wb_max_v2\",\"cameraLinearScale\":%.17g,\"black\":0,\"maximumAfterProcess\":%u,\"dataMaximumAfterProcess\":%u,"
         "\"camMul\":[%.9g,%.9g,%.9g,%.9g],\"preMul\":[%.9g,%.9g,%.9g,%.9g],\"model\":\"",
         meta.width,meta.height,meta.orientation,effectiveWhiteBps(meta.maximum,meta.bps),meta.warnings,cxo_fallback::decoderTag(),
-        meta.maximum,meta.dataMaximum,
+        cameraLinearScale,meta.maximum,meta.dataMaximum,
         meta.camMul[0]*1024.0,meta.camMul[1]*1024.0,meta.camMul[2]*1024.0,meta.camMul[3]*1024.0,
         meta.preMul[0],meta.preMul[1],meta.preMul[2],meta.preMul[3]);
     return std::string(fields)+jsonSafe(meta.model.c_str())+"\",\"make\":\""+jsonSafe(meta.make.c_str())+"\"}";
@@ -408,7 +489,6 @@ bool flashRawPreferred() {
     }
 #endif
     return true;
-}
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -622,7 +702,21 @@ Java_dev_cxo_filmpack_app_NativeRawBridge_decodeEmbeddedJpeg(JNIEnv *env,jobject
 // Test-only fault injection for the isolated-process isolation test. Raising
 // SIGSEGV from native mirrors a LibRaw/FlashRaw crash; only the sandbox process
 // should die, never the main application. Not reachable from the product UI.
+//
+// C-17: only debug/test native builds (CMAKE_BUILD_TYPE=Debug, NDEBUG not
+// defined) export the symbol; release/stable/perf builds compile it out, so a
+// shipped APK carries no deliberate-crash entry point. The Kotlin declaration
+// and AIDL hook stay for the test build (the service is not exported).
+#ifndef NDEBUG
 extern "C" JNIEXPORT void JNICALL
 Java_dev_cxo_filmpack_app_NativeRawBridge_nativeCrashForTest(JNIEnv *, jobject) {
     std::raise(SIGSEGV);
+}
+#endif
+
+// L18: diagnostic counter for FlashRaw fallback handles abandoned instead of
+// closed (bounded leak; see abandon() in flashraw_fallback.cpp).
+extern "C" JNIEXPORT jlong JNICALL
+Java_dev_cxo_filmpack_app_NativeRawBridge_nativeAbandonedHandleCount(JNIEnv *, jobject) {
+    return static_cast<jlong>(cxo_fallback::abandonedHandleCount());
 }

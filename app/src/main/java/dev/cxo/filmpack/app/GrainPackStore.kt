@@ -25,8 +25,17 @@ class GrainPackStore(context: Context) : Closeable {
      * 130 MB beside it until the device runs out of space. */
     private val importPart = File(directory,"import.part")
     private val bundledPart = File(directory,"bundled.part")
+    /** P14: records (length, mtime, verified hash) of the installed pack so a
+     * cold process start does not re-hash the 130 MB pack before it can show a
+     * preview. See [isStampFresh]. Kept beside (not inside) `grain/`: the
+     * existing store contract expects that directory to hold only the pack. */
+    private val stampFile = File(this.context.filesDir,"grain-verified.stamp")
     private var resources: NativeGrain8Resources? = null
     private var loader: PhotoGrainLoader? = null
+    /** P14: serialises the heavy install/import I/O (130 MB copy, SHA-256,
+     * LUT build) separately from the store monitor, which now only guards the
+     * loader/resources reference swap and is held for microseconds. */
+    private val ioLock = Any()
 
     init {
         // Earlier versions used unique temp names, so a kill mid-copy could
@@ -39,14 +48,25 @@ class GrainPackStore(context: Context) : Closeable {
     // install, import, close and prepare all take the store's monitor: prepare
     // is called from the render worker and the detail worker, and an import or
     // a close must not swap the loader out from under either of them.
+    // P14: the store monitor only guards the loader/resources swap, so an
+    // import's 130 MB copy/verify/build no longer blocks prepare() (called
+    // from the render worker and the detail worker). Heavy install I/O is
+    // serialised by ioLock; prepare() reads the loader reference under the
+    // store monitor and then runs under PhotoGrainLoader's own monitor.
     @Synchronized
+    private fun currentLoader(): PhotoGrainLoader? = loader
+
     fun openInstalled(): List<String> {
-        ensureInstalled()
-        return openResources().catalog.definitions().map { it.identifier }
+        synchronized(ioLock) { ensureInstalledLocked() }
+        val active = synchronized(this) { requireNotNull(resources) }
+        return active.catalog.definitions().map { it.identifier }
     }
 
-    @Synchronized
     fun importPack(uri: Uri, progress: (Int) -> Unit, cancelled: () -> Boolean): List<String> {
+        synchronized(ioLock) { return importPackLocked(uri, progress, cancelled) }
+    }
+
+    private fun importPackLocked(uri: Uri, progress: (Int) -> Unit, cancelled: () -> Boolean): List<String> {
         val temporary = importPart
         var candidate: NativeGrain8Resources? = null
         try {
@@ -85,8 +105,15 @@ class GrainPackStore(context: Context) : Closeable {
             // This rename is the commit point. Cancellation is checked before
             // it; after it the successful installation is retained.
             check(temporary.renameTo(installed)) { "无法安装资源包，请检查存储空间" }
-            loader?.clear(); resources?.close()
-            resources=candidate; loader=newLoader; candidate=null
+            writeVerifiedStamp(installed)
+            val previousLoader: PhotoGrainLoader?
+            val previousResources: NativeGrain8Resources?
+            synchronized(this) {
+                previousLoader = loader; previousResources = resources
+                resources = candidate; loader = newLoader
+            }
+            candidate = null
+            previousLoader?.clear(); previousResources?.close()
             progress(100)
             return identifiers
         } finally {
@@ -94,30 +121,29 @@ class GrainPackStore(context: Context) : Closeable {
         }
     }
 
-    @Synchronized
     fun prepare(request: PhotoGrainRequest, targetDisplayWidth: Int = 0,
                 targetDisplayHeight: Int = 0): PhotoGrainLayer {
-        if (loader == null) {
-            ensureInstalled()
-            openResources()
-        }
-        return requireNotNull(loader).prepare(request, targetDisplayWidth, targetDisplayHeight)
+        currentLoader()?.let { return it.prepare(request, targetDisplayWidth, targetDisplayHeight) }
+        synchronized(ioLock) { ensureInstalledLocked() }
+        return requireNotNull(currentLoader()).prepare(request, targetDisplayWidth, targetDisplayHeight)
     }
 
-    private fun openResources(): NativeGrain8Resources {
-        resources?.let { return it }
+    /** Caller holds [ioLock]. */
+    private fun openResourcesLocked() {
+        if (resources != null && loader != null) return
         require(installed.isFile) { "缺少内置颗粒资源包" }
         val opened = NativeGrain8Resources.open(installed)
         try {
-            loader=PhotoGrainLoader.fromResources(opened); resources=opened
-            return opened
+            val newLoader = PhotoGrainLoader.fromResources(opened)
+            synchronized(this) { loader = newLoader; resources = opened }
         } catch (failure: Throwable) { opened.close(); throw failure }
     }
 
     /** Reuse a verified installation, otherwise restore the canonical bundled
      * asset. Never remove the previous file before the verified atomic commit. */
-    private fun ensureInstalled() {
-        if (resources != null && loader != null) return
+    /** Caller holds [ioLock]. */
+    private fun ensureInstalledLocked() {
+        if (loader != null && resources != null) return
         if (installed.isFile) {
             val verified = try {
                 requireVerified(installed)
@@ -127,7 +153,10 @@ class GrainPackStore(context: Context) : Closeable {
             } catch (_: IOException) {
                 false // An unreadable installation may also be replaced atomically.
             }
-            if (verified) return
+            if (verified) {
+                openResourcesLocked()
+                return
+            }
         }
         val temporary = bundledPart
         var candidate: NativeGrain8Resources? = null
@@ -136,16 +165,34 @@ class GrainPackStore(context: Context) : Closeable {
             candidate = NativeGrain8Resources.open(temporary)
             val newLoader = PhotoGrainLoader.fromResources(candidate)
             require(temporary.renameTo(installed)) { "无法安装内置颗粒资源包，请检查存储空间" }
-            loader?.clear(); resources?.close()
-            resources = candidate; loader = newLoader; candidate = null
+            writeVerifiedStamp(installed)
+            synchronized(this) { resources = candidate; loader = newLoader }
+            candidate = null
         } finally {
             candidate?.close()
             temporary.delete()
         }
     }
 
+    /** P14: hash the installed pack only when its (length, mtime) does not
+     * match the stamp written after a verified install. The stamp lives in
+     * app-private storage (one level above the pack, so the `grain/` directory
+     * still holds only the pack): it detects truncation or an unintended
+     * replacement without hashing 130 MB on every cold start, but it is not a
+     * defence against code already running as this app. */
+    private fun isStampFresh(file: File): Boolean = runCatching {
+        val parts = stampFile.readText().trim().split(':')
+        parts.size == 3 && parts[0].toLong() == file.length() &&
+            parts[1].toLong() == file.lastModified() && parts[2] == PACK_SHA256
+    }.getOrDefault(false)
+
+    private fun writeVerifiedStamp(file: File) {
+        runCatching { stampFile.writeText("${file.length()}:${file.lastModified()}:$PACK_SHA256") }
+    }
+
     private fun requireVerified(file: File) {
         require(file.length() == PACK_BYTES) { "已安装颗粒资源包大小不正确" }
+        if (isStampFresh(file)) return
         val digest = MessageDigest.getInstance("SHA-256")
         file.inputStream().use { input ->
             val buffer = ByteArray(64 * 1024)
@@ -156,6 +203,7 @@ class GrainPackStore(context: Context) : Closeable {
             }
         }
         require(digest.hexDigest() == PACK_SHA256) { "已安装颗粒资源包校验失败" }
+        writeVerifiedStamp(file)
     }
 
     private fun copyAndVerify(assets: AssetManager, name: String, destination: File) {
@@ -180,9 +228,11 @@ class GrainPackStore(context: Context) : Closeable {
         }
     }
 
-    @Synchronized
     override fun close() {
-        loader?.clear(); loader=null; resources?.close(); resources=null
+        val oldLoader: PhotoGrainLoader?
+        val oldResources: NativeGrain8Resources?
+        synchronized(this) { oldLoader = loader; oldResources = resources; loader = null; resources = null }
+        oldLoader?.clear(); oldResources?.close()
     }
 
     companion object {

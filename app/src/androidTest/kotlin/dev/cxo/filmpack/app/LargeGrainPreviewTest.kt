@@ -82,9 +82,11 @@ class LargeGrainPreviewTest : InstrumentationTestCase() {
     private fun launchActivity(monitor: Instrumentation.ActivityMonitor): MainActivity {
         // The legacy startActivitySync waits indefinitely and matches launch
         // intents exactly. A class monitor also accepts an external foreground launch.
+        // Resolve the installed applicationId (dbg side-by-side copy vs release
+        // identity) from the target context instead of hard-coding it.
         instrumentation.uiAutomation.executeShellCommand(
             "am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER " +
-                "-n dev.cxo.filmpack.app/.MainActivity"
+                "-n ${instrumentation.targetContext.packageName}/${MainActivity::class.java.name}"
         ).use {
             return monitor.waitForActivityWithTimeout(30_000) as? MainActivity
                 ?: throw AssertionError("MainActivity did not start within 30 seconds")

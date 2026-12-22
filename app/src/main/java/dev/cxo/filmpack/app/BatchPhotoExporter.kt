@@ -131,6 +131,32 @@ internal class BatchPhotoExporter(
         return runItems(items, destination, progress, cancelled)
     }
 
+    /** MP1: the grain layer for one photograph without decoding a preview
+     * bitmap. The layer is a pure function of the photograph's geometry
+     * (width/height/EXIF orientation/level); the preview decode the old code
+     * performed only to read those four numbers is gone. A RAW the calibrated
+     * routes reject keeps the established decodeGrainPreview chain, whose
+     * geometry comes from the fallback pixels. */
+    private fun prepareGrain(item: BatchPhotoItem, cancelled: () -> Boolean): PhotoGrainLayer? {
+        val settings = item.settings
+        if (!settings.grain.enabled) return null
+        val g = settings.grain
+        val identifier = g.resolve(settings.film, grainIdentifiers)
+        val source = item.uri
+        val geometry = engine.grainGeometry(source, cancelled = cancelled)
+        if (geometry != null) {
+            if (cancelled()) throw CancellationException()
+            return grainStore.prepare(engine.grainRequest(geometry, settings.film, identifier,
+                g.format, g.manualSize, g.intensity, g.seed, fullResolution = true))
+        }
+        val preview = engine.decodeGrainPreview(source, cancelled = cancelled)
+        try {
+            if (cancelled()) throw CancellationException()
+            return grainStore.prepare(engine.grainRequest(preview, settings.film, identifier,
+                g.format, g.manualSize, g.intensity, g.seed, fullResolution = true))
+        } finally { preview.bitmap.recycle() }
+    }
+
     fun runItems(items: List<BatchPhotoItem>, destination: BatchPhotoDestination,
                  progress: (BatchPhotoProgress) -> Unit, cancelled: () -> Boolean): BatchPhotoResult {
         val queue = items.distinctBy { it.uri }
@@ -139,56 +165,110 @@ internal class BatchPhotoExporter(
         val failures = mutableListOf<BatchPhotoFailure>()
         var succeeded = 0
         var stopped = false
-        for ((index, item) in queue.withIndex()) {
-            if (cancelled() || Thread.currentThread().isInterrupted) { stopped = true; break }
-            val source = item.uri
-            val settings = item.settings
-            val name = item.displayName?.takeIf { it.isNotBlank() } ?: sourceName(source)
-            fun report(value: Int) = progress(BatchPhotoProgress(index + 1, queue.size, name,
-                value.coerceIn(0, 100), succeeded, failures.size, SystemClock.elapsedRealtime() - started, source))
-            var output: Uri? = null
+        // MP2: one-photo lookahead. While photo N is being encoded, a single
+        // worker prepares photo N+1 (RAW decode / HEIC probe / grain layer).
+        // It is started only once photo N's source has been opened, so the
+        // engine's single-slot RAW caches are never rewritten under the running
+        // export. Errors are not fatal here: the main thread re-runs the same
+        // preparation synchronously and reports the real failure.
+        val lookahead = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+            Thread(task, "cxo-batch-lookahead").apply { isDaemon = true }
+        }
+        var prefetch: java.util.concurrent.Future<PhotoGrainLayer?>? = null
+        fun startLookahead(index: Int) {
+            if (prefetch != null || index >= queue.size) return
+            val next = queue[index]
+            prefetch = lookahead.submit(java.util.concurrent.Callable {
+                if (cancelled() || Thread.currentThread().isInterrupted) return@Callable null
+                engine.prefetchSource(next.uri, cancelled)
+                prepareGrain(next, cancelled)
+            })
+        }
+        fun takeLookahead(): PhotoGrainLayer? {
+            val future = prefetch ?: return null
+            prefetch = null
             try {
-                report(0)
-                engine.beginImport()
-                val grain = if (settings.grain.enabled) {
-                    val g = settings.grain
-                    val identifier = g.resolve(settings.film, grainIdentifiers)
-                    val preview = engine.decodeGrainPreview(source, cancelled = cancelled)
-                    try {
-                        if (cancelled()) throw CancellationException()
-                        grainStore.prepare(engine.grainRequest(preview, settings.film, identifier,
-                            g.format, g.manualSize, g.intensity, g.seed, fullResolution = true))
-                    } finally { preview.bitmap.recycle() }
-                } else null
-                if (cancelled()) throw CancellationException()
-                val created = destination.create(outputName(name, settings, index), settings.export.format.mimeType)
-                require(created != source) { "保存位置不能覆盖原照片" }
-                output = created
-                engine.export(source, settings.film, created, ::report, cancelled,
-                    settings.intensity, grain, settings.post, settings.export)
-                destination.finalize(created)
-                // Gallery apps with their own media index (MIUI Gallery) may not
-                // notice an externally-published MediaStore row while they are
-                // backgrounded. Explicitly scan the file so it appears without
-                // requiring a gallery restart. Non-MediaStore destinations ignore this.
-                if (destination is MediaStoreBatchPhotoDestination) {
-                    destination.mediaPath(created)?.let { path ->
-                        runCatching {
-                            MediaScannerConnection.scanFile(appContext, arrayOf(path), arrayOf("image/*"), null)
+                return future.get()
+            } catch (failure: java.util.concurrent.ExecutionException) {
+                throw failure.cause ?: failure
+            } catch (interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw CancellationException("批量导出已取消")
+            }
+        }
+        try {
+            for ((index, item) in queue.withIndex()) {
+                if (cancelled() || Thread.currentThread().isInterrupted) { stopped = true; break }
+                val source = item.uri
+                val settings = item.settings
+                val name = item.displayName?.takeIf { it.isNotBlank() } ?: sourceName(source)
+                fun report(value: Int) = progress(BatchPhotoProgress(index + 1, queue.size, name,
+                    value.coerceIn(0, 100), succeeded, failures.size, SystemClock.elapsedRealtime() - started, source))
+                var output: Uri? = null
+                try {
+                    report(0)
+                    val grain = if (prefetch != null) {
+                        // A prefetched photo already warmed the engine caches;
+                        // beginImport() would discard that warm state.
+                        try {
+                            takeLookahead()
+                        } catch (cancelledError: CancellationException) {
+                            throw cancelledError
+                        } catch (failure: Throwable) {
+                            if (cancelled() || Thread.currentThread().isInterrupted) throw CancellationException()
+                            DiagTrace.log("CXOPerf", "BATCH_LOOKAHEAD_RETRY uri=$source ${failure.message}")
+                            engine.beginImport()
+                            prepareGrain(item, cancelled)
+                        }
+                    } else {
+                        engine.beginImport()
+                        prepareGrain(item, cancelled)
+                    }
+                    if (cancelled()) throw CancellationException()
+                    val created = destination.create(outputName(name, settings, index), settings.export.format.mimeType)
+                    require(created != source) { "保存位置不能覆盖原照片" }
+                    output = created
+                    engine.export(source, settings.film, created, ::report, cancelled,
+                        settings.intensity, grain, settings.post, settings.export,
+                        onSourceReady = { startLookahead(index + 1) })
+                    destination.finalize(created)
+                    // Gallery apps with their own media index (MIUI Gallery) may not
+                    // notice an externally-published MediaStore row while they are
+                    // backgrounded. Explicitly scan the file so it appears without
+                    // requiring a gallery restart. Non-MediaStore destinations ignore this.
+                    if (destination is MediaStoreBatchPhotoDestination) {
+                        destination.mediaPath(created)?.let { path ->
+                            runCatching {
+                                MediaScannerConnection.scanFile(appContext, arrayOf(path), arrayOf("image/*"), null)
+                            }
                         }
                     }
+                    succeeded++
+                    report(100)
+                } catch (failure: Throwable) {
+                    // M4: never delete the destination when it aliases the source
+                    // (same physical file behind a different URI, e.g. the Android
+                    // 13 photo picker alias). Mirrors MainActivity's single-export
+                    // guard and exportInternal's "must not delete the refused
+                    // destination" contract.
+                    output?.let { created ->
+                        if (created != source && !engine.overwritesSource(source, created)) engine.deleteOutput(created)
+                    }
+                    if (cancelled() || failure is CancellationException || Thread.currentThread().isInterrupted) {
+                        stopped = true
+                        break
+                    }
+                    failures += BatchPhotoFailure(name, failureText(failure, "无法处理此照片"))
+                    report(100)
+                } finally {
+                    // A failure before the source opened never fired onSourceReady;
+                    // the next photo must still get its lookahead.
+                    if (!stopped && !cancelled()) startLookahead(index + 1)
                 }
-                succeeded++
-                report(100)
-            } catch (failure: Throwable) {
-                output?.let(engine::deleteOutput)
-                if (cancelled() || failure is CancellationException || Thread.currentThread().isInterrupted) {
-                    stopped = true
-                    break
-                }
-                failures += BatchPhotoFailure(name, failureText(failure, "无法处理此照片"))
-                report(100)
             }
+        } finally {
+            lookahead.shutdownNow()
+            runCatching { lookahead.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS) }
         }
         return BatchPhotoResult(queue.size, succeeded, failures.toList(), stopped,
             SystemClock.elapsedRealtime() - started)

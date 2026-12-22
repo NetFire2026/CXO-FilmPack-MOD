@@ -82,6 +82,7 @@ class RawHsvFilmRenderer(
             return
         }
         val filtered = colorStage?.let { FloatArray(3) }
+        val lookup = FloatArray(3)
         var i = 0
         while (i < source.size) {
             var r = source[i].toFloat() * RECIP
@@ -122,9 +123,13 @@ class RawHsvFilmRenderer(
             val hf = hc - hiIndex
             val vf = vc - vi
             val base = ((si * 91 + hiIndex) * 12 + vi) * 3
-            hue += interpolate(base, sf, hf, vf, 0)
-            val sat = saturation * interpolate(base, sf, hf, vf, 1)
-            val value = hi * interpolate(base, sf, hf, vf, 2)
+            // P34: one corner-weight computation feeds all three channels
+            // instead of three separate interpolate() calls. Same operations
+            // in the same order per channel, so the result stays bit-exact.
+            interpolate3(base, sf, hf, vf, lookup)
+            hue += lookup[0]
+            val sat = saturation * lookup[1]
+            val value = hi * lookup[2]
             hue %= 360f
             if (hue < 0f) hue += 360f
             val sector = hue / 60f
@@ -206,16 +211,21 @@ class RawHsvFilmRenderer(
         return (table[i] + (p - i) * (table[i + 1] - table[i])) * RECIP
     }
 
-    private fun interpolate(base: Int, s: Float, h: Float, v: Float, c: Int): Float {
-        val a = base + c
+    private fun interpolate3(base: Int, s: Float, h: Float, v: Float, out: FloatArray) {
         val sh = 91 * 12 * 3
         val hh = 12 * 3
-        val s0h0 = grid[a + 3] * v + grid[a] * (1f - v)
-        val s0h1 = grid[a + hh + 3] * v + grid[a + hh] * (1f - v)
-        val s1h0 = grid[a + sh + 3] * v + grid[a + sh] * (1f - v)
-        val s1h1 = grid[a + sh + hh + 3] * v + grid[a + sh + hh] * (1f - v)
-        return (s1h1 * h + s1h0 * (1f - h)) * s +
-            (s0h1 * h + s0h0 * (1f - h)) * (1f - s)
+        val oneV = 1f - v
+        val oneH = 1f - h
+        val oneS = 1f - s
+        var a = base
+        for (c in 0..2) {
+            val s0h0 = grid[a + 3] * v + grid[a] * oneV
+            val s0h1 = grid[a + hh + 3] * v + grid[a + hh] * oneV
+            val s1h0 = grid[a + sh + 3] * v + grid[a + sh] * oneV
+            val s1h1 = grid[a + sh + hh + 3] * v + grid[a + sh + hh] * oneV
+            out[c] = (s1h1 * h + s1h0 * oneH) * s + (s0h1 * h + s0h0 * oneH) * oneS
+            a++
+        }
     }
 
     private fun encode(x: Float): Short =

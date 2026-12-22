@@ -244,17 +244,19 @@ class RawStaticProviderProductTest : InstrumentationTestCase() {
         cameraName: String,
         token: String,
     ): android.graphics.Bitmap {
-        var rows = 0
+        // renderPreview splits rows across parallel chunk workers, so the
+        // callback is not invoked in row order; track visited rows as a set.
+        val rows = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
         val preview = pipeline.renderPreview(camera, choice, 96, 12_000, { false }) { row, width, y ->
-            assertEquals("$cameraName/$token row height", rows, y)
+            assertTrue("$cameraName/$token duplicate row $y", rows.add(y))
             assertEquals("$cameraName/$token RGB row", width * 3, row.size)
             assertTrue("$cameraName/$token finite preview working RGB",
                 row.all { it.isFinite() && it in 0f..1f })
             if (token in BW_FILMS) assertTrue("$cameraName/$token gray before CMM",
                 (row.indices step 3).all { row[it] == row[it + 1] && row[it] == row[it + 2] })
-            rows++
         }
-        assertTrue("$cameraName/$token preview rows", rows > 0)
+        assertTrue("$cameraName/$token preview rows", rows.isNotEmpty())
+        assertEquals("$cameraName/$token every output row", preview.height, rows.size)
         assertTrue("$cameraName/$token preview width", preview.width in 1..96)
         assertTrue("$cameraName/$token preview height", preview.height in 1..96)
         assertTrue("$cameraName/$token preview pixel budget", preview.width.toLong() * preview.height <= 12_000)

@@ -31,6 +31,16 @@ internal object PhotoIdentity {
                     if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) size = cursor.getLong(sizeIndex)
                     val modifiedIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
                     if (modifiedIndex >= 0 && !cursor.isNull(modifiedIndex)) modified = cursor.getLong(modifiedIndex)
+                    // L11: MediaStore rows expose DATE_MODIFIED, not the SAF
+                    // COLUMN_LAST_MODIFIED name; without this fallback their
+                    // modified stayed -1 and in-place edits were never noticed.
+                    if (modified < 0) {
+                        val mediaIndex = cursor.getColumnIndex("date_modified")
+                        if (mediaIndex >= 0 && !cursor.isNull(mediaIndex)) {
+                            val seconds = cursor.getLong(mediaIndex)
+                            if (seconds > 0L) modified = seconds * 1000L
+                        }
+                    }
                 }
             }
         } catch (ignored: Exception) {

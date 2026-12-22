@@ -24,12 +24,25 @@ class RawRgbFilmRenderer(
         }
     }
 
+    /** Exact native port of the loop below. Null means "use the Kotlin reference".
+     *  Created after the init validation so a rejected grid never publishes a
+     *  native snapshot or a "ready" status. */
+    private val native = RawRgbFilmNative.create(grid, runtimeBw)
+
     /** Interleaved nonnegative signed Q15. Exact in-place use is supported. */
     fun renderQ15(source: ShortArray, destination: ShortArray, intensity: Int = 100) {
         require(intensity in 0..200) { "Expected rendering intensity in 0..200" }
         val strength = min(intensity, 100) / 100f
+        // The nonnegative Q15 invariant is the producer's (RawSensorToWorking),
+        // and asserting it here meant a second full pass over a 145M-element
+        // export; see RawHsvFilmRenderer. Covered by tests.
         require(source.size % 3 == 0 && destination.size == source.size)
-        require(source.all { it >= 0 }) { "Expected nonnegative linear working Q15" }
+        val kernel = native
+        if (kernel != null) {
+            kernel.renderQ15(source, destination, intensity)
+            return
+        }
+        val interpolated = FloatArray(3)
         var offset = 0
         while (offset < source.size) {
             val red = source[offset].toFloat() * RECIP * 63f
@@ -41,9 +54,10 @@ class RawRgbFilmRenderer(
             val redFraction = red - redIndex
             val greenFraction = green - greenIndex
             val blueFraction = blue - blueIndex
-            var rr = interpolate(redIndex, greenIndex, blueIndex, redFraction, greenFraction, blueFraction, 0)
-            var gg = interpolate(redIndex, greenIndex, blueIndex, redFraction, greenFraction, blueFraction, 1)
-            var bb = interpolate(redIndex, greenIndex, blueIndex, redFraction, greenFraction, blueFraction, 2)
+            interpolate3(redIndex, greenIndex, blueIndex, redFraction, greenFraction, blueFraction, interpolated)
+            var rr = interpolated[0]
+            var gg = interpolated[1]
+            var bb = interpolated[2]
             // Blend before clamping: RGB grids may legitimately overshoot.
             if (strength < 1f) {
                 val baseR = source[offset].toFloat() * RECIP
@@ -75,30 +89,36 @@ class RawRgbFilmRenderer(
         }
     }
 
-    private fun interpolate(
+    /** One pass over the eight corners for all three components. Every channel
+     * keeps the original per-channel multiply/add order bit for bit; only the
+     * repeated corner indexing and weight computation are shared. */
+    private fun interpolate3(
         red: Int,
         green: Int,
         blue: Int,
         redFraction: Float,
         greenFraction: Float,
         blueFraction: Float,
-        channel: Int,
-    ): Float {
-        val b00 = at(red, green, blue, channel) * (1f - blueFraction) +
-            at(red, green, blue + 1, channel) * blueFraction
-        val b01 = at(red, green + 1, blue + 1, channel) * blueFraction +
-            (1f - blueFraction) * at(red, green + 1, blue, channel)
-        val b10 = at(red + 1, green, blue + 1, channel) * blueFraction +
-            (1f - blueFraction) * at(red + 1, green, blue, channel)
-        val b11 = at(red + 1, green + 1, blue + 1, channel) * blueFraction +
-            (1f - blueFraction) * at(red + 1, green + 1, blue, channel)
-        val greenAtRedOne = b11 * greenFraction + (1f - greenFraction) * b10
-        val greenAtRedZero = b01 * greenFraction + (1f - greenFraction) * b00
-        return greenAtRedOne * redFraction + (1f - redFraction) * greenAtRedZero
+        out: FloatArray,
+    ) {
+        val base = ((blue * 65 + green) * 65 + red) * 4
+        val blueInv = 1f - blueFraction
+        val greenInv = 1f - greenFraction
+        val redInv = 1f - redFraction
+        for (channel in 0 until 3) {
+            val b00 = grid[base + channel] * blueInv +
+                grid[base + BLUE_STEP + channel] * blueFraction
+            val b01 = grid[base + GREEN_STEP + BLUE_STEP + channel] * blueFraction +
+                blueInv * grid[base + GREEN_STEP + channel]
+            val b10 = grid[base + RED_STEP + BLUE_STEP + channel] * blueFraction +
+                blueInv * grid[base + RED_STEP + channel]
+            val b11 = grid[base + RED_STEP + GREEN_STEP + BLUE_STEP + channel] * blueFraction +
+                blueInv * grid[base + RED_STEP + GREEN_STEP + channel]
+            val greenAtRedOne = b11 * greenFraction + greenInv * b10
+            val greenAtRedZero = b01 * greenFraction + greenInv * b00
+            out[channel] = greenAtRedOne * redFraction + redInv * greenAtRedZero
+        }
     }
-
-    private fun at(red: Int, green: Int, blue: Int, channel: Int): Float =
-        grid[((blue * 65 + green) * 65 + red) * 4 + channel]
 
     private fun encode(value: Float): Short =
         Math.rint((value.coerceIn(0f, 1f) * 32767f).toDouble()).toInt().toShort()
@@ -106,5 +126,8 @@ class RawRgbFilmRenderer(
     private companion object {
         const val RECIP = 1f / 32767f
         const val EPS = 1.1920928955078125e-7f
+        const val RED_STEP = 4
+        const val GREEN_STEP = 65 * 4
+        const val BLUE_STEP = 65 * 65 * 4
     }
 }

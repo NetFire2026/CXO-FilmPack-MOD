@@ -33,12 +33,8 @@ class IntensityUiTest : ForegroundEditorTest() {
         assertTrue("processor did not initialize", waitUntil {
             findTagged(activity, "choose_film")?.isEnabled == true
         })
-        expandControls(activity)
-        val slider = findTagged(activity, "intensity_slider") as SeekBar
-        assertEquals(200, slider.max)
-        assertEquals(100, slider.progress)
-        assertEquals("强度 100", (findTagged(activity, "intensity_value") as TextView).text.toString())
-
+        // The editor body is GONE until a photo is loaded; only then does the
+        // drawer have a measured height to expand into.
         instrumentation.runOnMainSync {
             activity.loadPhoto(Uri.parse("content://dev.cxo.filmpack.app.test.photos/photo-mosaic.png"))
         }
@@ -46,6 +42,11 @@ class IntensityUiTest : ForegroundEditorTest() {
         assertTrue("photo did not render", waitUntil {
             preview.drawable is BitmapDrawable && preview.contentDescription == "胶片效果预览"
         })
+        expandControls(activity)
+        val slider = findTagged(activity, "intensity_slider") as SeekBar
+        assertEquals(200, slider.max)
+        assertEquals(100, slider.progress)
+        assertEquals("强度 100", (findTagged(activity, "intensity_value") as TextView).text.toString())
         val baseline = previewFingerprint(preview)
 
         // A real DPAD event is reported as fromUser=true by the glass slider, like keyboard and
@@ -87,10 +88,10 @@ class IntensityUiTest : ForegroundEditorTest() {
         assertTrue("processor did not initialize", waitUntil {
             findTagged(activity, "choose_film")?.isEnabled == true
         })
-        expandControls(activity)
-        val slider = findTagged(activity, "intensity_slider") as SeekBar
         instrumentation.runOnMainSync { activity.loadPhoto(Uri.parse("content://dev.cxo.filmpack.app.test.photos/photo-mosaic.png")) }
         assertTrue(waitUntil { findTagged(activity,"export_photo")!!.isEnabled })
+        expandControls(activity)
+        val slider = findTagged(activity, "intensity_slider") as SeekBar
         instrumentation.runOnMainSync { slider.progress = 25 }
         assertTrue(waitUntil { findTagged(activity,"export_photo")!!.isEnabled })
         val monitor = instrumentation.addMonitor(MainActivity::class.java.name,null,false)
@@ -109,9 +110,9 @@ class IntensityUiTest : ForegroundEditorTest() {
     fun testSavedPhotoUsesChosenStrength() {
         val activity = activity
         assertTrue(waitUntil { findTagged(activity,"choose_film")!!.isEnabled })
-        expandControls(activity)
         instrumentation.runOnMainSync { activity.loadPhoto(Uri.parse("content://dev.cxo.filmpack.app.test.photos/photo-mosaic.png")) }
         assertTrue(waitUntil { findTagged(activity,"export_photo")!!.isEnabled })
+        expandControls(activity)
         val slider = findTagged(activity,"intensity_slider") as SeekBar
         instrumentation.runOnMainSync { slider.progress = 50 }
         assertTrue(waitUntil { findTagged(activity,"export_photo")!!.isEnabled })

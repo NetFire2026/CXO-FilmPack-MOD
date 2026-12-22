@@ -53,7 +53,11 @@ add_library(cxo_raw_vendor STATIC ${RAW_SOURCES})
 set_target_properties(cxo_raw_vendor PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(cxo_raw_vendor PUBLIC "${RAW_SOURCE}")
 target_compile_definitions(cxo_raw_vendor PUBLIC LIBRAW_NODLL LIBRAW_USE_AUTOPTR USE_ZLIB)
-target_compile_options(cxo_raw_vendor PRIVATE -O3)
+# P7: vendored LibRaw's OpenMP pragmas (AHD/X-Trans demosaic and the unpack
+# decoders). The runtime is linked statically into libcxo_raw below, so no
+# libomp.so is added to the APK. raw_bridge.cpp caps the team size per decode
+# from the `debug.cxo.omp` property (see librawOmpThreads()).
+target_compile_options(cxo_raw_vendor PRIVATE -O3 -fopenmp)
 target_link_libraries(cxo_raw_vendor PUBLIC z)
 # Upstream libjpeg-turbo explicitly forbids add_subdirectory(). Build its pinned,
 # local source separately; no network access is performed by this build.
@@ -161,9 +165,11 @@ target_link_libraries(cxo_flashraw_fallback PUBLIC cxo_flashraw)
 
 add_library(cxo_raw SHARED raw_bridge.cpp apple_proraw_bridge.cpp dng_shape.cpp)
 target_compile_features(cxo_raw PRIVATE cxx_std_17)
-target_compile_options(cxo_raw PRIVATE -O3 -Wall -Wextra -Werror)
+# -fopenmp defines _OPENMP so raw_bridge.cpp can size the LibRaw team.
+target_compile_options(cxo_raw PRIVATE -O3 -Wall -Wextra -Werror -fopenmp)
 cxo_hide_symbols(cxo_raw)
-target_link_options(cxo_raw PRIVATE -Wl,-z,max-page-size=16384)
+# P7: link the static OpenMP runtime into libcxo_raw (no libomp.so NEEDED).
+target_link_options(cxo_raw PRIVATE -Wl,-z,max-page-size=16384 -fopenmp -static-openmp)
 target_link_libraries(cxo_raw PRIVATE cxo_raw_vendor cxo_dng_sdk cxo_flashraw_fallback jxl jxl_threads)
 
 if(NOT ANDROID_ABI STREQUAL "arm64-v8a")
@@ -173,9 +179,12 @@ if(NOT ANDROID_ABI STREQUAL "arm64-v8a")
     add_library(cxo_jpeg SHARED unsupported.cpp)
     add_library(cxo_pack SHARED unsupported.cpp)
     add_library(cxo_rawhsv SHARED unsupported.cpp)
+    add_library(cxo_rawrgb SHARED unsupported.cpp)
+    add_library(cxo_grain SHARED unsupported.cpp)
     add_library(cxo_cmm SHARED unsupported.cpp)
+    add_library(cxo_post SHARED unsupported.cpp)
     add_library(cxo_resample SHARED unsupported.cpp)
-    foreach(_cxo_target cxo_pack cxo_film cxo_entry cxo_jpeg cxo_rawhsv cxo_cmm cxo_resample)
+    foreach(_cxo_target cxo_pack cxo_film cxo_entry cxo_jpeg cxo_rawhsv cxo_rawrgb cxo_grain cxo_cmm cxo_post cxo_resample)
         cxo_hide_symbols(${_cxo_target})
         target_link_options(${_cxo_target} PRIVATE -Wl,-z,max-page-size=16384)
     endforeach()
@@ -208,6 +217,26 @@ cxo_hide_symbols(cxo_rawhsv)
 target_link_options(cxo_rawhsv PRIVATE -Wl,-z,max-page-size=16384)
 target_link_libraries(cxo_rawhsv PRIVATE m)
 
+# Exact RAW RGB0 film kernel. Same rounding discipline as cxo_rawhsv: no FMA,
+# no fast-math, ties-to-even, so the ARM64 output matches the Kotlin reference.
+add_library(cxo_rawrgb SHARED raw_rgb.cpp)
+target_compile_features(cxo_rawrgb PRIVATE cxx_std_17)
+target_include_directories(cxo_rawrgb PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_options(cxo_rawrgb PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off -frounding-math -fno-math-errno)
+cxo_hide_symbols(cxo_rawrgb)
+target_link_options(cxo_rawrgb PRIVATE -Wl,-z,max-page-size=16384)
+target_link_libraries(cxo_rawrgb PRIVATE m)
+
+# Exact grain patch kernel (NativeGrain8Patch). Integer arithmetic plus one
+# float<->Q15 ties-to-even rounding step: no fast-math, no FMA.
+add_library(cxo_grain SHARED grain.cpp)
+target_compile_features(cxo_grain PRIVATE cxx_std_17)
+target_include_directories(cxo_grain PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_options(cxo_grain PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off -frounding-math -fno-math-errno)
+cxo_hide_symbols(cxo_grain)
+target_link_options(cxo_grain PRIVATE -Wl,-z,max-page-size=16384)
+target_link_libraries(cxo_grain PRIVATE m)
+
 add_library(cxo_entry SHARED entry.cpp)
 target_compile_features(cxo_entry PRIVATE cxx_std_17)
 # Preserve all binary32 rounding points except the explicitly recovered FMA.
@@ -235,10 +264,22 @@ target_compile_options(cxo_cmm PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-math 
 cxo_hide_symbols(cxo_cmm)
 target_link_options(cxo_cmm PRIVATE -Wl,-z,max-page-size=16384)
 
+# Exact per-pixel post transform evaluator behind PostProcessTransform
+# (see post.cpp): 65^3 tetrahedral sampling and the RAW gain-table lookup.
+# Same rounding discipline as cxo_film: no FMA, no fast-math, so the ARM64
+# output matches the Kotlin reference bit for bit.
+add_library(cxo_post SHARED post.cpp)
+target_compile_features(cxo_post PRIVATE cxx_std_17)
+target_compile_options(cxo_post PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off -frounding-math)
+cxo_hide_symbols(cxo_post)
+target_link_options(cxo_post PRIVATE -Wl,-z,max-page-size=16384)
+
 # Exact area downscale kernel behind ExportImageWriter.AreaRows (see
-# resample.cpp). The vertical pass runs in int32: 16 source pixels per NEON
-# iteration, scalar tail; the horizontal pass is scalar with exact int64
-# rounding. Output matches the Kotlin reference bit for bit.
+# resample.cpp). Both passes accumulate in int64 and both scalar and ARM64
+# kernels evaluate the same accumulation (the sRGB table lookup per channel is
+# a gather NEON cannot widen in one instruction, so the NEON entry is kept as
+# an alias for the existing scalar/NEON differential tests). Output matches
+# the Kotlin reference bit for bit.
 add_library(cxo_resample SHARED resample.cpp)
 target_compile_features(cxo_resample PRIVATE cxx_std_17)
 target_compile_options(cxo_resample PRIVATE -O3 -Wall -Wextra -Werror)

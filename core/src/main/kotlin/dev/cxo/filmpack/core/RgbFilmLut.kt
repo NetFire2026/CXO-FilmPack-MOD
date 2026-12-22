@@ -54,11 +54,15 @@ class RgbFilmLut(
         }
         x[3] = x[0]; x[4] = x[1]; x[5] = x[2]
         trilinear(x[0], x[1], x[2], x, 6)
-        for (c in 0..2) x[c] = (x[3 + c] + (x[6 + c] - x[3 + c]) * strength).coerceIn(0f, 1f)
+        for (c in 0..2) x[c] = x[6 + c]
+        // M1: same order as the native RGB kernel and HsvFilmLut — de-saturate
+        // before blending so the strength slider fades BW in instead of forcing
+        // 100% BW below strength 1. Full strength is unchanged.
         if (runtimeBw) {
-            val gray = x[0] * .390625f + x[1] * .546875f + x[2] * .0625f
+            val gray = (x[0] * .390625f + 0f + x[1] * .546875f) + x[2] * .0625f
             x[0] = gray; x[1] = gray; x[2] = gray
         }
+        for (c in 0..2) x[c] = (x[3 + c] + (x[c] - x[3 + c]) * strength).coerceIn(0f, 1f)
         if (jpegToneMode == 1) {
             rational(x, false)
         }

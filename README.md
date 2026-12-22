@@ -11,7 +11,7 @@ Android 胶片照片编辑器 · RAW 显影 · 颗粒 · 后处理
 ![Kotlin](https://img.shields.io/badge/Kotlin-NDK-967db4)
 [![License](https://img.shields.io/badge/许可-禁止商用-a57762)](LICENSE)
 
-**[下载 MOD 1.2.2](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/latest)** · [English](README.en.md) · [更新记录](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases) · [反馈问题](https://github.com/NetFire2026/CXO-FilmPack-MOD/issues)
+**[下载 MOD 1.2.3](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/latest)** · [English](README.en.md) · [更新记录](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases) · [反馈问题](https://github.com/NetFire2026/CXO-FilmPack-MOD/issues)
 
 在 Android 上给照片加入胶片色彩与颗粒。从相机 RAW 开始显影，也可以直接编辑 JPEG、PNG 和 HEIC。照片在设备上处理，无需上传。
 
@@ -91,7 +91,7 @@ CXO Film Pack：https://github.com/Macchen666816/CXO-FilmPack
 
 ## 安装
 
-在 [Releases](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/latest) 下载最新 MOD 版 APK（`CXO-FilmPack-MOD-1.2.2-*.apk`），允许安装来自该来源的应用后打开。MOD 包名为 `dev.cxo.filmpack.mod`，可与官方版（`dev.cxo.filmpack.app`）并存安装；从旧 MOD 版覆盖升级保留应用数据。
+在 [Releases](https://github.com/NetFire2026/CXO-FilmPack-MOD/releases/latest) 下载最新 MOD 版 APK（`CXO-FilmPack-MOD-1.2.3-*.apk`），允许安装来自该来源的应用后打开。MOD 包名为 `dev.cxo.filmpack.mod`，可与官方版（`dev.cxo.filmpack.app`）并存安装；从旧 MOD 版覆盖升级保留应用数据。
 
 APK 已内置颗粒资源，日常使用无需另装资源包。图库记录原图位置和编辑配方，原文件需保留在授权位置；它不会复制或备份原图。
 

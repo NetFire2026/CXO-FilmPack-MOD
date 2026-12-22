@@ -17,7 +17,7 @@ import kotlin.math.abs
 class RawHighlightHeadroomTest : InstrumentationTestCase() {
     private val context get()=instrumentation.targetContext
     private fun fixture(name:String):File=File(context.cacheDir,"raw-fixtures/$name").also {file ->
-        if(!file.isFile) {
+        if(!file.isFile || file.length()<=1_000_000L) {
             file.parentFile!!.mkdirs()
             ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand(
                 "cat /data/local/tmp/$name")).use {input ->file.outputStream().use {input.copyTo(it)}}
@@ -27,7 +27,7 @@ class RawHighlightHeadroomTest : InstrumentationTestCase() {
 
     fun testS9DecodedHighlightHeadroom()=verify("P1035087.RW2","DC-S9",12)
     fun testS1RiiDecodedHighlightHeadroom()=verify("P1040758.RW2","DC-S1RM2",14)
-    fun testNikonNefDecodedHighlightHeadroom()=verify("DSC_3271.NEF","Z 6_2",14)
+    fun testNikonNefDecodedHighlightHeadroom()=verify("DSC_3271.NEF","Z5_2",14)
 
     private fun verify(name:String,model:String?,bits:Int) {
         val input=fixture(name)

@@ -4,6 +4,7 @@ import android.app.AlertDialog
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
@@ -49,8 +50,47 @@ class SheetSafetyTest : ForegroundEditorTest() {
         snapshotReady = false
         check(backup.deleteRecursively())
     }
+    /**
+     * A connected/emulated hardware keyboard makes the system refuse
+     * showSoftInput() unless "Show on-screen keyboard while a hardware
+     * keyboard is connected" is on (Settings.Secure
+     * show_ime_with_hard_keyboard). The IME test needs the real keyboard to
+     * actually appear, so turn that setting on for the run (via the test
+     * shell, the app cannot write secure settings) and restore the previous
+     * value afterwards.
+     */
+    private var originalShowImeWithHardware: String? = null
+    private var changedShowImeWithHardware = false
+
+    private fun shellSetting(args: String): String =
+        ParcelFileDescriptor.AutoCloseInputStream(
+            instrumentation.uiAutomation.executeShellCommand("settings $args")
+        ).use { it.readBytes().toString(Charsets.UTF_8) }.trim()
+
+    private fun enableSoftKeyboardWithHardware() {
+        val current = runCatching { shellSetting("get secure show_ime_with_hard_keyboard") }.getOrNull()
+        if (current == "1") return
+        originalShowImeWithHardware = current
+        runCatching { shellSetting("put secure show_ime_with_hard_keyboard 1") }.getOrNull()
+        changedShowImeWithHardware = true
+    }
+
+    private fun restoreSoftKeyboardSetting() {
+        if (!changedShowImeWithHardware) return
+        val original = originalShowImeWithHardware
+        runCatching {
+            if (original.isNullOrEmpty() || original == "null") {
+                shellSetting("delete secure show_ime_with_hard_keyboard")
+            } else {
+                shellSetting("put secure show_ime_with_hard_keyboard $original")
+            }
+        }
+        changedShowImeWithHardware = false
+    }
+
     override fun setUp() {
         super.setUp()
+        enableSoftKeyboardWithHardware()
         backup = File(context.cacheDir, "sheet-safety-original-${System.nanoTime()}")
         check(backup.mkdirs())
         val files = catalogFiles()
@@ -91,7 +131,10 @@ class SheetSafetyTest : ForegroundEditorTest() {
                 }
             }
             restore()
-        } finally { super.tearDown() }
+        } finally {
+            restoreSoftKeyboardSetting()
+            super.tearDown()
+        }
     }
     private fun ui(block: () -> Unit) {
         var error: Throwable? = null

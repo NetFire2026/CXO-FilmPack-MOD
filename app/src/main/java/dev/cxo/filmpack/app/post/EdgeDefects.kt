@@ -34,6 +34,25 @@ object EdgeDefects {
         // preview or export. Loading a recipe switches such an effect off.
         val choice=catalog(context).firstOrNull {it.id==settings.id}
             ?: return null.also { Log.w("CXOPerf","EDGE unknown id=${settings.id}") }
+        val texture=texture(context,choice)
+        return Renderer(texture.pixels,texture.width,texture.height,choice,settings,width,height,orientation)
+    }
+
+    // A-2: decoded textures are immutable, so they are decoded once per asset
+    // and shared by every Renderer. Previously each preview frame and each
+    // export re-decoded the PNG. Keyed by asset path: the sample size is a pure
+    // function of the asset's own bounds, so one entry per asset is exact.
+    // Access-ordered and bounded by entry count and bytes so a long session
+    // cannot pin every 1024 px map in memory.
+    private class Texture(val pixels:IntArray,val width:Int,val height:Int)
+    private const val MAX_TEXTURE_ENTRIES=8
+    private const val MAX_TEXTURE_BYTES=32*1024*1024
+    private val textureLock=Any()
+    // Access-ordered: the eldest entry is the least recently used texture.
+    private val textures=LinkedHashMap<String,Texture>(8,0.75f,true)
+    private var textureBytes=0
+    private fun texture(context:Context,choice:EdgeDefectChoice):Texture=synchronized(textureLock) {
+        textures[choice.asset]?.let {return it}
         // Keep decoding bounded regardless of photograph dimensions; original
         // texture files stay intact in assets. Both preview/export use same map.
         val bounds=BitmapFactory.Options().apply {inJustDecodeBounds=true}
@@ -45,9 +64,17 @@ object EdgeDefects {
             ?: error("Cannot decode edge defect ${choice.id}")
         val pixels=IntArray(bitmap.width*bitmap.height)
         bitmap.getPixels(pixels,0,bitmap.width,0,0,bitmap.width,bitmap.height)
-        val renderer=Renderer(pixels,bitmap.width,bitmap.height,choice,settings,width,height,orientation)
+        val decoded=Texture(pixels,bitmap.width,bitmap.height)
         bitmap.recycle()
-        return renderer
+        while(textures.isNotEmpty() &&
+            (textures.size>=MAX_TEXTURE_ENTRIES || textureBytes+decoded.pixels.size>MAX_TEXTURE_BYTES)) {
+            val oldest=textures.entries.iterator().next()
+            textureBytes-=oldest.value.pixels.size
+            textures.remove(oldest.key)
+        }
+        textures[choice.asset]=decoded
+        textureBytes+=decoded.pixels.size
+        decoded
     }
 
     /** Immutable texture state. applyRow is safe on independent worker buffers. */

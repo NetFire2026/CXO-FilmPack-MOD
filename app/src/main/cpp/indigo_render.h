@@ -166,25 +166,52 @@ struct RowContext {
     int height() const { return bounds.H(); }
 };
 
-// Renders every row, invoking check() before each row and sink(planarRow)
-// after each processed row. planarRow is width*3 floats: R | G | B planes.
-// Throws dng_exception (user cancellation included) on failure.
-template <class Check, class Sink>
-void RenderRows(const RowContext &ctx, Check check, Sink sink) {
-    const int width = ctx.width();
-    const int height = ctx.height();
-    const size_t maskedCount = (!ctx.tablesData || ctx.tablesData->IsNOP())
-        ? 0 : ctx.tablesData->fMaskedTableData.size();
-    const bool useSequential = maskedCount > 0 && ctx.tablesData->fUseSequentialMethod;
-    const size_t tempPlanes = useSequential ? maskedCount : maskedCount * 4;
+// Per-thread row buffers. One scratch is reused for every row a thread
+// renders; the parallel writer (apple_proraw_bridge.cpp, P10-3) gives each
+// worker its own scratch so rows are independent of each other.
+struct RowScratch {
+    std::vector<float> row;    // width*3 planar R|G|B
+    std::vector<float> temp;   // tempPlanes*width
+};
 
-    std::vector<float> row(size_t(width) * 3);      // planar R|G|B
-    std::vector<float> temp(tempPlanes * size_t(width));
+// Table-driven row state, derived once per call from ctx.
+struct RowTables {
+    size_t maskedCount = 0;
+    bool useSequential = false;
+    size_t tempPlanes = 0;
+};
+
+inline RowTables PrepareRowTables(const RowContext &ctx) {
+    RowTables tables;
+    tables.maskedCount = (!ctx.tablesData || ctx.tablesData->IsNOP())
+        ? 0 : ctx.tablesData->fMaskedTableData.size();
+    tables.useSequential = tables.maskedCount > 0 && ctx.tablesData->fUseSequentialMethod;
+    tables.tempPlanes = tables.useSequential ? tables.maskedCount : tables.maskedCount * 4;
+    return tables;
+}
+
+inline void PrepareRowScratch(const RowContext &ctx, const RowTables &tables,
+                              RowScratch &scratch) {
+    scratch.row.assign(size_t(ctx.width()) * 3, 0.0f);
+    scratch.temp.assign(tables.tempPlanes * size_t(ctx.width()), 0.0f);
+}
+
+// Renders row y (offset from ctx.bounds.t) in place: reads the Stage3 row,
+// applies zero offset, camera->ProPhoto, hue/sat map, gain map, baseline
+// exposure, look table, tone curve and RGBTables, leaving linear ProPhoto in
+// scratch.row (planar R|G|B). Depends only on (ctx, y) and scratch, so
+// different rows can run concurrently on separate scratches.
+inline void RenderRow(const RowContext &ctx, int y, const RowTables &tables,
+                      RowScratch &scratch) {
+    const int width = ctx.width();
+    const size_t maskedCount = tables.maskedCount;
+    const bool useSequential = tables.useSequential;
+    const size_t tempPlanes = tables.tempPlanes;
+    std::vector<float> &row = scratch.row;
+    std::vector<float> &temp = scratch.temp;
     float *const out[3] = {row.data(), row.data() + width,
                            row.data() + 2 * width};
-
-    for (int y = 0; y < height; ++y) {
-        check();
+    {
         const dng_rect rowArea(ctx.bounds.t + y, ctx.bounds.l,
                                ctx.bounds.t + y + 1, ctx.bounds.r);
         dng_pixel_buffer src;
@@ -330,7 +357,22 @@ void RenderRows(const RowContext &ctx, Check check, Sink sink) {
                                                                  rowArea, 0, ctx.overrange);
             }
         }
-        sink(row.data());
+    }
+}
+
+// Renders every row, invoking check() before each row and sink(planarRow)
+// after each processed row. planarRow is width*3 floats: R | G | B planes.
+// Throws dng_exception (user cancellation included) on failure.
+template <class Check, class Sink>
+void RenderRows(const RowContext &ctx, Check check, Sink sink) {
+    const RowTables tables = PrepareRowTables(ctx);
+    RowScratch scratch;
+    PrepareRowScratch(ctx, tables, scratch);
+    const int height = ctx.height();
+    for (int y = 0; y < height; ++y) {
+        check();
+        RenderRow(ctx, y, tables, scratch);
+        sink(scratch.row.data());
     }
 }
 

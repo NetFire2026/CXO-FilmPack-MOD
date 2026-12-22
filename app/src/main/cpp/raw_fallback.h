@@ -18,6 +18,7 @@
 //     OETF (applied by raw_bridge.cpp on the linear cache).
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 
@@ -46,5 +47,10 @@ Outcome decodeCamera(const char *in, const char *out, int (*progress)(void *), v
 bool probe(const char *in, int (*progress)(void *), void *progressData);
 
 inline const char *decoderTag() { return "flashraw-0.7.0"; }
+
+// L18: number of handles deliberately abandoned instead of closed (see
+// abandon() in flashraw_fallback.cpp). Bounded (one per rejected file per
+// process), exposed only as a diagnostic counter.
+uint64_t abandonedHandleCount();
 
 }  // namespace cxo_fallback

@@ -24,12 +24,10 @@ internal class RegionSrgbPhoto private constructor(
     private val input: InputStream?,
     private val decoder: BitmapRegionDecoder?,
     private val native: NativeJpegSourceHandle?,
-    val orientation: Int,
-    val width: Int,
-    val height: Int,
-) : Closeable {
-    val displayWidth: Int get() = if (orientation >= 5) height else width
-    val displayHeight: Int get() = if (orientation >= 5) width else height
+    override val orientation: Int,
+    override val width: Int,
+    override val height: Int,
+) : SrgbRowSource {
     private val stripHeight = minOf(256,maxOf(16,(2_097_152/width/16)*16))
     private var strip: Bitmap? = null
     private var stripTop = -1
@@ -38,7 +36,7 @@ internal class RegionSrgbPhoto private constructor(
         inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
     }
 
-    fun readRows(top: Int, count: Int, argb: IntArray) {
+    override fun readRows(top: Int, count: Int, argb: IntArray) {
         // Overflow-safe: width*count must not wrap before the buffer check.
         require(top >= 0 && count > 0 && top + count <= height &&
             argb.size.toLong() >= width.toLong() * count)

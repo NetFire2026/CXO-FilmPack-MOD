@@ -111,6 +111,76 @@ class ExportExifTest : InstrumentationTestCase() {
         }
     }
 
+    /** M14: cancellation must abort the EXIF read and copy-back instead of
+     *  finishing the whole stage; the caller then deletes the output. */
+    fun testCancelledExifApplyAndReadThrowCancellation() {
+        val output = temporaryJpeg()
+        try {
+            ExifInterface(output.path).apply {
+                setAttribute(ExifInterface.TAG_MAKE, "Google")
+                saveAttributes()
+            }
+            val attributes = ExportExif.read(context, Uri.fromFile(output))
+            assertTrue(attributes.containsKey(ExifInterface.TAG_MAKE))
+            val cancelledRead = runCatching {
+                ExportExif.read(context, Uri.fromFile(output)) { true }
+            }.exceptionOrNull()
+            assertTrue("cancelled read must throw CancellationException: $cancelledRead",
+                cancelledRead is java.util.concurrent.CancellationException)
+            val cancelledApply = runCatching {
+                ExportExif.apply(context, Uri.fromFile(output), attributes, 1) { true }
+            }.exceptionOrNull()
+            assertTrue("cancelled apply must throw CancellationException: $cancelledApply",
+                cancelledApply is java.util.concurrent.CancellationException)
+            // The output is untouched because cancellation happened before staging.
+            assertEquals("Google", ExifInterface(output.path).getAttribute(ExifInterface.TAG_MAKE))
+        } finally {
+            output.delete()
+        }
+    }
+
+    /** B-4: the production path encodes straight into a staged cache file
+     * and [ExportExif.commit] adds the tags there and copies to the
+     * destination once. `apply` is now a thin wrapper over that same path. */
+    fun testStageCommitWritesMetadataInOneDestinationPass() {
+        val output = temporaryJpeg()
+        val staged = ExportExif.stage(context.cacheDir)
+        try {
+            val attributes = mapOf(
+                ExifInterface.TAG_MAKE to "Google",
+                ExifInterface.TAG_MODEL to "Pixel 11 Pro",
+                ExifInterface.TAG_GPS_LATITUDE_REF to "N",
+                ExifInterface.TAG_GPS_LATITUDE to "37/1,46/1,1234/100",
+                ExifInterface.TAG_GPS_LONGITUDE_REF to "W",
+                ExifInterface.TAG_GPS_LONGITUDE to "122/1,25/1,678/100",
+            )
+            // The encoder writes fresh pixels into the staged file, exactly as
+            // PhotoProcessor.writeExport does before commit.
+            val bitmap = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
+            try {
+                for (y in 0 until 8) for (x in 0 until 8) bitmap.setPixel(x, y, Color.rgb(200, 40, 90))
+                java.io.FileOutputStream(staged.file).use {
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 90, it)
+                }
+            } finally {
+                bitmap.recycle()
+            }
+            ExportExif.commit(context, Uri.fromFile(output), staged, attributes, 6)
+            assertFalse("staged file must be deleted after commit", staged.file.exists())
+            val result = ExifInterface(output.path)
+            assertEquals("6", result.getAttribute(ExifInterface.TAG_ORIENTATION))
+            assertEquals("Google", result.getAttribute(ExifInterface.TAG_MAKE))
+            assertEquals("Pixel 11 Pro", result.getAttribute(ExifInterface.TAG_MODEL))
+            assertEquals("N", result.getAttribute(ExifInterface.TAG_GPS_LATITUDE_REF))
+            assertEquals("37/1,46/1,1234/100", result.getAttribute(ExifInterface.TAG_GPS_LATITUDE))
+            assertEquals("W", result.getAttribute(ExifInterface.TAG_GPS_LONGITUDE_REF))
+            assertEquals("122/1,25/1,678/100", result.getAttribute(ExifInterface.TAG_GPS_LONGITUDE))
+        } finally {
+            staged.file.delete()
+            output.delete()
+        }
+    }
+
     private fun temporaryJpeg(): File {
         val file = File(context.cacheDir, "cxo-exif-${UUID.randomUUID()}.jpg")
         val bitmap = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)

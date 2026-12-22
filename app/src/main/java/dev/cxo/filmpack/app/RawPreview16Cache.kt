@@ -48,6 +48,14 @@ internal class RawPreview16Cache(context: Context) {
         Thread(task, "cxo-raw-preview16").apply { isDaemon = true }
     }
     private val building = ConcurrentHashMap.newKeySet<String>()
+    /** P25: one latch per key being built, so awaitOpen() sleeps on the build
+     * instead of polling every 10 ms, and wakes immediately when the build
+     * finishes (or fails). */
+    private val buildSignals = ConcurrentHashMap<String, java.util.concurrent.CountDownLatch>()
+    /** M11: two PhotoProcessor instances (editor + library thumbnail store)
+     * may build the same key at once; fixed temp names let their writes
+     * interleave and still rename as a valid-looking entry. */
+    private val instanceTag = Integer.toHexString(System.identityHashCode(this))
 
     init {
         // A new install orphans the previous directory; drop it once in the
@@ -65,6 +73,12 @@ internal class RawPreview16Cache(context: Context) {
         val image = File(root, "$key.rgb16le")
         val sidecar = File(root, "$key.json")
         if (!image.isFile || !sidecar.isFile) {
+            // An orphan sidecar would make storeAsync() skip this key forever.
+            // L9: the raster is published first and the sidecar is the commit
+            // marker, so an image without its sidecar is normally a build in
+            // progress, not garbage. Only delete the orphan sidecar here; a
+            // raster orphan is cleaned by trim() once it is old enough.
+            if (sidecar.isFile) sidecar.delete()
             Log.i(TAG, "rawPreview16=miss=${key.take(8)}")
             return null
         }
@@ -93,8 +107,10 @@ internal class RawPreview16Cache(context: Context) {
     fun storeAsync(uri: Uri, source: RawCameraLinear16Photo) {
         if (!enabled) return
         val key = keyFor(uri) ?: return
-        if (File(root, "$key.json").isFile) return
+        // A sidecar without its raster is a broken pair, not a completed entry.
+        if (File(root, "$key.json").isFile && File(root, "$key.rgb16le").isFile) return
         if (!building.add(key)) return
+        buildSignals[key] = java.util.concurrent.CountDownLatch(1)
         val sourceFile = source.cacheFile
         val metadata = JSONObject(source.metadata.toString())
         try {
@@ -105,6 +121,7 @@ internal class RawPreview16Cache(context: Context) {
                     Log.w(TAG, "rawPreview16=store-failed ${failure.message}")
                 } finally {
                     building.remove(key)
+                    buildSignals.remove(key)?.countDown()
                 }
             }
         } catch (closed: RejectedExecutionException) {
@@ -124,15 +141,28 @@ internal class RawPreview16Cache(context: Context) {
      * a few ms late; that gap is exactly the race being closed). A build that
      * never runs still bounds the wait at [timeoutMs], after which the caller
      * falls through to the full decode as before. */
-    fun awaitOpen(uri: Uri, timeoutMs: Long): RawCameraLinear16Photo? {
+    fun awaitOpen(uri: Uri, timeoutMs: Long, cancelled: () -> Boolean = { false }): RawCameraLinear16Photo? {
         open(uri)?.let { return it }
         if (!enabled) return null
         val key = keyFor(uri) ?: return null
         if (key !in building) return null
         val deadline = SystemClock.elapsedRealtime() + timeoutMs
-        while (key in building && SystemClock.elapsedRealtime() < deadline) {
-            try { Thread.sleep(10) } catch (_: InterruptedException) { break }
+        // P25: wait on the build's latch (the build counts it down in its
+        // finally block) instead of polling with Thread.sleep(10). Cancellation
+        // is checked between bounded waits so a cancelled render stops waiting
+        // instead of burning the full timeout.
+        while (key in building && !cancelled() && !Thread.currentThread().isInterrupted) {
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0L) break
+            val latch = buildSignals[key]
+            try {
+                // 20 ms slices keep the cancellation probe responsive while
+                // still sleeping instead of busy-waiting.
+                if (latch != null) latch.await(minOf(remaining, 20L), java.util.concurrent.TimeUnit.MILLISECONDS)
+                else Thread.sleep(minOf(remaining, 20L))
+            } catch (_: InterruptedException) { Thread.currentThread().interrupt(); break }
         }
+        if (cancelled()) return null
         return open(uri)
     }
 
@@ -153,8 +183,8 @@ internal class RawPreview16Cache(context: Context) {
             synchronized(lock) { root.mkdirs() }
             val image = File(root, "$key.rgb16le")
             val sidecar = File(root, "$key.json")
-            val tempImage = File(root, "$key.rgb16le.tmp")
-            val tempSidecar = File(root, "$key.json.tmp")
+            val tempImage = File(root, "$key.rgb16le.$instanceTag.tmp")
+            val tempSidecar = File(root, "$key.json.$instanceTag.tmp")
             try {
                 val offsets = IntArray(outWidth) { dx ->
                     (dx.toLong() * inWidth / outWidth).toInt().coerceIn(0, inWidth - 1) * 3
@@ -187,8 +217,14 @@ internal class RawPreview16Cache(context: Context) {
                     .put("decodeId", "p16:$key")
                     .put("previewSourceGrid", "${inWidth}x$inHeight")
                 FileOutputStream(tempSidecar).use { it.write(meta.toString().toByteArray()) }
-                if (!tempSidecar.renameTo(sidecar)) throw IOException("索引落盘失败")
+                // Publish the raster first; the sidecar is the commit marker.
+                // A crash in between can only leave an orphan sidecar, which
+                // open()/storeAsync() now detect and clear.
                 if (!tempImage.renameTo(image)) throw IOException("栅格落盘失败")
+                if (!tempSidecar.renameTo(sidecar)) {
+                    image.delete()
+                    throw IOException("索引落盘失败")
+                }
                 Log.i(TAG, "rawPreview16=wrote=${key.take(8)} grid=${outWidth}x$outHeight " +
                     "from=${inWidth}x$inHeight bytes=${image.length()} ms=${SystemClock.elapsedRealtime() - started}")
                 trim()
@@ -206,6 +242,14 @@ internal class RawPreview16Cache(context: Context) {
             .forEach { if (System.currentTimeMillis() - it.lastModified() > 600_000L) it.delete() }
         val entries = files.filterNot { it.name.endsWith(".tmp") }
             .groupBy { it.name.substringBeforeLast('.') }
+        // L9: a raster whose sidecar never landed (crash between the two
+        // renames) has no JSON partner; drop it once it is clearly stale.
+        val now = System.currentTimeMillis()
+        for ((_, group) in entries) {
+            if (group.none { it.name.endsWith(".json") } && group.all { now - it.lastModified() > 600_000L }) {
+                group.forEach { it.delete() }
+            }
+        }
         var total = entries.values.sumOf { group -> group.sumOf { it.length() } }
         if (total <= MAX_BYTES) return
         for ((_, group) in entries.entries.sortedBy { it.value.maxOf { file -> file.lastModified() } }) {

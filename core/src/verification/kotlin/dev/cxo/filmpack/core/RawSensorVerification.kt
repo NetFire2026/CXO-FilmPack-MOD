@@ -38,7 +38,9 @@ fun main(args: Array<String>) {
         transform.renderQ15(inPlace, inPlace)
         if (stage == 1) RawOriginalTone.renderQ15(inPlace, inPlace)
         check(inPlace.contentEquals(output))
-        check(runCatching { transform.renderQ15(shortArrayOf(-1, 0, 0), ShortArray(3)) }.isFailure)
+        // Nonnegative Q15 is the producer's invariant, no longer asserted per
+        // call (see RawSensorToWorking.renderQ15). Shape still rejects.
+        check(runCatching { transform.renderQ15(ShortArray(2), ShortArray(2)) }.isFailure)
         components += output.size
         println("${File(path).name}: ${source.size - mismatch.size}/${source.size} native components exact, max error=$maxError Q15, stage=$stage; in-place exact")
     }

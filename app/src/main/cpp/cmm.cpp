@@ -337,27 +337,35 @@ Java_dev_cxo_filmpack_core_NativeOutputCmmBridge_render(
         fail(env, "java/lang/IllegalArgumentException", "Expected a direct, aligned output CMM table");
         return;
     }
+    const jlong capacity = env->GetDirectBufferCapacity(tablesBuffer);
+    constexpr int64_t kHeaderBytes = 3 * static_cast<int64_t>(sizeof(int32_t));
+    if (capacity < kHeaderBytes) {
+        fail(env, "java/lang/IllegalArgumentException", "Invalid output CMM table header");
+        return;
+    }
     const int32_t* header = static_cast<const int32_t*>(address);
-    Clut clut;
-    clut.stride[2] = 3;
-    clut.stride[1] = header[2] * clut.stride[2];
-    clut.stride[0] = header[1] * clut.stride[1];
-    int64_t entries = 3;
+    // Validate every grid dimension before using any of them as a stride: an
+    // out-of-range or signed-overflowing header must not reach the math below.
     for (int c = 0; c < 3; ++c) {
         if (header[c] < 2 || header[c] > 255) {
             fail(env, "java/lang/IllegalArgumentException", "Invalid output CMM grid size");
             return;
         }
-        clut.grid[c] = header[c];
-        entries *= header[c];
     }
-    const jlong capacity = env->GetDirectBufferCapacity(tablesBuffer);
-    if (capacity < 0 ||
-        static_cast<uint64_t>(capacity) != 3 * sizeof(int32_t) +
-            static_cast<uint64_t>(entries) * sizeof(uint16_t)) {
+    int64_t entries = 3;
+    for (int c = 0; c < 3; ++c) entries *= header[c];
+    const int64_t expectedBytes = kHeaderBytes + entries * static_cast<int64_t>(sizeof(uint16_t));
+    if (static_cast<int64_t>(capacity) != expectedBytes) {
         fail(env, "java/lang/IllegalArgumentException", "Invalid output CMM table payload size");
         return;
     }
+    // Grid dimensions are bounded to 255, so all strides fit int32_t and no
+    // overflow is possible here. Only now is it safe to derive them.
+    Clut clut;
+    clut.stride[2] = 3;
+    clut.stride[1] = header[2] * clut.stride[2];
+    clut.stride[0] = header[1] * clut.stride[1];
+    for (int c = 0; c < 3; ++c) clut.grid[c] = header[c];
     clut.table = reinterpret_cast<const uint16_t*>(header + 3);
 #if !defined(__aarch64__)
     (void)clut;
@@ -418,7 +426,7 @@ Java_dev_cxo_filmpack_core_NativeOutputCmmBridge_render(
 #else
     renderQ15(clut, values, destinationPointer, static_cast<std::size_t>(size) / 3);
 #endif
-    env->ReleasePrimitiveArrayCritical(source, sourceCritical, JNI_ABORT);
+    env->ReleasePrimitiveArrayCritical(source, sourceCritical, inPlace ? 0 : JNI_ABORT);
     if (!inPlace) {
         env->ReleasePrimitiveArrayCritical(destination, destinationPointer, 0);
     }

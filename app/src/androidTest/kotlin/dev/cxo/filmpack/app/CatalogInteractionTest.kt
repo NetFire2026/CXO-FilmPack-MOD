@@ -3,6 +3,7 @@ package dev.cxo.filmpack.app
 import android.app.AlertDialog
 import android.graphics.drawable.BitmapDrawable
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
@@ -17,6 +18,56 @@ import java.io.File
 
 /** Real pointer events reach the upstream controls, including their drag handlers. */
 class CatalogInteractionTest : ForegroundEditorTest() {
+    /**
+     * A connected/emulated hardware keyboard makes the system refuse to show
+     * the soft keyboard unless "Show on-screen keyboard while a hardware
+     * keyboard is connected" is on (Settings.Secure
+     * show_ime_with_hard_keyboard). The IME test requires the real keyboard to
+     * appear, so turn the setting on through the test shell (the app cannot
+     * write secure settings) and restore the previous value afterwards.
+     */
+    private var originalShowImeWithHardware: String? = null
+    private var changedShowImeWithHardware = false
+
+    private fun shellSetting(args: String): String =
+        ParcelFileDescriptor.AutoCloseInputStream(
+            instrumentation.uiAutomation.executeShellCommand("settings $args")
+        ).use { it.readBytes().toString(Charsets.UTF_8) }.trim()
+
+    private fun enableSoftKeyboardWithHardware() {
+        val current = runCatching { shellSetting("get secure show_ime_with_hard_keyboard") }.getOrNull()
+        if (current == "1") return
+        originalShowImeWithHardware = current
+        runCatching { shellSetting("put secure show_ime_with_hard_keyboard 1") }.getOrNull()
+        changedShowImeWithHardware = true
+    }
+
+    private fun restoreSoftKeyboardSetting() {
+        if (!changedShowImeWithHardware) return
+        val original = originalShowImeWithHardware
+        runCatching {
+            if (original.isNullOrEmpty() || original == "null") {
+                shellSetting("delete secure show_ime_with_hard_keyboard")
+            } else {
+                shellSetting("put secure show_ime_with_hard_keyboard $original")
+            }
+        }
+        changedShowImeWithHardware = false
+    }
+
+    override fun setUp() {
+        super.setUp()
+        enableSoftKeyboardWithHardware()
+    }
+
+    override fun tearDown() {
+        try {
+            restoreSoftKeyboardSetting()
+        } finally {
+            super.tearDown()
+        }
+    }
+
     private fun find(v: View, tag: String): View? {
         if (v.tag == tag) return v
         if (v is ViewGroup) for (i in 0 until v.childCount) find(v.getChildAt(i), tag)?.let { return it }
@@ -90,11 +141,14 @@ class CatalogInteractionTest : ForegroundEditorTest() {
         assertNotNull(photo.drawable as? BitmapDrawable)
         val drawer=find(root,"editor_drawer")!!
         val handle=find(root,"editor_drawer_handle")!!
-        assertNotNull("Status must belong to the operation panel",find(drawer,"editor_panel_status"))
+        assertNotNull("Status must belong to the photo canvas",find(find(root,"photo_canvas")!!,"editor_panel_status"))
         assertEquals("Panel must meet both screen edges",root.width,drawer.width)
         assertEquals("Photo preview should fill the workbench width",root.width,photo.width)
         instrumentation.runOnMainSync {handle.performClick()}
-        waitFor("operation drawer expands") {drawer.height>dp(300) && find(root,"editor_drawer_scroll")?.visibility==View.VISIBLE}
+        // Expanded height is capped at 58% of the editor body; on a 1080x2400
+        // phone that is ~806 px, so "expanded" means well above the 76 dp
+        // collapsed handle rather than a fixed pixel threshold.
+        waitFor("operation drawer expands") {drawer.height>dp(200) && find(root,"editor_drawer_scroll")?.visibility==View.VISIBLE}
         val canvas=find(root,"photo_canvas")!!
         // Height crosses the threshold during the 220 ms animation. Verify the
         // final viewport after the animator and its requested layout finish.
@@ -386,14 +440,14 @@ class CatalogInteractionTest : ForegroundEditorTest() {
         waitFor("photo") {find(root,"export_photo")?.isEnabled==true}
         val drawer=find(root,"editor_drawer")!!
         val handle=find(root,"editor_drawer_handle")!!
-        assertNotNull("Status must belong to the operation panel",find(drawer,"editor_panel_status"))
+        assertNotNull("Status must belong to the photo canvas",find(find(root,"photo_canvas")!!,"editor_panel_status"))
         assertEquals("Panel must meet both screen edges",root.width,drawer.width)
         val down=SystemClock.uptimeMillis()
         val x=handle.width/2f;val y=handle.height/2f
         event(handle,down,MotionEvent.ACTION_DOWN,x,y)
         for(step in 1..8)event(handle,down,MotionEvent.ACTION_MOVE,x,y-dp(32)*step)
         event(handle,down,MotionEvent.ACTION_UP,x,y-dp(256))
-        waitFor("upward pull expands drawer") {drawer.height>dp(300)}
+        waitFor("upward pull expands drawer") {drawer.height>dp(200) && find(root,"editor_drawer_scroll")?.visibility==View.VISIBLE}
 
         val photo=find(root,"photo_preview") as ZoomablePreviewImageView
         val centerX=photo.width*.5f;val centerY=photo.height*.45f

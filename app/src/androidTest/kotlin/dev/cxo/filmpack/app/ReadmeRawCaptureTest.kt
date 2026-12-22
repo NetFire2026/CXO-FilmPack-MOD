@@ -6,9 +6,13 @@ import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import java.io.File
 
-/** Opt-in documentation capture from real RAW files staged by the owner. */
+/** Opt-in documentation capture from real RAW files staged by the owner.
+ * Extends [ForegroundEditorTest] because on this device a plain
+ * ActivityInstrumentationTestCase2 gets its own startActivitySync rejected as
+ * a background launch (ActivityTaskManager: "Abort background activity starts
+ * from 10595"), which leaves getActivity() blocked forever. */
 @Suppress("DEPRECATION")
-class ReadmeRawCaptureTest : android.test.ActivityInstrumentationTestCase2<MainActivity>(MainActivity::class.java) {
+class ReadmeRawCaptureTest : ForegroundEditorTest() {
     fun testCaptureDocumentationImages() {
         val editor = activity
         val context = instrumentation.targetContext

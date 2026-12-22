@@ -99,10 +99,15 @@ internal data class PixelSource(
         fun fromRawMetadata(metadata: JSONObject?, genericBridge: Boolean): PixelSource {
             val bits = metadata?.optInt("dngBitsPerSample", 0) ?: 0
             val codec = metadata?.optString("dngLossyCodec").orEmpty()
-            val compression = metadata?.optInt("dngCompression", 0) ?: 0
             if (metadata?.optBoolean("monochrome") == true) return PixelSource(Kind.MonochromeRaw)
+            // Trust the native probe's codec only. TIFF/DNG compression 7 is
+            // "old-style JPEG" and covers BOTH lossless (SOF3/LJPEG — every
+            // Sony ARW, many 14/16-bit CFA DNGs) and lossy streams; treating
+            // `compression == 7 && bits > 8` as lossy mislabels ordinary RAW
+            // files as "有损压缩 N 位图片". dng_shape::lossyCodec() already
+            // returns non-empty only for the genuinely lossy classes (34892
+            // 8-bit JPEG, 52546 JXL), so leave that decision there.
             if (codec.isNotEmpty()) return PixelSource(Kind.LossyRaw, bits, codec)
-            if (compression == 7 && bits > 8) return PixelSource(Kind.LossyRaw, bits, "jpeg-cfa")
             if (genericBridge) return PixelSource(Kind.GenericRaw)
             return PixelSource(Kind.CalibratedRaw)
         }

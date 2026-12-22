@@ -16,6 +16,8 @@ import dev.cxo.filmpack.core.RawNegativeProviderCatalog
 import dev.cxo.filmpack.core.RawRgbContext
 import dev.cxo.filmpack.core.RawRgbGridBaker
 import dev.cxo.filmpack.core.RawRgbFilmRenderer
+import dev.cxo.filmpack.core.RawHsvFilmRenderer
+import dev.cxo.filmpack.core.RawScaleFilterStage
 import dev.cxo.filmpack.core.RawSensorToWorking
 import java.util.LinkedHashMap
 import java.util.concurrent.Callable
@@ -48,6 +50,14 @@ internal class RawRenderPipeline(context: Context) {
     // than rebuilding/copying several megabytes for every export chunk.
     private val rgbRenderers = object : LinkedHashMap<String, RawRgbFilmRenderer>(3, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, RawRgbFilmRenderer>?): Boolean = size > 2
+    }
+    // P11: a Bake.renderer() rebuilds a RawHsvFilmRenderer that copies the 65^3
+    // grid plus post curves and repacks/validates the native table snapshot.
+    // Zoom tiles and repeated previews of the same film/stage used to pay that
+    // on every call. Keyed by bake key plus the stage inputs; the renderer is
+    // immutable and shared across row workers like rgbRenderers above.
+    private val dngRenderers = object : LinkedHashMap<String, RawHsvFilmRenderer>(4, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, RawHsvFilmRenderer>?): Boolean = size > 3
     }
     private val negativeProviders by lazy {
         context.assets.open("raw-negative-providers/catalog.cxornp").use(RawNegativeProviderCatalog::read)
@@ -220,8 +230,11 @@ internal class RawRenderPipeline(context: Context) {
             sb.append(" intensity=$intensity bw=$runtimeBw colorStage=$needsColor")
             Log.i("CXOPerf", sb.toString())
         }
-        val renderer = bake?.renderer(if (needsColor) provider.colorStage(
-            RawColorIntentEstimator.throughNativePercent(requireNotNull(intents?.scalesAndFilter)), intensity) else null)
+        val stage = if (needsColor) provider!!.colorStage(
+            RawColorIntentEstimator.throughNativePercent(requireNotNull(intents?.scalesAndFilter)), intensity) else null
+        val renderer = bake?.let { prepared ->
+            dngRendererFor("$key:$intensity:${stage?.let(::stageKey) ?: "none"}", prepared, stage)
+        }
         Log.i("CXOPerf", "RAW_PREPARE domain=ProRAW interactive=$interactive film=${film?.token ?: "Original"} elapsedMs=${SystemClock.elapsedRealtime() - prepareStarted}")
         // The native tail ends with RawOriginalTone (the 11x/(1+10x) lifted
         // curve with sorted mid interpolation) plus a per-camera luminance
@@ -249,7 +262,9 @@ internal class RawRenderPipeline(context: Context) {
             val buffers = scratch.get()?.takeIf { it[0].size == input.size }
                 ?: arrayOf(ShortArray(input.size), ShortArray(input.size)).also(scratch::set)
             input.copyInto(buffers[0])
+            val postStart = System.nanoTime()
             adjustment.applyLinearQ15InPlace(buffers[0])
+            PostProcessProbe.linearQ15.add(System.nanoTime() - postStart)
             if (originalGain != 1f) {
                 for (i in buffers[0].indices) {
                     val lifted = (buffers[0][i].toInt() and 0xffff) * originalGain
@@ -465,18 +480,13 @@ internal class RawRenderPipeline(context: Context) {
      * the serial reference for A/B without a rebuild. */
     private fun previewWorkerCount(rows: Int): Int {
         val override = previewWorkerOverride
-        val requested = if (override > 0) override else {
-            when (val text = DebugFlags.text("debug.cxo.preview")?.trim()?.lowercase()) {
-                null, "" -> 0
-                "single", "off", "seq", "0" -> 1
-                else -> text.toIntOrNull() ?: 0
-            }
-        }
+        val requested = if (override > 0) override else
+            CxoThreads.parseSelector(DebugFlags.text("debug.cxo.preview"))
         // Measured on the 1280x853 preview: four workers match eight
         // (130-133 ms vs 129-137 ms); extra workers only add memory.
-        val max = if (requested > 0) requested else
-            minOf(4, Runtime.getRuntime().availableProcessors().coerceAtLeast(1))
-        return minOf(max, rows)
+        // CxoThreads owns that cap and the process-wide `debug.cxo.threads`.
+        val max = if (requested > 0) requested else CxoThreads.renderDefault()
+        return minOf(CxoThreads.clamp(max), rows)
     }
 
     /** Split [rowCount] rows into at most `workers * 2` chunks on the shared
@@ -532,16 +542,10 @@ internal class RawRenderPipeline(context: Context) {
      * on the test device; extra workers only add cache handles and buffers. */
     internal fun detailWorkerCount(rows: Int): Int {
         val override = detailWorkerOverride
-        val requested = if (override > 0) override else {
-            when (val text = DebugFlags.text("debug.cxo.detail")?.trim()?.lowercase()) {
-                null, "" -> 0
-                "single", "off", "seq", "0" -> 1
-                else -> text.toIntOrNull() ?: 0
-            }
-        }
-        val max = if (requested > 0) requested else
-            minOf(4, Runtime.getRuntime().availableProcessors().coerceAtLeast(1))
-        return minOf(max, rows)
+        val requested = if (override > 0) override else
+            CxoThreads.parseSelector(DebugFlags.text("debug.cxo.detail"))
+        val max = if (requested > 0) requested else CxoThreads.renderDefault()
+        return minOf(CxoThreads.clamp(max), rows)
     }
 
     /** Two chunks per worker keep the tail rows balanced; callers must open one
@@ -840,7 +844,10 @@ internal class RawRenderPipeline(context: Context) {
         val provider = requireNotNull(providerFor(film))
         require(intensity in 0..200)
         if (!provider.requiresAdditionalColorStage || intensity == 0) return 0f
-        val key = "${film.id}:${minOf(intensity, 100)}"
+        // The estimate below uses scaleFilterMatrix(intensity) with the real
+        // strength, so the cache key must too; truncating the key at 100 made
+        // the result order-dependent (200 then 100 != 100 alone).
+        val key = "${film.id}:$intensity"
         val state = stateFor(source, development, interactive)
         state.scenes[key]?.let { return it }
         val sampled = sampleFor(source, cancelled, development, interactive)
@@ -941,7 +948,8 @@ internal class RawRenderPipeline(context: Context) {
             val stage = providerFor(selected)?.let { provider ->
                 if (provider.requiresAdditionalColorStage && intensity > 0) provider.colorStage(colorIntent(stats, selected, intensity, development, interactive, cancelled), intensity) else null
             }
-            prepared.renderer(stage)
+            dngRendererFor("${camera.id}:${selected.id}@${temperature.toRawBits()}:${camera.exposureBiasEv.toRawBits()}:$intensity:" +
+                (stage?.let(::stageKey) ?: "none"), prepared, stage)
         }
         return { input, normalized, working, encoded ->
             var tick = System.nanoTime()
@@ -1014,11 +1022,21 @@ internal class RawRenderPipeline(context: Context) {
             RawRgbFilmRenderer(RawRgbGridBaker.bake(asset.second.bakeParameters()), asset.second.runtimeBw)
         }
 
+    /** P11: immutable renderer snapshot per bake + optional scale/filter stage. */
+    private fun stageKey(stage: RawScaleFilterStage): String = stage.cacheKey
+
+    @Synchronized
+    private fun dngRendererFor(key: String, bake: RawNegativeProviderCatalog.Bake,
+                               stage: RawScaleFilterStage?): RawHsvFilmRenderer =
+        dngRenderers.getOrPut(key) { bake.renderer(stage) }
+
     companion object {
         /** Shared daemon pool for preview rows; export keeps its own workers.
-         * Four threads saturate the preview kernel on the test device. */
+         * Four threads saturate the preview kernel on the test device. The
+         * pool is sized once per process; `debug.cxo.threads` is therefore
+         * read at first use (same contract as the per-path knobs). */
         private val previewPool: ExecutorService by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-            val max = minOf(4, Runtime.getRuntime().availableProcessors().coerceAtLeast(1))
+            val max = CxoThreads.renderDefault()
             Executors.newFixedThreadPool(max) { task ->
                 Thread(task, "cxo-preview").apply { isDaemon = true }
             }

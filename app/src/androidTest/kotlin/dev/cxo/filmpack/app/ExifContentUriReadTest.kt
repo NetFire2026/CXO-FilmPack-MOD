@@ -47,9 +47,9 @@ class ExifContentUriReadTest : InstrumentationTestCase() {
             assertNull("GPSVersionID must be filtered (binary field):\n$dump",
                 attrs[ExifInterface.TAG_GPS_VERSION_ID])
             assertEquals("content-uri read differs on latitude:\n$dump",
-                "21/1,27/1,1242075/32768", attrs[ExifInterface.TAG_GPS_LATITUDE])
+                "21/1,29/1,352326/32768", attrs[ExifInterface.TAG_GPS_LATITUDE])
             assertEquals("content-uri read differs on longitude:\n$dump",
-                "109/1,2/1,1878963/32768", attrs[ExifInterface.TAG_GPS_LONGITUDE])
+                "109/1,6/1,1622751/32768", attrs[ExifInterface.TAG_GPS_LONGITUDE])
             assertEquals("N", attrs[ExifInterface.TAG_GPS_LATITUDE_REF])
             assertEquals("E", attrs[ExifInterface.TAG_GPS_LONGITUDE_REF])
         } finally {

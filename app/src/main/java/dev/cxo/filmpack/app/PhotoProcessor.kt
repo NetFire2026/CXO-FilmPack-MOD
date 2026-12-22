@@ -40,11 +40,11 @@ data class ExportResult(val width: Int, val height: Int, val elapsedMillis: Long
 
 /** Snapdragon-class phones have 8 cores while the export only used 4, leaving
  * half the machine idle on a compute-bound loop. `debug.cxo.workers` overrides
- * for A/B without a rebuild. */
+ * for A/B without a rebuild; CxoThreads owns the shared default (C-9). */
 private fun defaultExportWorkers(): Int = DebugFlags.integer(
     "debug.cxo.workers",
-    minOf(8, Runtime.getRuntime().availableProcessors().coerceAtLeast(1)),
-    1..8,
+    CxoThreads.exportDefault(),
+    1..CxoThreads.HARD_CAP,
 )
 
 /** Rows each export worker receives per batch. Eight is the measured value: at
@@ -149,7 +149,19 @@ class PhotoProcessor(context: Context,
             // A linear DNG that passed admission but failed mid-render (a tile
             // the SDK cannot read, an over-budget frame) still has its embedded
             // preview: the fallback chain owns that case, not an error dialog.
-            "Indigo DNG").any(message::contains)
+            "Indigo DNG",
+            // H3: Apple ProRAW routes that fail part-way (triple-illuminant
+            // profiles, missing embedded profile, HueSat/Look tables, DNG
+            // render errors) used to bypass the fallback chain entirely while
+            // Indigo already had its entry. They fall through to the generic
+            // sRGB bridge / embedded JPEG exactly like any other unusable RAW.
+            "Triple-illuminant Apple ProRAW", "Apple ProRAW embedded color profile unavailable",
+            "Apple ProRAW profile HueSat/Look", "Apple ProRAW embedded-profile rendering failed",
+            "Apple ProRAW original color matrix unavailable", "Apple ProRAW white point unavailable",
+            "Apple ProRAW linear stage unavailable",
+            // H3: a sandbox that crashed twice or lost its transport is not a
+            // reason to refuse the photo; the fallback tiers can still read it.
+            "RAW sandbox crashed twice", "RAW sandbox transport failed").any(message::contains)
     }
     val films: List<FilmChoice> = loadFilms()
     private val entry by lazy {
@@ -192,7 +204,12 @@ class PhotoProcessor(context: Context,
 
     fun decodePreview(uri: Uri, maxEdge: Int = 1280, cancelled: () -> Boolean = { false }): Bitmap {
         checkCancelled(cancelled)
-        heifStore.normalize(uri, cancelled)?.let { return decodePreview(it, maxEdge, cancelled) }
+        // MP7: HEIC is decoded straight at the requested preview size by the
+        // platform decoder (already display-oriented); no full-size JPEG bridge.
+        heifStore.decodeTarget(uri, maxEdge, 2_000_000L, cancelled)?.let { bitmap ->
+            lastPixelSource = PixelSource(PixelSource.Kind.PlainImage)
+            return bitmap
+        }
         // A previously decoded grid skips the whole native decode: 6.5 MB read
         // instead of 144 MB, and no LibRaw pass at all. Any request up to the
         // grid's own edge is served from it — the 360 px library thumbnail used
@@ -231,14 +248,24 @@ class PhotoProcessor(context: Context,
             // Tier 1: the decoders can still read the file — develop the real
             // pixels through the generic sRGB bridge and let the JPEG-style
             // film pipeline run on them.
+            // M9: a Tier-1 failure (a tile the bridge cannot read, an
+            // over-budget frame) must fall through to Tier 2 instead of
+            // escaping the fallback chain.
             val srgb = runCatching { rawStore.openIfRaw(uri, cancelled) }.getOrNull()
-            if (srgb != null) srgb.use {
-                // A lossy DNG can reach this tier too (LibRaw refuses it, the
-                // sRGB bridge develops what it can), so ask the metadata first
-                // and only fall back to "generic RAW" when the file is ordinary.
-                lastPixelSource = PixelSource.fromRawMetadata(it.metadata, genericBridge = true)
-                return it.preview(maxEdge, 2_000_000L, cancelled)
+            val tier1 = srgb?.use { photo ->
+                try {
+                    // A lossy DNG can reach this tier too (LibRaw refuses it, the
+                    // sRGB bridge develops what it can), so ask the metadata first
+                    // and only fall back to "generic RAW" when the file is ordinary.
+                    lastPixelSource = PixelSource.fromRawMetadata(photo.metadata, genericBridge = true)
+                    photo.preview(maxEdge, 2_000_000L, cancelled)
+                } catch (failure: Throwable) {
+                    if (failure is CancellationException || cancelled()) throw failure
+                    DiagTrace.log("CXOPerf", "RAW_TIER1_FAILED uri=$uri ${failure.message}")
+                    null
+                }
             }
+            if (tier1 != null) return tier1
             // Tier 2: not decodable at all — the embedded preview is what is left.
             lastPixelSource = PixelSource(PixelSource.Kind.EmbeddedJpeg)
             return runCatching { decodeRawEmbeddedPreview(uri, maxEdge, cancelled) }
@@ -344,14 +371,113 @@ class PhotoProcessor(context: Context,
         return rotated
     }
 
+    /** Geometry-only descriptor of a photograph for grain preparation (MP1):
+     * the four fields PhotoGrainRequest actually consumes. A prepared layer
+     * never reads the preview bitmap, so batch export no longer needs to
+     * decode one just to learn the size of the photo. */
+    internal data class GrainGeometry(
+        val sourceWidth: Int, val sourceHeight: Int,
+        val sourceExifOrientation: Int, val invocationScale: Int,
+    )
+
     /** Resolve flags from the active film rendering type, independently of the
      * explicit grain source. The photo app has no toning stage enabled. */
     fun grainRequest(preview: PhotoGrainPreview, film: FilmChoice, grainIdentifier: String,
                      format: NativeGrain8Geometry.Format, manualSize: Float, intensity: Int, seed: Long,
-                     fullResolution: Boolean = false): PhotoGrainRequest {
+                     fullResolution: Boolean = false): PhotoGrainRequest =
+        grainRequest(GrainGeometry(preview.sourceWidth, preview.sourceHeight,
+            preview.sourceExifOrientation, preview.invocationScale),
+            film, grainIdentifier, format, manualSize, intensity, seed, fullResolution)
+
+    /** MP1: same request built from geometry alone — no bitmap. */
+    internal fun grainRequest(geometry: GrainGeometry, film: FilmChoice, grainIdentifier: String,
+                              format: NativeGrain8Geometry.Format, manualSize: Float, intensity: Int, seed: Long,
+                              fullResolution: Boolean = false): PhotoGrainRequest {
         val flags = grainContexts.resolve(film.token)
-        val request = preview.request(grainIdentifier,format,manualSize,intensity,seed,flags.color,flags.neutralizeRedBlue)
+        val request = PhotoGrainRequest(geometry.sourceWidth, geometry.sourceHeight,
+            geometry.sourceExifOrientation, grainIdentifier, format, manualSize, intensity, seed,
+            flags.color, flags.neutralizeRedBlue, geometry.invocationScale)
         return if (fullResolution) request.copy(invocationScale=0) else request
+    }
+
+    /** MP2: warm the engine caches for [uri] without producing output. The
+     * batch exporter calls this on its lookahead thread while the previous
+     * photo is being encoded, so the next photo's expensive RAW decode (or
+     * HEIC header probe) overlaps that encode. Failures are non-fatal: the real
+     * export repeats the call and reports its own error. */
+    internal fun prefetchSource(uri: Uri, cancelled: () -> Boolean = { false }) {
+        checkCancelled(cancelled)
+        // MP7: HEIC no longer has a cache to warm (export reads the source
+        // directly); a header probe keeps the ftyp admission check and stops
+        // the RAW probes on a renamed camera RAW.
+        if (heifStore.probe(uri, cancelled) != null) return
+        if (isRenderedJpegOrPng(uri)) return
+        try {
+            rawStore.openAppleProRaw(uri, cancelled)?.use { return }
+            rawStore.openCameraIfRaw(uri, cancelled)?.use { raw ->
+                rawPipeline.requireSupported(raw, null)
+            }
+        } catch (failure: Throwable) {
+            if (failure is CancellationException || cancelled() || Thread.currentThread().isInterrupted) {
+                throw CancellationException("RAW 预取已取消")
+            }
+            DiagTrace.log("CXOPerf", "BATCH_PREFETCH_FAILED uri=$uri ${failure.message}")
+        }
+    }
+
+    private fun isRenderedJpegOrPng(uri: Uri): Boolean = runCatching {
+        resolver.openInputStream(uri)?.use { input ->
+            val head = ByteArray(4)
+            var read = 0
+            while (read < 4) {
+                val count = input.read(head, read, 4 - read)
+                if (count <= 0) break
+                read += count
+            }
+            read == 4 && ((head[0] == 0xFF.toByte() && head[1] == 0xD8.toByte()) ||
+                (head[0] == 0x89.toByte() && head[1] == 0x50.toByte() &&
+                    head[2] == 0x4E.toByte() && head[3] == 0x47.toByte()))
+        } ?: false
+    }.getOrDefault(false)
+
+    /** MP1: metadata-only twin of [decodeGrainPreview]. Resolves the same
+     * (width, height, orientation, level) the preview path would report, but
+     * renders no bitmap: JPEG/PNG read only bounds/EXIF; RAW uses the decode
+     * metadata (the decode itself warms the camera/profiled cache the export
+     * immediately reuses, so the single remaining decode is not wasted).
+     * Returns null when the calibrated RAW routes fail with an unusable-RAW
+     * condition, so the caller keeps the established decodeGrainPreview
+     * fallback chain for those rare tiers. */
+    internal fun grainGeometry(uri: Uri, maxEdge: Int = 4096, maxPixels: Long = 4_000_000L,
+                               cancelled: () -> Boolean = { false }): GrainGeometry? {
+        require(maxEdge > 0 && maxPixels in 1..4_000_000L) { "颗粒预览尺寸超出支持范围" }
+        checkCancelled(cancelled)
+        // MP7: platform HEIC output is already display-oriented, so EXIF
+        // orientation is 1 and the reported size is the display size.
+        heifStore.probe(uri, cancelled)?.let { header ->
+            val level = grainLevel(header.width, header.height, maxEdge, maxPixels)
+            return GrainGeometry(header.width, header.height, 1, level)
+        }
+        RegionSrgbPhoto.open(context, uri)?.use { source ->
+            val level = grainLevel(source.width, source.height, maxEdge, maxPixels)
+            return GrainGeometry(source.width, source.height, source.orientation, level)
+        }
+        try {
+            rawStore.openAppleProRaw(uri, cancelled)?.use { raw ->
+                val level = grainLevel(raw.width, raw.height, maxEdge, maxPixels)
+                return GrainGeometry(raw.width, raw.height, raw.orientation, level)
+            }
+            rawStore.openCameraIfRaw(uri, cancelled)?.use { raw ->
+                rawPipeline.requireSupported(raw, null)
+                val level = grainLevel(raw.width, raw.height, maxEdge, maxPixels)
+                return GrainGeometry(raw.width, raw.height, raw.orientation, level)
+            }
+        } catch (failure: Throwable) {
+            if (failure is CancellationException || cancelled()) throw failure
+            if (isUnusableRaw(failure)) return null
+            throw failure
+        }
+        return null
     }
 
     /** Bounded grain-aware preview: preserve original geometry and use an
@@ -363,7 +489,11 @@ class PhotoProcessor(context: Context,
                            cancelled: () -> Boolean = { false }): PhotoGrainPreview {
         require(maxEdge > 0 && maxPixels in 1..4_000_000L) { "颗粒预览尺寸超出支持范围" }
         checkCancelled(cancelled)
-        heifStore.normalize(uri, cancelled)?.let { return decodeGrainPreview(it, maxEdge, maxPixels, cancelled) }
+        heifStore.decodeLevel(uri, maxEdge, maxPixels, cancelled)?.let { decoded ->
+            lastPixelSource = PixelSource(PixelSource.Kind.PlainImage)
+            return PhotoGrainPreview(decoded.bitmap, decoded.sourceWidth, decoded.sourceHeight,
+                decoded.level, 1)
+        }
         try {
             rawStore.openAppleProRaw(uri, cancelled)?.use { raw ->
                 lastPixelSource = PixelSource.fromRawMetadata(raw.metadata, genericBridge = false)
@@ -395,12 +525,19 @@ class PhotoProcessor(context: Context,
             // geometry and the orientation. A fallback photo therefore takes
             // the same generic grain from its own pixels.
             val srgb = runCatching { rawStore.openIfRaw(uri, cancelled) }.getOrNull()
-            if (srgb != null) srgb.use {
-                lastPixelSource = PixelSource.fromRawMetadata(it.metadata, genericBridge = true)
-                val level = grainLevel(srgb.width, srgb.height, maxEdge, maxPixels)
-                return PhotoGrainPreview(srgb.preview(maxEdge, maxPixels, cancelled, level),
-                    srgb.width, srgb.height, level, srgb.orientation)
+            val tier1 = srgb?.use { photo ->
+                try {
+                    lastPixelSource = PixelSource.fromRawMetadata(photo.metadata, genericBridge = true)
+                    val level = grainLevel(photo.width, photo.height, maxEdge, maxPixels)
+                    PhotoGrainPreview(photo.preview(maxEdge, maxPixels, cancelled, level),
+                        photo.width, photo.height, level, photo.orientation)
+                } catch (failure: Throwable) {
+                    if (failure is CancellationException || cancelled()) throw failure
+                    DiagTrace.log("CXOPerf", "RAW_GRAIN_TIER1_FAILED uri=$uri ${failure.message}")
+                    null
+                }
             }
+            if (tier1 != null) return tier1
             lastPixelSource = PixelSource(PixelSource.Kind.EmbeddedJpeg)
             return grainPreviewFromEmbeddedJpeg(uri, maxEdge, maxPixels, cancelled)
         }
@@ -523,7 +660,7 @@ class PhotoProcessor(context: Context,
             if (scaled !== bitmap) bitmap.recycle()
             bitmap = scaled
         }
-        val orientation = resolver.openInputStream(uri)?.use { ExifOrientation.readJpeg(it) } ?: 1
+        val orientation = resolver.openInputStream(uri)?.use { ExifOrientation.read(it) } ?: 1
         val matrix = Matrix().apply {
             when (orientation) {
                 2 -> setScale(-1f,1f)
@@ -608,7 +745,9 @@ class PhotoProcessor(context: Context,
         if (settings.isIdentity) return filmTransform
         val development = PostProcessTransform.cached(settings)
         return { input, output, width, x ->
+            val postStart = System.nanoTime()
             development.applyRgb16InPlace(input)
+            PostProcessProbe.rgb16.add(System.nanoTime() - postStart)
             filmTransform(input, output, width, x)
         }
     }
@@ -647,7 +786,7 @@ class PhotoProcessor(context: Context,
                 // like the grain-free renders do. awaitOpen catches the grid build
                 // racing this first film render; the plain open() below would miss
                 // it and pay the full decode.
-                if (grain == null || interactive) preview16.awaitOpen(rawUri, AWAIT_GRID_MS)?.use { raw ->
+                if (grain == null || interactive) preview16.awaitOpen(rawUri, AWAIT_GRID_MS, cancelled)?.use { raw ->
                     // The caller's grid is whatever preview it already displays, and
                     // a grained one is a level grid — twice the base edge. Asking a
                     // smaller grid for that size would upscale it, so this request
@@ -673,7 +812,7 @@ class PhotoProcessor(context: Context,
                     // its scene statistics do not: the grid sample is the same one
                     // every grain-free render of this photo uses. awaitOpen also
                     // catches the first-open race where the grid is still building.
-                    val statistics = preview16.awaitOpen(rawUri, AWAIT_GRID_MS)
+                    val statistics = preview16.awaitOpen(rawUri, AWAIT_GRID_MS, cancelled)
                     try {
                         return renderCameraPreview(raw, source, film, intensity, grain, post,
                             cancelled, interactive, progress, statistics)
@@ -764,6 +903,12 @@ class PhotoProcessor(context: Context,
                 renderDngDetail(dng, film, intensity, grain, post, window, cancelled)
             }
         }
+        // MP7: HEIC 1:1 tiles come from the same direct platform decode as the
+        // streaming export. Output is already display-oriented, so orientation
+        // is 1; previously this path returned null (RegionSrgbPhoto is JPEG/PNG).
+        heifStore.openRows(uri, cancelled)?.let { source ->
+            return source.use { renderSrgbDetail(it, uri, film, intensity, grain, post, window, cancelled) }
+        }
         val cameraTile = try {
             rawStore.openCameraIfRaw(uri, cancelled)?.use { raw ->
                 checkCancelled(cancelled)
@@ -825,24 +970,24 @@ class PhotoProcessor(context: Context,
         // JPEG/PNG have no Bayer source, so only the strip decoder can supply
         // 1:1 pixels. It is the same source the preview and export develop from,
         // which keeps the tile on the identical colour chain.
-        return renderSrgbDetail(uri, film, intensity, grain, post, window, cancelled)
+        val srgb = RegionSrgbPhoto.open(context, uri) ?: return null
+        return renderSrgbDetail(srgb, uri, film, intensity, grain, post, window, cancelled)
     }
 
     /**
-     * 1:1 tile for a JPEG/PNG source.
+     * 1:1 tile for an sRGB row source (JPEG/PNG strips or a direct HEIC decode).
      *
-     * [RegionSrgbPhoto] decodes bounded strips of the original through
-     * [BitmapRegionDecoder], so a tile never allocates the whole frame; the
-     * development chain is the preview's own ([developedRgbTransform] →
+     * [SrgbRowSource] yields raw-layout rows (sensor space) of the original;
+     * the development chain is the preview's own ([developedRgbTransform] →
      * [finishRgbOutput]), so no second colour path can drift away from it.
      * Orientation mirrors the RAW tile: render in sensor space, then apply the
      * EXIF turn, then the edge decoration at the tile's real position.
+     * For HEIC [SrgbRowSource.orientation] is 1 (already display-oriented).
      */
-    private fun renderSrgbDetail(uri: Uri, film: FilmChoice, intensity: Int,
+    private fun renderSrgbDetail(source: SrgbRowSource, uri: Uri, film: FilmChoice, intensity: Int,
                                  grain: PhotoGrainLayer?, post: PostEditingSettings,
                                  window: DetailWindow, cancelled: () -> Boolean): DetailTile? {
         checkCancelled(cancelled)
-        val source = RegionSrgbPhoto.open(context, uri) ?: return null
         return source.use {
             val grid = DetailGrid.resolve(window, source.width, source.height, source.orientation)
             if (grid == null) {
@@ -885,7 +1030,10 @@ class PhotoProcessor(context: Context,
                         input[to + 2] = (Color.blue(pixel) * 257).toShort()
                         alphaRow[dx] = Color.alpha(pixel)
                     }
-                    apply(input, floats, width, 0)
+                    // Grain runs in source phase at the tile's global columns;
+                    // the film/entry sampling0 lane must use the same origin or
+                    // the tile drifts from a 1:1 render when leftmost % 4 != 0.
+                    apply(input, floats, width, leftmost)
                     if (spanRow != null) {
                         // Sparse row at true source offsets: grain is a pointwise
                         // function of the pixel coordinate, so the filler between
@@ -908,7 +1056,7 @@ class PhotoProcessor(context: Context,
                     // Grain already ran in source phase, so finishRgbOutput only
                     // still owes the output CMM (and deliberately adds nothing at
                     // intensity 0, exactly like the preview).
-                    finishRgbOutput(floats, width, 0, intensity, false) { }
+                    finishRgbOutput(floats, width, leftmost, intensity, false) { }
                     for (dx in 0 until width) {
                         val i = dx * 3
                         fun channel(value: Float): Int {
@@ -1019,22 +1167,25 @@ class PhotoProcessor(context: Context,
         val width = grid.columns.size
         val height = grid.rows.size
         val leftmost = grid.columns.min()
-        val span = grid.columns.max() - leftmost + 1
+        val rightmost = grid.columns.max()
+        val span = rightmost - leftmost + 1
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        // readRows() returns the whole sensor row from x=0, so sample indices are
-        // absolute; the sparse grain row is relative to the window instead.
-        val offsets = IntArray(width) { grid.columns[it] * 3 }
+        // P10: read only the window [leftmost, rightmost] of each sensor row.
+        // A detail tile spans a few hundred pixels of a 6000 px frame, so whole
+        // rows used to pull ~8x the bytes in 16-bit RGB. The offset indices are
+        // relative to leftmost; the sparse grain row keeps sensor x via leftmost.
+        val offsets = IntArray(width) { (grid.columns[it] - leftmost) * 3 }
         val relative = IntArray(width) { (grid.columns[it] - leftmost) * 3 }
         val workers = rawPipeline.detailWorkerCount(height)
         // One row's buffers are private to a worker. The DNG transform owns its
         // own ThreadLocal scratch and the grain/CMM kernels are immutable, so
         // the only per-worker resources here are the cache handle and arrays.
-        fun buffers() = DetailRowBuffers(width, dng.width, span, native != null)
+        fun buffers() = DetailRowBuffers(width, span, span, native != null)
         fun renderRow(source: RawSrgb16Photo, sensorY: Int, b: DetailRowBuffers,
                       out: IntArray, outOffset: Int, stopped: () -> Boolean) {
             checkCancelled(cancelled)
             if (stopped()) return
-            source.readRows(sensorY, 1, b.source)
+            source.readRowWindow(sensorY, leftmost, span, b.source)
             for (dx in 0 until width) {
                 val from = offsets[dx]
                 val to = dx * 3
@@ -1305,34 +1456,60 @@ class PhotoProcessor(context: Context,
         } == true
     } catch (_: Exception) { false }
 
+    /** [onSourceReady] fires once the photograph's source has been opened and
+     * no longer depends on the engine's single-slot caches; batch export uses
+     * it to start preparing the next photograph without racing the current
+     * one (MP2). */
     fun export(sourceUri: Uri, film: FilmChoice, outputUri: Uri,
                progress: (Int) -> Unit, cancelled: () -> Boolean, intensity: Int = 100,
-               grain: PhotoGrainLayer? = null, post: PostEditingSettings = PostEditingSettings(), settings: ExportSettings = ExportSettings()): ExportResult =
-        exportInternal(sourceUri, film, outputUri, progress, cancelled, intensity, grain, post, settings,
-            ExportExif.read(context, sourceUri))
+               grain: PhotoGrainLayer? = null, post: PostEditingSettings = PostEditingSettings(), settings: ExportSettings = ExportSettings(),
+               onSourceReady: (() -> Unit)? = null): ExportResult {
+        // Exactly once per export, even when a tier recurses into another one
+        // (embedded-JPEG Tier 2).
+        val ready: (() -> Unit)? = if (onSourceReady == null) null else {
+            val fired = java.util.concurrent.atomic.AtomicBoolean(false)
+            val once = { if (fired.compareAndSet(false, true)) onSourceReady.invoke() }
+            once
+        }
+        return exportInternal(sourceUri, film, outputUri, progress, cancelled, intensity, grain, post, settings,
+            ExportExif.read(context, sourceUri, cancelled), ready)
+    }
 
     private fun exportInternal(sourceUri: Uri, film: FilmChoice, outputUri: Uri,
                progress: (Int) -> Unit, cancelled: () -> Boolean, intensity: Int,
                grain: PhotoGrainLayer?, post: PostEditingSettings, settings: ExportSettings,
-               attributes: Map<String, String>): ExportResult {
+               attributes: Map<String, String>, onSourceReady: (() -> Unit)? = null): ExportResult {
         require(sourceUri != outputUri && !overwritesSource(sourceUri, outputUri)) { "请选择新的保存位置，以保留原照片" }
         require(intensity in 0..200) { "强度必须在 0 到 200 之间" }
         val start = SystemClock.elapsedRealtime()
         var decoded: Bitmap? = null; var rendered: Bitmap? = null
+        var readyFired = false
+        fun fireReady() {
+            if (!readyFired) { readyFired = true; onSourceReady?.invoke() }
+        }
         try {
             checkCancelled(cancelled); progress(0)
-            heifStore.normalize(sourceUri, cancelled)?.let { normalized ->
-                val result = exportInternal(normalized, film, outputUri, progress, cancelled, intensity, grain, post, settings, attributes)
-                return result.copy(elapsedMillis = SystemClock.elapsedRealtime() - start)
+            // MP7: HEIC is decoded once, full size, already display-oriented, and
+            // fed straight into the streaming row pipeline. The pre-MP7 q100 JPEG
+            // bridge (full-size encode + re-decode + disk round trip) is gone, and
+            // the EXIF attributes read from the original URI are applied unchanged.
+            heifStore.openRows(sourceUri, cancelled)?.let { source ->
+                source.use {
+                    fireReady()
+                    return exportStreamingRows(source, film, outputUri, progress, cancelled,
+                        intensity, grain, post, settings, start, attributes)
+                }
             }
             try {
                 rawStore.openAppleProRaw(sourceUri, cancelled)?.use { source ->
+                    fireReady()
                     return exportRgb16Rows(source.width, source.height, source.orientation,
                         source::readRows, dngTransform(source, film, intensity, cancelled, post.development), "Apple-ProRAW", film, outputUri,
                         progress, cancelled, grain, start, post, settings, attributes)
                 }
                 rawStore.openCameraIfRaw(sourceUri, cancelled)?.use { source ->
                     rawPipeline.requireSupported(source, if (intensity == 0) null else film)
+                    fireReady()
                     return exportRawCamera(source, film, outputUri, progress, cancelled, intensity, grain, start, post, settings, attributes)
                 }
             } catch (failure: Throwable) {
@@ -1340,122 +1517,42 @@ class PhotoProcessor(context: Context,
                 DiagTrace.log("CXOPerf", "RAW_EXPORT_FALLBACK uri=$sourceUri ${failure.message}")
                 // Tier 1: the decoders can read the file — full-resolution
                 // generic-sRGB development through the ordinary RGB export.
+                // M9: a Tier-1 failure must fall through to Tier 2, not escape
+                // the fallback chain. An EXIF copy-back failure (H2) is not a
+                // decode problem and must never be retried on another tier.
                 val srgb = runCatching { rawStore.openIfRaw(sourceUri, cancelled) }.getOrNull()
-                if (srgb != null) srgb.use { source ->
-                    return exportRgb16Rows(source.width, source.height, source.orientation,
-                        source::readRows, developedRgbTransform(film, intensity, post.development),
-                        "RAW-srgb", film, outputUri, progress, cancelled, grain, start, post, settings, attributes)
+                val tier1 = srgb?.use { source ->
+                    try {
+                        exportRgb16Rows(source.width, source.height, source.orientation,
+                            source::readRows, developedRgbTransform(film, intensity, post.development),
+                            "RAW-srgb", film, outputUri, progress, cancelled, grain, start, post, settings, attributes)
+                    } catch (failure: Throwable) {
+                        if (failure is CancellationException || cancelled() || failure is ExportExif.MetadataCopyBackException) throw failure
+                        DiagTrace.log("CXOPerf", "RAW_EXPORT_TIER1_FAILED uri=$sourceUri ${failure.message}")
+                        // The destination is reused by Tier 2 (it truncates and
+                        // rewrites) or deleted by the outer failure handler.
+                        null
+                    }
                 }
+                if (tier1 != null) { fireReady(); return tier1 }
                 // Tier 2: not decodable at all — export the embedded preview
                 // through the ordinary JPEG path.
-                return exportRawEmbeddedPreview(sourceUri, film, outputUri, progress, cancelled,
+                val embedded = exportRawEmbeddedPreview(sourceUri, film, outputUri, progress, cancelled,
                     intensity, grain, post, settings, start, attributes)
+                fireReady()
+                return embedded
             }
             // JPEG/PNG can be decoded in bounded strips and encoded MCU-by-MCU.
             // Preserve EXIF orientation in the output rather than repeatedly
             // decoding full-height narrow columns for rotated source JPEGs.
             RegionSrgbPhoto.open(context,sourceUri)?.use { source ->
-                if (grain != null) {
-                    grain.requireSource(source.width,source.height,source.orientation)
-                }
-                val apply = developedRgbTransform(film,intensity,post.development)
-                val width = source.width
-                val postRenderer=if(post.isIdentity)null else PostEditingRenderer(context,post,width,source.height,source.orientation)
-                var readWaitNanos = 0L; var computeNanos = 0L; var quantizeNanos = 0L
-                val streamingStart = System.nanoTime()
-                val areaNativeBase = areaResampleNativePixels
-                val jpegSrcBase = jpegSourceNativePixels
-                // Four tasks each receive up to eight complete rows. The bounded
-                // batch avoids waking and parking workers for every JPEG MCU row.
-                // This path keeps its own fixed 32 rows on purpose: here the batch
-                // is coupled to the strip reader behind ExportImageWriter, so it is
-                // only unified with [batchRowsFor] after the RAW side is measured.
-                val batchRows = (524_288/width/8*8).coerceIn(8,32)
-                val chunkFactor = defaultChunkFactor()
-                var output = FloatArray(width*batchRows*3)
-                var batchTop = -1
-                var batchRowsDecoded = 0
-                var current: JpegBatchPrefetcher.Batch? = null
-                // Reads and packs the next source batch while this thread renders,
-                // quantizes and feeds the current batch to the encoder. The batch
-                // partition and readRows call sequence match the serial loop, so the
-                // exported bytes are unchanged; only wall-clock waiting is hidden.
-                val prefetcher = JpegBatchPrefetcher(width, source.height, batchRows, cancelled, source::readRows)
-                try {
-                    ParallelFilmTransform(apply,cancelled,after = { tile,w,x,y ->
-                        finishRgbOutput(tile, w, x, intensity, grain != null) { values ->
-                            grain?.renderSourceLayout(values,values,w,x,y)
-                        }
-                    },workers=exportWorkers,chunksPerWorker=chunkFactor).use { parallel ->
-                        resolver.openOutputStream(outputUri,"wt")?.use { stream ->
-                            ExportImageWriter.write(stream,width,source.height,source.orientation,settings,nativeJpegEnabled=useNativeJpeg,cancelled=cancelled) { top,count,argb ->
-                                checkCancelled(cancelled)
-                                if (batchTop < 0 || top < batchTop || top + count > batchTop+batchRowsDecoded) {
-                                    current?.let { prefetcher.release(it); current = null }
-                                    val waitStart = System.nanoTime()
-                                    val batch = prefetcher.next()
-                                    readWaitNanos += System.nanoTime()-waitStart
-                                    require(batch.top == top) { "RegionSrgbPhoto batch start mismatch" }
-                                    batchTop = batch.top
-                                    batchRowsDecoded = batch.rows
-                                    current = batch
-                                    // Tail batches decode fewer than batchRows rows; validate the
-                                    // writer request against what will actually be decoded before
-                                    // touching pixels, for both native and BitmapRegionDecoder.
-                                    require(top + count <= batchTop + batchRowsDecoded && count <= batchRows) {
-                                        "RegionSrgbPhoto tail rows out of batch"
-                                    }
-                                    val size = width*batchRowsDecoded*3
-                                    if (output.size != size) output = FloatArray(size)
-                                    var tick = System.nanoTime()
-                                    parallel.render(batch.input,output,width,0,top)
-                                    computeNanos += System.nanoTime()-tick
-                                    tick = System.nanoTime()
-                                    val batchPixels = batch.pixels
-                                    for (i in 0 until width*batchRowsDecoded) {
-                                        val offset = i*3; val alpha = Color.alpha(batchPixels[i])
-                                        fun channel(index: Int): Int {
-                                            val value = output[offset+index]
-                                            require(value.isFinite()) { "胶片计算产生无效色彩" }
-                                            val encoded = (value.coerceIn(0f,1f)*255f).roundToInt()
-                                            return SrgbAlpha.overWhite(encoded, alpha)
-                                        }
-                                        batchPixels[i] = Color.rgb(channel(0),channel(1),channel(2))
-                                    }
-                                    postRenderer?.apply(batchPixels,top,width*batchRowsDecoded)
-                                    quantizeNanos += System.nanoTime()-tick
-                                }
-                                val pixels = requireNotNull(current).pixels
-                                require(top >= batchTop && top + count <= batchTop+batchRowsDecoded &&
-                                    count <= batchRows && argb.size >= width*count) {
-                                    "RegionSrgbPhoto row batch out of bounds"
-                                }
-                                pixels.copyInto(argb,0,(top-batchTop)*width,(top-batchTop+count)*width)
-                                progress(((top+count).toLong()*98/source.height).toInt())
-                                checkCancelled(cancelled)
-                            }
-                        } ?: throw IOException("无法写入所选位置")
-                    }
-                } finally {
-                    current?.let { prefetcher.release(it) }
-                    prefetcher.close()
-                }
-                ExportExif.apply(context, outputUri, attributes, source.orientation)
-                val streamingNanos = System.nanoTime()-streamingStart
-                DiagTrace.log("CXOPerf", "${film.token} ${width}x${source.height} " +
-                    "readMs=${prefetcher.readNanos/1_000_000} packMs=${prefetcher.packNanos/1_000_000} " +
-                    "readWaitMs=${readWaitNanos/1_000_000} " +
-                    "filmGrainCmmMs=${computeNanos/1_000_000} quantizeMs=${quantizeNanos/1_000_000} " +
-                    "areaNative=${areaResampleNativePixels-areaNativeBase} areaPath=${AreaResampleNativeStatus.reason} " +
-                    "jpegSrcNative=${jpegSourceNativePixels-jpegSrcBase} jpegSrcPath=${JpegSourceNativeStatus.reason} " +
-                    "encodeIoOtherMs=${(streamingNanos-readWaitNanos-computeNanos-quantizeNanos)/1_000_000} " +
-                    "totalMs=${SystemClock.elapsedRealtime()-start}")
-                checkCancelled(cancelled); progress(100)
-                val dimensions = settings.dimensions(source.displayWidth,source.displayHeight)
-                return ExportResult(dimensions.first,dimensions.second,SystemClock.elapsedRealtime()-start,false)
+                fireReady()
+                return exportStreamingRows(source, film, outputUri, progress, cancelled,
+                    intensity, grain, post, settings, start, attributes)
             }
             // Reserve room for source + destination + decode/codec transients and
             // the retained small previews. Large photos are explicitly reported resized.
+            fireReady()
             require(grain == null) { "颗粒保存需要支持原尺寸分区读取的照片" }
             val pixels = minOf(32_000_000L,maxOf(1_000_000L,Runtime.getRuntime().maxMemory()*35/100/12))
             val photo = decode(sourceUri,Int.MAX_VALUE,pixels)
@@ -1466,14 +1563,13 @@ class PhotoProcessor(context: Context,
             // JPEG has no alpha: composite transparency over white in place.
             if (processed.hasAlpha()) flattenOverWhite(processed,cancelled)
             checkCancelled(cancelled); progress(97)
-            resolver.openOutputStream(outputUri,"wt")?.use { stream ->
+            writeExport(outputUri, settings, attributes, 1, cancelled) { stream ->
                 ExportImageWriter.write(stream,processed.width,processed.height,1,settings,nativeJpegEnabled=useNativeJpeg,cancelled=cancelled) { top,count,argb ->
                     checkCancelled(cancelled)
                     processed.getPixels(argb,0,processed.width,0,top,processed.width,count)
                 }
                 stream.flush()
-            } ?: throw IOException("无法写入所选位置")
-            ExportExif.apply(context, outputUri, attributes, 1)
+            }
             checkCancelled(cancelled); progress(100)
             val dimensions = settings.dimensions(processed.width,processed.height)
             return ExportResult(dimensions.first,dimensions.second,SystemClock.elapsedRealtime()-start,photo.resized)
@@ -1512,32 +1608,72 @@ class PhotoProcessor(context: Context,
         val width = if (source.orientation >= 5) displayHeight else displayWidth
         val height = if (source.orientation >= 5) displayWidth else displayHeight
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        val row = ShortArray(source.width * 3)
-        val sampled = ShortArray(width * 3)
-        val working = FloatArray(sampled.size)
-        val pixels = IntArray(width)
+        val workers = rawPipeline.detailWorkerCount(height)
+        // P10: the profiled-DNG preview used to render every row on the calling
+        // thread (a 60MP ProRAW preview is ~4000 rows of matrix + HSV + CMM).
+        // Rows are independent (grain phase is the absolute row y, CMM and the
+        // DNG transform are immutable/ThreadLocal), so split them across the
+        // same preview pool the detail tiles use. Each worker gets its own
+        // cache handle and row buffers.
+        fun rowBuffers() = ProfiledRowBuffers(source.width, width)
+        fun renderRow(handle: RawSrgb16Photo, y: Int, b: ProfiledRowBuffers, out: IntArray, offset: Int) {
+            checkCancelled(cancelled)
+            handle.readRows((y.toLong() * source.height / height).toInt(), 1, b.row)
+            for (x in 0 until width) {
+                val from = (x.toLong() * source.width / width).toInt() * 3
+                b.row.copyInto(b.sampled, x * 3, from, from + 3)
+            }
+            apply(b.sampled, b.working, width, 0)
+            grain?.renderPreviewSourceLayout(b.working, b.working, width, 0, y)
+            outputCmm.render(b.working, b.working)
+            for (x in 0 until width) {
+                val o = x * 3
+                out[offset + x] = Color.rgb(
+                    (b.working[o].coerceIn(0f, 1f) * 255f).roundToInt(),
+                    (b.working[o + 1].coerceIn(0f, 1f) * 255f).roundToInt(),
+                    (b.working[o + 2].coerceIn(0f, 1f) * 255f).roundToInt())
+            }
+        }
         try {
-            for (y in 0 until height) {
-                checkCancelled(cancelled)
-                source.readRows((y.toLong() * source.height / height).toInt(), 1, row)
-                for (x in 0 until width) {
-                    val from = (x.toLong() * source.width / width).toInt() * 3
-                    row.copyInto(sampled, x * 3, from, from + 3)
+            if (workers <= 1) {
+                val b = rowBuffers()
+                val pixels = IntArray(width)
+                for (y in 0 until height) {
+                    renderRow(source, y, b, pixels, 0)
+                    bitmap.setPixels(pixels, 0, width, 0, y, width, 1)
                 }
-                apply(sampled, working, width, 0)
-                grain?.renderPreviewSourceLayout(working, working, width, 0, y)
-                outputCmm.render(working, working)
-                for (x in 0 until width) {
-                    fun channel(c: Int) = (working[x * 3 + c].coerceIn(0f, 1f) * 255f).roundToInt()
-                    pixels[x] = Color.rgb(channel(0), channel(1), channel(2))
+            } else {
+                val chunks = rawPipeline.detailChunkCount(height, workers)
+                val handles = ArrayList<RawSrgb16Photo>(chunks)
+                handles.add(source)
+                repeat(chunks - 1) { handles.add(source.openSibling()) }
+                try {
+                    val pixels = IntArray(width * height)
+                    rawPipeline.runDetailChunks(height, workers, cancelled) { index, start, end, stopped ->
+                        val handle = handles[minOf(index, handles.lastIndex)]
+                        val b = rowBuffers()
+                        for (y in start until end) {
+                            if (stopped()) return@runDetailChunks
+                            renderRow(handle, y, b, pixels, y * width)
+                        }
+                    }
+                    bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
+                } finally {
+                    for (i in 1 until handles.size) handles[i].close()
                 }
-                bitmap.setPixels(pixels, 0, width, 0, y, width, 1)
             }
             checkCancelled(cancelled)
             val result = source.applyOrientation(bitmap)
-            DiagTrace.log("CXOPerf", "RAW_PREVIEW domain=ProRAW output=${result.width}x${result.height} frameMs=${SystemClock.elapsedRealtime() - frameStarted}")
+            DiagTrace.log("CXOPerf", "RAW_PREVIEW domain=ProRAW output=${result.width}x${result.height} workers=$workers frameMs=${SystemClock.elapsedRealtime() - frameStarted}")
             return result
         } catch (failure: Throwable) { bitmap.recycle(); throw failure }
+    }
+
+    /** Per-worker row scratch for the profiled-DNG preview. */
+    private class ProfiledRowBuffers(sourceWidth: Int, width: Int) {
+        val row = ShortArray(sourceWidth * 3)
+        val sampled = ShortArray(width * 3)
+        val working = FloatArray(width * 3)
     }
 
     private class RawExportScratch(size: Int) {
@@ -1546,8 +1682,9 @@ class PhotoProcessor(context: Context,
         val encoded = ShortArray(size)
     }
 
-    /** Worker-private scratch for one detail-tile row. The sensor row stays
-     * full width because raw readRows() has no column-window variant here. */
+    /** Worker-private scratch for one detail-tile row. P10: the source buffer
+     * now holds only the [leftmost, rightmost] column window read by
+     * readRowWindow, so its width is the tile span, not the sensor width. */
     private class DetailRowBuffers(width: Int, sourceWidth: Int, grainSpan: Int, hasGrain: Boolean) {
         val source = ShortArray(sourceWidth * 3)
         val sampled = ShortArray(width * 3)
@@ -1609,6 +1746,149 @@ class PhotoProcessor(context: Context,
         }
     }
 
+    /** P9: one output pass for every export route. When metadata is carried
+     * and the format is JPEG, the encoder writes into a private cache file,
+     * [ExportExif.commit] adds the tags there, and the finished file is copied
+     * to [outputUri] once. Previously the encoder wrote the destination and
+     * ExportExif.apply read the whole file back into cache to rewrite it, then
+     * copied it over the destination again — two full extra passes per export.
+     * With no metadata (or TIFF, whose EXIF is the writer's own tag 274) the
+     * stream goes straight to the destination as before. */
+    private fun <T> writeExport(outputUri: Uri, settings: ExportSettings,
+                                       attributes: Map<String, String>, orientation: Int,
+                                       cancelled: () -> Boolean, block: (java.io.OutputStream) -> T): T {
+        if (attributes.isEmpty() || settings.format == ExportFormat.TIFF) {
+            return resolver.openOutputStream(outputUri, "wt")?.use { stream -> block(stream) }
+                ?: throw IOException("无法写入所选位置")
+        }
+        val staged = ExportExif.stage(context.cacheDir, cancelled)
+        try {
+            val result = try {
+                java.io.FileOutputStream(staged.file).use { stream -> block(stream) }
+            } catch (failure: Throwable) {
+                staged.file.delete()
+                throw failure
+            }
+            ExportExif.commit(context, outputUri, staged, attributes, orientation, cancelled)
+            return result
+        } finally {
+            staged.file.delete()
+        }
+    }
+
+    /** MP7: streaming export shared by JPEG/PNG ([RegionSrgbPhoto]) and HEIC
+     * ([HeifJpegStore.openRows]). The row source is already in sensor layout;
+     * [SrgbRowSource.orientation] is the EXIF orientation the encoder writes
+     * once (1 for HEIC, whose container rotation the platform decoder applied). */
+    private fun exportStreamingRows(source: SrgbRowSource, film: FilmChoice, outputUri: Uri,
+               progress: (Int) -> Unit, cancelled: () -> Boolean, intensity: Int,
+               grain: PhotoGrainLayer?, post: PostEditingSettings, settings: ExportSettings,
+               start: Long, attributes: Map<String, String>): ExportResult {
+        if (grain != null) {
+            grain.requireSource(source.width, source.height, source.orientation)
+        }
+        val apply = developedRgbTransform(film, intensity, post.development)
+        val postBase = PostProcessProbe.snapshot()
+        val postNativeBase = postTransformNativePixels
+        val width = source.width
+        val postRenderer = if (post.isIdentity) null else PostEditingRenderer(context, post, width, source.height, source.orientation)
+        var readWaitNanos = 0L; var computeNanos = 0L; var quantizeNanos = 0L
+        val streamingStart = System.nanoTime()
+        val areaNativeBase = areaResampleNativePixels
+        val jpegSrcBase = jpegSourceNativePixels
+        val grainNativeBase = nativeGrainPixels
+        // Four tasks each receive up to eight complete rows. The bounded
+        // batch avoids waking and parking workers for every JPEG MCU row.
+        // This path keeps its own fixed 32 rows on purpose: here the batch
+        // is coupled to the strip reader behind ExportImageWriter, so it is
+        // only unified with [batchRowsFor] after the RAW side is measured.
+        val batchRows = (524_288 / width / 8 * 8).coerceIn(8, 32)
+        val chunkFactor = defaultChunkFactor()
+        var output = FloatArray(width * batchRows * 3)
+        var batchTop = -1
+        var batchRowsDecoded = 0
+        var current: JpegBatchPrefetcher.Batch? = null
+        // Reads and packs the next source batch while this thread renders,
+        // quantizes and feeds the current batch to the encoder. The batch
+        // partition and readRows call sequence match the serial loop, so the
+        // exported bytes are unchanged; only wall-clock waiting is hidden.
+        val prefetcher = JpegBatchPrefetcher(width, source.height, batchRows, cancelled, source::readRows)
+        try {
+            ParallelFilmTransform(apply, cancelled, after = { tile, w, x, y ->
+                finishRgbOutput(tile, w, x, intensity, grain != null) { values ->
+                    grain?.renderSourceLayout(values, values, w, x, y)
+                }
+            }, workers = exportWorkers, chunksPerWorker = chunkFactor).use { parallel ->
+                writeExport(outputUri, settings, attributes, source.orientation, cancelled) { stream ->
+                    ExportImageWriter.write(stream, width, source.height, source.orientation, settings, nativeJpegEnabled = useNativeJpeg, cancelled = cancelled) { top, count, argb ->
+                        checkCancelled(cancelled)
+                        if (batchTop < 0 || top < batchTop || top + count > batchTop + batchRowsDecoded) {
+                            current?.let { prefetcher.release(it); current = null }
+                            val waitStart = System.nanoTime()
+                            val batch = prefetcher.next()
+                            readWaitNanos += System.nanoTime() - waitStart
+                            require(batch.top == top) { "RegionSrgbPhoto batch start mismatch" }
+                            batchTop = batch.top
+                            batchRowsDecoded = batch.rows
+                            current = batch
+                            // Tail batches decode fewer than batchRows rows; validate the
+                            // writer request against what will actually be decoded before
+                            // touching pixels, for both native and BitmapRegionDecoder.
+                            require(top + count <= batchTop + batchRowsDecoded && count <= batchRows) {
+                                "RegionSrgbPhoto tail rows out of batch"
+                            }
+                            val size = width * batchRowsDecoded * 3
+                            if (output.size != size) output = FloatArray(size)
+                            var tick = System.nanoTime()
+                            parallel.render(batch.input, output, width, 0, top)
+                            computeNanos += System.nanoTime() - tick
+                            tick = System.nanoTime()
+                            val batchPixels = batch.pixels
+                            for (i in 0 until width * batchRowsDecoded) {
+                                val offset = i * 3; val alpha = Color.alpha(batchPixels[i])
+                                fun channel(index: Int): Int {
+                                    val value = output[offset + index]
+                                    require(value.isFinite()) { "胶片计算产生无效色彩" }
+                                    val encoded = (value.coerceIn(0f, 1f) * 255f).roundToInt()
+                                    return SrgbAlpha.overWhite(encoded, alpha)
+                                }
+                                batchPixels[i] = Color.rgb(channel(0), channel(1), channel(2))
+                            }
+                            postRenderer?.apply(batchPixels, top, width * batchRowsDecoded)
+                            quantizeNanos += System.nanoTime() - tick
+                        }
+                        val pixels = requireNotNull(current).pixels
+                        require(top >= batchTop && top + count <= batchTop + batchRowsDecoded &&
+                            count <= batchRows && argb.size >= width * count) {
+                            "RegionSrgbPhoto row batch out of bounds"
+                        }
+                        pixels.copyInto(argb, 0, (top - batchTop) * width, (top - batchTop + count) * width)
+                        progress(((top + count).toLong() * 98 / source.height).toInt())
+                        checkCancelled(cancelled)
+                    }
+                }
+            }
+        } finally {
+            current?.let { prefetcher.release(it) }
+            prefetcher.close()
+        }
+        val streamingNanos = System.nanoTime() - streamingStart
+        val postStage = PostProcessProbe.snapshot()
+        val postMs = (postStage[0] - postBase[0]) / exportWorkers.coerceAtLeast(1) / 1_000_000
+        DiagTrace.log("CXOPerf", "${film.token} ${width}x${source.height} " +
+            "readMs=${prefetcher.readNanos / 1_000_000} packMs=${prefetcher.packNanos / 1_000_000} " +
+            "readWaitMs=${readWaitNanos / 1_000_000} " +
+            "filmGrainCmmMs=${computeNanos / 1_000_000} quantizeMs=${quantizeNanos / 1_000_000} postMs=$postMs postNative=${postTransformNativePixels - postNativeBase} postPath=${PostTransformNativeStatus.reason} " +
+            "areaNative=${areaResampleNativePixels - areaNativeBase} areaPath=${AreaResampleNativeStatus.reason} " +
+            "jpegSrcNative=${jpegSourceNativePixels - jpegSrcBase} jpegSrcPath=${JpegSourceNativeStatus.reason} " +
+            "grainNative=${nativeGrainPixels - grainNativeBase} grainPath=${NativeGrainNativeStatus.reason} " +
+            "encodeIoOtherMs=${(streamingNanos - readWaitNanos - computeNanos - quantizeNanos) / 1_000_000} " +
+            "totalMs=${SystemClock.elapsedRealtime() - start}")
+        checkCancelled(cancelled); progress(100)
+        val dimensions = settings.dimensions(source.displayWidth, source.displayHeight)
+        return ExportResult(dimensions.first, dimensions.second, SystemClock.elapsedRealtime() - start, false)
+    }
+
     /** Both decoded RGB16 sources share the source-size grain/CMM/post/export stages. */
     private fun exportRgb16Rows(width: Int, height: Int, orientation: Int,
                                readRows: (Int, Int, ShortArray) -> Unit,
@@ -1625,7 +1905,11 @@ class PhotoProcessor(context: Context,
         val streamStart = System.nanoTime()
         val pipeBase = debugPipelineNanos.sum(); val filmBase = debugFilmNanos.sum()
         val rawBase = RawStageProbe.snapshot()
+        val postBase = PostProcessProbe.snapshot()
+        val postNativeBase = postTransformNativePixels
         val hsvNativeBase = rawHsvFilmNativePixels
+        val rgbNativeBase = rawRgbFilmNativePixels
+        val grainNativeBase = nativeGrainPixels
         val cmmNativeBase = outputCmmNativePixels
         val areaNativeBase = areaResampleNativePixels
         val postRenderer = if (post.isIdentity) null else PostEditingRenderer(context, post, width, height, orientation)
@@ -1652,7 +1936,7 @@ class PhotoProcessor(context: Context,
             cmmNanos.add(System.nanoTime() - cmmStart)
             afterNanos.add(System.nanoTime() - afterStart)
         }, workers = exportWorkers, chunksPerWorker = chunkFactor).use { parallel ->
-            resolver.openOutputStream(outputUri, "wt")?.use { stream ->
+            writeExport(outputUri, settings, attributes, orientation, cancelled) { stream ->
                 ExportImageWriter.write(stream, width, height, orientation, settings,
                     nativeJpegEnabled = useNativeJpeg, cancelled = cancelled) { top, count, argb ->
                     checkCancelled(cancelled)
@@ -1688,9 +1972,8 @@ class PhotoProcessor(context: Context,
                     pixels.copyInto(argb, 0, (top - batchTop) * width, (top - batchTop + count) * width)
                     progress(((top + count).toLong() * 98 / height).toInt())
                 }
-            } ?: throw IOException("无法写入所选位置")
+            }
         }
-        ExportExif.apply(context, outputUri, attributes, orientation)
         checkCancelled(cancelled); progress(100)
         val streamNanos = System.nanoTime() - streamStart
         val w = exportWorkers.coerceAtLeast(1)
@@ -1711,14 +1994,18 @@ class PhotoProcessor(context: Context,
         val rawCopyMs = (rawStage[5] - rawBase[5]) / w / 1_000_000
         val rawCopyInMs = (rawStage[6] - rawBase[6]) / 1_000_000
         val rawSyncMs = (rawStage[7] - rawBase[7]) / 1_000_000
+        val postStage = PostProcessProbe.snapshot()
+        val postRgbMs = (postStage[0] - postBase[0]) / w / 1_000_000
+        val postLinearMs = (postStage[1] - postBase[1]) / w / 1_000_000
         val filmMode = NativeRgbFilm.abMode()
         val filmNative = NativeRgbFilm.isSupported && !"kotlin".equals(filmMode, ignoreCase = true)
         DiagTrace.log("CXOPerf", "$route ${film.token} ${width}x${height} workers=$exportWorkers chunks=$chunkFactor " +
             "readMs=${readNanos/1_000_000} filmGrainCmmMs=${computeNanos/1_000_000} " +
             "filmNative=$filmNative entryNative=$nativeEntryEnabled packNative=$packNative filmMs=$filmMs " +
-            "rawPrepMs=$rawPrepareMs rawSensorMs=$rawSensorMs rawRenderMs=$rawRenderMs rawToneMs=$rawToneMs rawConvertMs=$rawConvertMs rawCopyMs=$rawCopyMs rawCopyInMs=$rawCopyInMs rawSyncMs=$rawSyncMs rawHsvNative=${rawHsvFilmNativePixels - hsvNativeBase} rawHsv=${RawHsvFilmStatus.reason} " +
+            "rawPrepMs=$rawPrepareMs rawSensorMs=$rawSensorMs rawRenderMs=$rawRenderMs rawToneMs=$rawToneMs rawConvertMs=$rawConvertMs rawCopyMs=$rawCopyMs rawCopyInMs=$rawCopyInMs rawSyncMs=$rawSyncMs postRgbMs=$postRgbMs postLinearMs=$postLinearMs postNative=${postTransformNativePixels - postNativeBase} postPath=${PostTransformNativeStatus.reason} rawHsvNative=${rawHsvFilmNativePixels - hsvNativeBase} rawHsv=${RawHsvFilmStatus.reason} rawRgbNative=${rawRgbFilmNativePixels - rgbNativeBase} rawRgb=${RawRgbFilmStatus.reason} " +
             "sensorMs=$sensorMs entryMs=$entryMs filmKernelMs=$filmKernelMs " +
-            "grainMs=$grainMs cmmMs=$cmmMs cmmNative=${outputCmmNativePixels - cmmNativeBase} cmmPath=${OutputCmmNativeStatus.reason} " +
+            "grainMs=$grainMs grainNative=${nativeGrainPixels - grainNativeBase} grainPath=${NativeGrainNativeStatus.reason} " +
+            "cmmMs=$cmmMs cmmNative=${outputCmmNativePixels - cmmNativeBase} cmmPath=${OutputCmmNativeStatus.reason} " +
             "areaNative=${areaResampleNativePixels - areaNativeBase} areaPath=${AreaResampleNativeStatus.reason} " +
             "packMs=${packNanos/1_000_000} " +
             "encodeIoOtherMs=${(streamNanos-readNanos-computeNanos-packNanos)/1_000_000} totalMs=${SystemClock.elapsedRealtime() - start}")
@@ -1751,15 +2038,23 @@ class PhotoProcessor(context: Context,
         if (cancelled() || Thread.currentThread().isInterrupted) throw CancellationException("已取消")
     }
 
-    internal fun deleteOutput(uri: Uri) {
-        runCatching {
-            when {
-                uri.scheme == "file" -> File(requireNotNull(uri.path)).delete()
-                DocumentsContract.isDocumentUri(context,uri) -> DocumentsContract.deleteDocument(resolver,uri)
-                else -> resolver.delete(uri,null,null)
+    companion object {
+        /** P32: delete a destination created by a cancelled export without
+         * constructing a whole PhotoProcessor (films.json, catalogs, native
+         * stores). Same contract as the instance method below. */
+        internal fun deleteOutputUri(context: Context, uri: Uri) {
+            val resolver = context.applicationContext.contentResolver
+            runCatching {
+                when {
+                    uri.scheme == "file" -> File(requireNotNull(uri.path)).delete()
+                    DocumentsContract.isDocumentUri(context, uri) -> DocumentsContract.deleteDocument(resolver, uri)
+                    else -> resolver.delete(uri, null, null)
+                }
             }
         }
     }
+
+    internal fun deleteOutput(uri: Uri) = deleteOutputUri(context, uri)
 
     /** Call on the processing worker after queued work has observed cancellation. */
     override fun close() {

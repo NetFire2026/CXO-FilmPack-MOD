@@ -46,4 +46,19 @@ inline constexpr uint64_t kCompatMaxPixels = 64'000'000ULL;
 // from a clear refusal to an allocation.
 inline constexpr uint64_t kMaxEmbeddedJpegBytes = 64ULL * 1024ULL * 1024ULL;
 
+// C-19: one definition shared by raw_bridge.cpp (vendored LibRaw path) and
+// flashraw_fallback.cpp (FlashRaw compat path). Both decoders apply this same
+// warm daylight multiplier to bodies without an as-shot WB (cam_mul 0/1/0/0,
+// e.g. Canon EOS R8 Mark II); a drift between two copies would silently change
+// the white balance when a frame switches decoder.
+inline constexpr float kNoAsShotWbMul[4] = {1.616f, 1.0f, 1.402f, 1.0f};
+
+// LibRaw `sizes.flip` (0..7) to EXIF orientation (1..8); anything unexpected
+// reports orientation 1. Shared so both decoders agree on the mapping.
+inline constexpr int kOrientationFromFlip[8] = {1, 2, 4, 3, 5, 8, 6, 7};
+
+inline constexpr int orientationFromFlip(int flip) {
+    return flip >= 0 && flip < 8 ? kOrientationFromFlip[flip] : 1;
+}
+
 }  // namespace cxo_raw

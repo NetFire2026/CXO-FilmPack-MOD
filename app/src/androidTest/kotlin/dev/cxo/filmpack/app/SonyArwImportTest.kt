@@ -11,7 +11,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
-/** Product coverage for the staged Sony ILCE-7M4 ARW fixture. */
+/** Product coverage for the staged Sony ILCE-7M5 ARW fixture. */
 @Suppress("DEPRECATION")
 class SonyArwImportTest : InstrumentationTestCase() {
     private val context get() = instrumentation.targetContext
@@ -28,7 +28,7 @@ class SonyArwImportTest : InstrumentationTestCase() {
         val uri = Uri.fromFile(arwFixture())
         RawPhotoStore(context).use { store ->
             requireNotNull(store.openIfRaw(uri)).use { source ->
-                assertEquals("ILCE-7M4", source.model)
+                assertEquals("ILCE-7M5", source.model)
                 assertEquals(14, source.rawBps)
                 assertEquals(7008, source.width)
                 assertEquals(4672, source.height)

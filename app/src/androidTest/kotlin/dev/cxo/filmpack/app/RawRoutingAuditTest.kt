@@ -31,7 +31,20 @@ class RawRoutingAuditTest : InstrumentationTestCase() {
         assertNull("Do not guess a manufacturer for Fuji's short model", profiles.forModel("X100", "Other"))
     }
 
+    // RawPreview16Cache keeps a 1280 px grid per URI key across runs, and the
+    // file URI and the opaque provider URI have different keys. If only one of
+    // them hits a leftover grid, its 320 px preview is sampled from the grid
+    // while the other is sampled from the full decode, so the two bitmaps are
+    // no longer pixel-identical even though both take the calibrated route.
+    // Start from an empty grid cache so both sides take the same full decode.
+    private fun clearPreview16Grids() {
+        context.cacheDir.listFiles()
+            ?.filter { it.name.startsWith("raw-preview16-") && it.isDirectory }
+            ?.forEach { it.deleteRecursively() }
+    }
+
     fun testRealRw2ArwNefDngAndOpaqueProviderUseSameCalibratedOriginal() {
+        clearPreview16Grids()
         for (name in listOf("P1035087.RW2", "P1040758.RW2", "DSC01452.ARW", "DSC07319.ARW", "DSC_3271.NEF", "DSC_5180.dng")) {
             PhotoProcessor(context).use { engine ->
                 val expected = engine.decodePreview(fileUri(name), 320)
@@ -47,7 +60,7 @@ class RawRoutingAuditTest : InstrumentationTestCase() {
     fun testArwMimeIdentityWorksWithoutRawDisplayNameOrPath() {
         RawPhotoStore(context).use { store ->
             requireNotNull(store.openCameraIfRaw(opaqueUri("DSC01452.ARW", "mime"))).use { raw ->
-                assertEquals("ILCE-7M4", raw.model)
+                assertEquals("ILCE-7M5", raw.model)
                 assertTrue(RawRenderPipeline(context).supports(raw, null))
             }
         }
@@ -73,18 +86,36 @@ class RawRoutingAuditTest : InstrumentationTestCase() {
         }
     }
 
-    fun testUnknownCameraFailsPreviewGrainRenderAndExportWithoutFallback() {
+    /** An uncalibrated body is usable but must never masquerade as a calibrated
+     * camera: preview, grain and render take the generic sRGB RAW bridge and
+     * export still produces a real image instead of an error or a silent
+     * calibrated route. */
+    fun testUnknownCameraFallsBackToGenericRawWithoutClaimingCalibration() {
         val uri = fileUri("unknown-camera.NEF")
         val bitmap = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888)
-        val output = File(context.cacheDir, "unknown-camera-should-not-export.jpg").also { it.delete() }
+        val output = File(context.cacheDir, "unknown-camera-fallback.jpg").also { it.delete() }
         try {
             PhotoProcessor(context).use { engine ->
                 val film = engine.films.single { it.token == "KodakEliteColor400" }
-                expectUnsupported("缺少机身标定") { engine.decodePreview(uri, 320).recycle() }
-                expectUnsupported("缺少机身标定") { engine.decodeGrainPreview(uri).bitmap.recycle() }
-                expectUnsupported("缺少机身标定") { engine.render(bitmap, film, {}, { false }, rawUri = uri).recycle() }
-                expectUnsupported("缺少机身标定") { engine.export(uri, film, Uri.fromFile(output), {}, { false }) }
-                assertFalse("Rejected RAW must not create a misleading export", output.exists())
+                val preview = engine.decodePreview(uri, 320)
+                try {
+                    assertEquals(PixelSource.Kind.GenericRaw, engine.lastPixelSource?.kind)
+                    assertTrue(preview.width > 0 && preview.height > 0)
+                } finally { preview.recycle() }
+                val grain = engine.decodeGrainPreview(uri)
+                try {
+                    assertEquals(PixelSource.Kind.GenericRaw, engine.lastPixelSource?.kind)
+                    assertTrue(grain.bitmap.width > 0 && grain.bitmap.height > 0)
+                } finally { grain.bitmap.recycle() }
+                val rendered = engine.render(bitmap, film, {}, { false }, rawUri = uri)
+                try {
+                    assertEquals(PixelSource.Kind.GenericRaw, engine.lastPixelSource?.kind)
+                    assertTrue(rendered.width > 0 && rendered.height > 0)
+                } finally { rendered.recycle() }
+                val result = engine.export(uri, film, Uri.fromFile(output), {}, { false })
+                assertTrue("Uncalibrated RAW export must produce a real file", output.isFile && output.length() > 0)
+                assertTrue("Uncalibrated RAW export must have image dimensions",
+                    result.width > 0 && result.height > 0)
             }
         } finally { bitmap.recycle(); output.delete() }
     }

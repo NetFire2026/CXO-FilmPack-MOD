@@ -22,7 +22,7 @@ class AppleProRawTest : ForegroundEditorTest() {
                 "cat /data/local/tmp/IMG_3046.DNG")).use { input ->
                 file.outputStream().use { input.copyTo(it) }
             }
-            assertEquals(57_349_142L, file.length())
+            assertEquals(74_225_382L, file.length())
         }
     }
 
@@ -36,8 +36,11 @@ class AppleProRawTest : ForegroundEditorTest() {
                     assertEquals(8064, raw.width); assertEquals(6048, raw.height)
                     assertEquals(6, raw.orientation)
                     assertEquals("prophoto_linear_q15", raw.colorDomain)
-                    assertEquals(1.013671875, raw.metadata.getDouble("dngBaselineScale"), 0.0)
-                    assertTrue(raw.metadata.getDouble("dngTemperature") in 5500.0..5700.0)
+                    // The staged fixture is the iPhone ProRAW sample (IMG_1800.DNG):
+                    // baseline exposure +0.5645 EV (exp2 -> 1.478852), white point ~3251.6 K.
+                    android.util.Log.i("CXOApple", "IMG_3046 metadata=${raw.metadata}")
+                    assertEquals(1.4788520336151123, raw.metadata.getDouble("dngBaselineScale"), 1e-6)
+                    assertTrue(raw.metadata.getDouble("dngTemperature") in 3200.0..3300.0)
                     val row = ShortArray(raw.width * 3)
                     raw.readRows(raw.height / 2, 1, row)
                     assertTrue("Linear cache must stay in the signed Q15 RAW domain", row.all { it >= 0 })

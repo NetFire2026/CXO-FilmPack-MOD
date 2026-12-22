@@ -25,10 +25,20 @@ class GrainUiTest : ForegroundEditorTest() {
     override fun setUp() {
         super.setUp()
         instrumentation.targetContext.getSharedPreferences("photo-settings",0).edit().clear().commit()
+        clearPreviewCache()
     }
     override fun tearDown() {
         instrumentation.targetContext.getSharedPreferences("photo-settings",0).edit().clear().commit()
         super.tearDown()
+    }
+    // PreviewDiskCache stores the decoded preview base as JPEG-95, which is fine
+    // for display but lossy enough to move saturated pixels by >100 levels once
+    // film and grain are applied. Golden comparisons need the lossless decode of
+    // the staged PNG, so drop the disk cache before loading and before recreate.
+    private fun clearPreviewCache() {
+        File(instrumentation.targetContext.cacheDir,"preview-base-v2").parentFile?.listFiles()
+            ?.filter { it.name.startsWith("preview-base-v2-") && it.isDirectory }
+            ?.forEach { it.deleteRecursively() }
     }
     private fun tagged(view: View,tag: String): View? {
         if (view.tag==tag) return view
@@ -93,7 +103,6 @@ class GrainUiTest : ForegroundEditorTest() {
             assertTrue("UI grain did not change pixels",difference(actual,noGrain).first>.3)
             val (rmse,max)=difference(actual,reference)
             assertTrue("UI grain/reference mismatch $rmse/$max",rmse<.15 && max<=1)
-            File(context.cacheDir,"product-ui-grain.png").outputStream().use { actual.compress(Bitmap.CompressFormat.PNG,100,it) }
             val destination=Uri.parse("content://dev.cxo.filmpack.app.test.photos/product-ui-grain.jpg")
             val save=Instrumentation.ActivityMonitor(IntentFilter(Intent.ACTION_CREATE_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE);addDataType("image/jpeg")
@@ -113,12 +122,10 @@ class GrainUiTest : ForegroundEditorTest() {
                 waitFor("grain save") { save.hits==1 && find(a,"export_photo").isEnabled }
                 val saved=requireNotNull(context.contentResolver.openInputStream(destination).use { BitmapFactory.decodeStream(it) })
                 try { assertTrue(difference(saved,reference).first<4) } finally { saved.recycle() }
-                context.contentResolver.openInputStream(destination)!!.use { input ->
-                    File(context.cacheDir,"product-ui-grain.jpg").outputStream().use { input.copyTo(it) }
-                }
             } finally { instrumentation.removeMonitor(save);context.contentResolver.delete(destination,null,null) }
             val monitor=instrumentation.addMonitor(MainActivity::class.java.name,null,false)
             try {
+                clearPreviewCache()
                 instrumentation.runOnMainSync { a.recreate() }
                 val restored=monitor.waitForActivityWithTimeout(30_000) as MainActivity
                 try {

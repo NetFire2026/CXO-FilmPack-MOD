@@ -110,7 +110,11 @@ object NativeGrain8Resample {
         for (i in 0 until destinationSize) {
             val center = floor((i.toFloat() * scale + 0.5f).toDouble()).toInt()
             val candidate = center + half - kernel / 2
-            start[i] = candidate.coerceIn(0, sourceSize)
+            // L3: clamp the start to sourceSize - 1. With the kernel geometry a
+            // candidate can never reach sourceSize on reachable shrinking
+            // dimensions (so output is unchanged), but clamping here makes an
+            // empty footprint structurally impossible.
+            start[i] = candidate.coerceIn(0, sourceSize - 1)
             end[i] = (start[i] + kernel).coerceIn(0, sourceSize)
         }
         return Bounds(start, end)

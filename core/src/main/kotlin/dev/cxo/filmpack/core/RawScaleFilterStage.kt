@@ -12,6 +12,8 @@ class RawScaleFilterStage(matrix: FloatArray, intent: Float) {
     private val lower: Float
     private val upper: Float
     private val denominator: Float
+    /** P11: stable identity of the stage's inputs for renderer caches. */
+    val cacheKey: String = "${matrix.contentHashCode()}:${intent.toRawBits()}"
 
     init {
         require(matrix.size == 9 && matrix.all(Float::isFinite))

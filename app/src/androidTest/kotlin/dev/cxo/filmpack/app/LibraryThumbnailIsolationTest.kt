@@ -44,11 +44,10 @@ class LibraryThumbnailIsolationTest : InstrumentationTestCase() {
             (field.get(engine) as Lazy<RawPhotoStore>).value
         }
 
-    private fun cacheFile(store: RawPhotoStore): File =
-        RawPhotoStore::class.java.getDeclaredField("rgbFile").let { field ->
-            field.isAccessible = true
-            field.get(store) as File
-        }
+    // Calibrated camera RAWs are published to raw-srgb16/<uuid>/camera/<key>.rgb16le;
+    // the old single-slot rgbFile only exists for the sRGB fallback decoder.
+    private fun cacheFile(store: RawPhotoStore, uri: Uri): File =
+        requireNotNull(store.openCameraIfRaw(uri)).use { it.cacheFile }
 
     private fun pixels(bitmap: Bitmap) = IntArray(bitmap.width * bitmap.height).also {
         bitmap.getPixels(it, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
@@ -68,7 +67,7 @@ class LibraryThumbnailIsolationTest : InstrumentationTestCase() {
                     val before = engine.render(original, film, {}, { false }, rawUri = editorUri)
                     val expected = try { pixels(before) } finally { before.recycle() }
                     val store = rawStore(engine)
-                    val cache = cacheFile(store)
+                    val cache = cacheFile(store, editorUri)
                     val length = cache.length()
                     val decodeId = requireNotNull(store.openCameraIfRaw(editorUri)).use { it.decodeId }
 
@@ -105,9 +104,12 @@ class LibraryThumbnailIsolationTest : InstrumentationTestCase() {
         PhotoProcessor(context).use { engine ->
             engine.decodePreview(editorUri, maxEdge = 64).recycle()
             val store = rawStore(engine)
-            val cache = cacheFile(store)
+            val cache = cacheFile(store, editorUri)
             val decodeId = requireNotNull(store.openCameraIfRaw(editorUri)).use { it.decodeId }
-            val root = requireNotNull(cache.parentFile!!.parentFile)
+            // cache lives at raw-srgb16/<uuid>/camera/<key>.rgb16le; the decoder
+            // creates a sibling <uuid> directory directly under raw-srgb16.
+            var root = requireNotNull(cache.parentFile)
+            while (root.name != "raw-srgb16" && root.parentFile != null) root = root.parentFile!!
             val existing = root.listFiles()!!.filter { it.isDirectory }.map { it.name }.toSet()
             val cancelledInsideDecoder = AtomicBoolean(false)
             val result = library.loadOrBuildThumbnail(photo) {
@@ -115,7 +117,9 @@ class LibraryThumbnailIsolationTest : InstrumentationTestCase() {
                 // rather than returning before fallback starts. Its use/close must clean it up.
                 val hasNewStore = root.listFiles()?.any { it.isDirectory && it.name !in existing } == true
                 if (hasNewStore) cancelledInsideDecoder.set(true)
-                hasNewStore
+                // Must stay cancelled after the decoder deletes its own directory;
+                // otherwise the next poll would see no new dir and clear the flag.
+                cancelledInsideDecoder.get()
             }
             result?.recycle()
             assertTrue("Cancellation must be exercised inside the fallback decoder", cancelledInsideDecoder.get())

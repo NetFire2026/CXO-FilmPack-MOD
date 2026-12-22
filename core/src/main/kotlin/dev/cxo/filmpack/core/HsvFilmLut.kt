@@ -104,16 +104,18 @@ class HsvFilmLut(
         if (channelPost == null) commonCurve(x, post)
         else for (c in 0..2) x[c] = curve(x[c], channelPost[c])
         for (c in 0..2) x[c] = x[c].coerceIn(0f, 1f)
-        // NEON application blends after postcurves, before runtime BW and JF.
-        // Preserve the established full-strength asset application bit for bit.
+        // M1: match the native kernel (film_kernel.h): de-saturate BEFORE the
+        // strength blend, so the slider really fades BW in. Blending first made
+        // every strength below 100 end up fully grey and diverged from ARM64.
+        // Full-strength output is bit-for-bit unchanged.
+        if (runtimeBw) {
+            val gray = (x[0] * .390625f + 0f + x[1] * .546875f) + x[2] * .0625f
+            x[0] = gray; x[1] = gray; x[2] = gray
+        }
         if (strength != 1f) {
             x[0] = (originalR + (x[0] - originalR) * strength).coerceIn(0f, 1f)
             x[1] = (originalG + (x[1] - originalG) * strength).coerceIn(0f, 1f)
             x[2] = (originalB + (x[2] - originalB) * strength).coerceIn(0f, 1f)
-        }
-        if (runtimeBw) {
-            val gray = (x[0] * .390625f + 0f + x[1] * .546875f) + x[2] * .0625f
-            x[0] = gray; x[1] = gray; x[2] = gray
         }
         if (jpegToneMode == 1) rational(x, false)
         for (c in 0..2) {
@@ -212,7 +214,13 @@ class HsvFilmLut(
             for (i in copied.indices) {
                 require(copied[i].isFinite()) { "Nonfinite HSV grid node" }
                 when (i % 3) {
-                    0 -> require(copied[i] != -1000f) { "Unrepaired HSV node" }
+                    // Hue delta is added before the modulo-360 wrap and the native
+                    // kernel indexes floor(hue/60) directly: bound it to the same
+                    // +/-360 range as RawHsvFilmRenderer.
+                    0 -> {
+                        require(copied[i] != -1000f) { "Unrepaired HSV node" }
+                        require(copied[i] in -360f..360f) { "Hue delta outside -360..360" }
+                    }
                     // Native repair's final S bound has no max(0). Some threecurve
                     // modes produce signed saturation. Legacy shared assets keep
                     // their narrower nonnegative contract.

@@ -55,130 +55,210 @@ class FilmPackInstrumentationTest :
     }
 
     fun testRealPhotoActivityImportCompareAndExportCancellationRecovery() {
-        val activity = activity
-        assertTrue("processor did not initialize", waitUntil {
-            findTagged(activity, "choose_film")?.isEnabled == true
-        })
-
-        val sourceUri = Uri.parse("content://dev.cxo.filmpack.app.test.photos/photo-mosaic.png")
-        val importMonitor = Instrumentation.ActivityMonitor(
-            IntentFilter(Intent.ACTION_OPEN_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                addDataType("*/*")
-            },
-            Instrumentation.ActivityResult(Activity.RESULT_OK,
-                Intent().setData(sourceUri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)), true)
-        instrumentation.addMonitor(importMonitor)
-        try {
-            instrumentation.runOnMainSync { findTagged(activity, "import_photo")!!.performClick() }
-        } finally { instrumentation.removeMonitor(importMonitor) }
-        assertEquals(1, importMonitor.hits)
-        val preview = findTagged(activity, "photo_preview") as ImageView
-        assertTrue("photo did not decode and render", waitUntil {
-            preview.drawable != null && preview.contentDescription == "胶片效果预览"
-        })
-        // Original comparison is a photo hold gesture; no visible compare button remains.
-        val downTime = SystemClock.uptimeMillis()
-        instrumentation.runOnMainSync {
-            MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN,
-                preview.width / 2f, preview.height / 2f, 0).let { event ->
-                try { preview.dispatchTouchEvent(event) } finally { event.recycle() }
+        val context = instrumentation.targetContext
+        // The editor now lives behind a persistent library catalog. Snapshot the
+        // device's catalog and settings, run the flow from an empty library and
+        // put the user's files back once the fixture activity has stopped.
+        val catalogBackup = File(context.cacheDir, "fp-ui-original-${System.nanoTime()}")
+        val catalogNames = catalogFiles(context).map { it.name }
+        val savedPreferences = context.getSharedPreferences("photo-settings", 0).all
+            .mapValues { (_, value) -> if (value is Set<*>) value.toSet() else value }
+        catalogBackup.mkdirs()
+        catalogFiles(context).forEach { source ->
+            check(source.copyRecursively(File(catalogBackup, source.name), overwrite = true)) {
+                "Cannot back up catalog file ${source.name}"
             }
         }
+        var editor: MainActivity? = null
         try {
-            // Sleep on the instrumentation thread so the main-loop 500ms callback can run.
-            SystemClock.sleep(550)
-            assertTrue("photo hold did not show original", waitUntil {
-                preview.contentDescription == "原图预览"
+            catalogFiles(context).forEach { check(it.deleteRecursively()) }
+            check(context.getSharedPreferences("photo-settings", 0).edit().clear().commit())
+            // The first import asks for this permission when it is missing; grant
+            // it up front so the system dialog cannot block the instrumentation.
+            runCatching {
+                android.os.ParcelFileDescriptor.AutoCloseInputStream(
+                    instrumentation.uiAutomation.executeShellCommand(
+                        "pm grant ${context.packageName} android.Manifest.permission.ACCESS_MEDIA_LOCATION"
+                    )
+                ).use { it.readBytes() }
+            }
+            val app = activity.also { editor = it }
+            assertTrue("library did not initialize", waitUntil {
+                findTagged(app, "library_import")?.isEnabled == true
             })
-        } finally {
+
+            val sourceUri = fixtureUri()
+            val importMonitor = Instrumentation.ActivityMonitor(
+                IntentFilter(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    addDataType("*/*")
+                },
+                Instrumentation.ActivityResult(Activity.RESULT_OK,
+                    Intent().setData(sourceUri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)), true)
+            instrumentation.addMonitor(importMonitor)
+            try {
+                instrumentation.runOnMainSync { findTagged(app, "library_import")!!.performClick() }
+                assertTrue("import source sheet did not open", waitUntil {
+                    (dialogField(app, "importSourceDialog") as? AlertDialog)?.isShowing == true
+                })
+                instrumentation.runOnMainSync {
+                    val sheet = dialogField(app, "importSourceDialog")!!.window!!.decorView
+                    findTagged(sheet, "import_from_files")!!.performClick()
+                }
+                assertTrue("ACTION_OPEN_DOCUMENT was not intercepted", waitUntil { importMonitor.hits == 1 })
+            } finally { instrumentation.removeMonitor(importMonitor) }
+
+            // The picker result lands asynchronously; wait for the catalog to
+            // hold the fixture, then enter the editor explicitly. If the library
+            // was already non-empty the app only adds the entry and stays in the
+            // grid, so relying on the empty-library auto-open would race.
+            assertTrue("import did not reach the library", waitUntil {
+                val photos = MainActivity::class.java.getDeclaredField("libraryPhotos").let {
+                    it.isAccessible = true; it.get(app) as List<*>
+                }
+                photos.any { photo ->
+                    photo?.let { entry ->
+                        runCatching { entry.javaClass.getMethod("getUriString").invoke(entry) }
+                            .getOrNull() == sourceUri.toString()
+                    } == true
+                }
+            })
+            instrumentation.runOnMainSync { app.loadPhoto(sourceUri) }
+            assertTrue("photo did not decode and render", waitUntil {
+                findTagged(app, "export_photo")?.isEnabled == true
+            })
+            val preview = findTagged(app, "photo_preview") as ImageView
+            assertEquals("胶片效果预览", preview.contentDescription)
+            // Original comparison is a photo hold gesture; no visible compare button remains.
+            val downTime = SystemClock.uptimeMillis()
             instrumentation.runOnMainSync {
-                MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP,
+                MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN,
                     preview.width / 2f, preview.height / 2f, 0).let { event ->
                     try { preview.dispatchTouchEvent(event) } finally { event.recycle() }
                 }
             }
-        }
-        assertTrue("hold release did not return to effect", waitUntil {
-            preview.contentDescription == "胶片效果预览"
-        })
-
-        // Inspect only the app's own dialog field; no hidden Android window APIs.
-        instrumentation.runOnMainSync { findTagged(activity, "choose_film")!!.performClick() }
-        val dialog = MainActivity::class.java.getDeclaredField("filmDialog").let {
-            it.isAccessible = true
-            it.get(activity) as AlertDialog
-        }
-        assertTrue("film sheet did not attach", waitUntil {
-            findType(dialog.window!!.decorView, EditText::class.java) != null
-        })
-        val search = findType(dialog.window!!.decorView, EditText::class.java)!!
-        val results = findType(dialog.window!!.decorView, ListView::class.java)!!
-        instrumentation.runOnMainSync { search.setText("Kodak EIR") }
-        instrumentation.waitForIdleSync()
-        assertEquals(1, results.adapter.count)
-        instrumentation.runOnMainSync { results.performItemClick(results.getChildAt(0), 0, 0) }
-        assertTrue("film selection did not update preview", waitUntil {
-            (findTagged(activity, "choose_film") as Button).text.contains("Kodak EIR") &&
-                preview.contentDescription == "胶片效果预览"
-        })
-
-        val outputUri = Uri.parse("content://dev.cxo.filmpack.app.test.photos/activity-export.jpg")
-        instrumentation.targetContext.contentResolver.delete(outputUri, null, null)
-        val monitor = Instrumentation.ActivityMonitor(
-            IntentFilter(Intent.ACTION_CREATE_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                addDataType("image/jpeg")
-            },
-            Instrumentation.ActivityResult(Activity.RESULT_OK, Intent().setData(outputUri)),
-            true
-        )
-        instrumentation.addMonitor(monitor)
-        try {
-            val export = findTagged(activity, "export_photo")
-            assertNotNull(export)
-            activity.runOnUiThread { export!!.performClick() }
-            assertTrue("ACTION_CREATE_DOCUMENT was not intercepted", waitUntil {
-                monitor.hits == 1 && findTagged(activity, "export_photo")!!.isEnabled
-            })
-        } finally {
-            instrumentation.removeMonitor(monitor)
-        }
-        val exported = instrumentation.targetContext.contentResolver.openInputStream(outputUri)!!.use {
-            BitmapFactory.decodeStream(it)
-        }
-        assertNotNull("export was not a decodable JPEG", exported)
-        assertEquals(1024, exported!!.width)
-        assertEquals(1024, exported.height)
-        assertFalse("JPEG export unexpectedly has alpha", exported.hasAlpha())
-        exported.recycle()
-        instrumentation.targetContext.contentResolver.delete(outputUri, null, null)
-
-        val processor = PhotoProcessor(instrumentation.targetContext)
-        val source = processor.decodePreview(sourceUri)
-        val cancelledOutput = File(instrumentation.targetContext.cacheDir, "instrumented-cancelled.jpg")
-        cancelledOutput.delete()
-        cancelledOutput.writeBytes(byteArrayOf(1, 2, 3))
-        val cancelled = booleanArrayOf(false)
-        try {
             try {
-                processor.export(
-                    sourceUri,
-                    processor.films.first { it.token == "KodakPortra400" },
-                    Uri.fromFile(cancelledOutput),
-                    { value -> if (value >= 10) cancelled[0] = true },
-                    { cancelled[0] }
-                )
-                fail("cancelled export unexpectedly completed")
-            } catch (_: CancellationException) {
-                // Expected: PhotoProcessor must remove a partially-created output.
+                // Sleep on the instrumentation thread so the main-loop 500ms callback can run.
+                SystemClock.sleep(550)
+                assertTrue("photo hold did not show original", waitUntil {
+                    preview.contentDescription == "原图预览"
+                })
+            } finally {
+                instrumentation.runOnMainSync {
+                    MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP,
+                        preview.width / 2f, preview.height / 2f, 0).let { event ->
+                        try { preview.dispatchTouchEvent(event) } finally { event.recycle() }
+                    }
+                }
             }
-            assertFalse("cancelled export left output behind", cancelledOutput.exists())
-            val recovered = processor.render(source, processor.films.first(), {}, { false })
-            recovered.recycle()
+            assertTrue("hold release did not return to effect", waitUntil {
+                preview.contentDescription == "胶片效果预览"
+            })
+
+            // Inspect only the app's own dialog field; no hidden Android window APIs.
+            instrumentation.runOnMainSync { findTagged(app, "choose_film")!!.performClick() }
+            assertTrue("film sheet did not attach", waitUntil {
+                val dialog = dialogField(app, "filmDialog")
+                dialog?.isShowing == true && dialog.window?.decorView?.let { view ->
+                    findTagged(view, "film_search") != null && findTagged(view, "film_results") != null
+                } == true
+            })
+            val filmDialog = dialogField(app, "filmDialog")!!
+            val search = findTagged(filmDialog.window!!.decorView, "film_search") as EditText
+            val results = findTagged(filmDialog.window!!.decorView, "film_results") as ListView
+            instrumentation.runOnMainSync { search.setText("Kodak EIR") }
+            assertTrue("film search did not filter", waitUntil {
+                results.adapter.count == 1 && results.childCount > 0
+            })
+            instrumentation.runOnMainSync { results.performItemClick(results.getChildAt(0), 0, 0) }
+            assertTrue("film selection did not update preview", waitUntil {
+                (findTagged(app, "choose_film") as Button).text.contains("Kodak EIR") &&
+                    preview.contentDescription == "胶片效果预览" &&
+                    findTagged(app, "export_photo")?.isEnabled == true
+            })
+
+            val exportedFile = File(context.cacheDir, "activity-export.jpg")
+            exportedFile.delete()
+            val exportMonitor = Instrumentation.ActivityMonitor(
+                IntentFilter(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    addDataType("image/jpeg")
+                },
+                Instrumentation.ActivityResult(Activity.RESULT_OK,
+                    Intent().setData(Uri.fromFile(exportedFile))),
+                true
+            )
+            instrumentation.addMonitor(exportMonitor)
+            try {
+                instrumentation.runOnMainSync { findTagged(app, "export_photo")!!.performClick() }
+                assertTrue("export sheet did not open", waitUntil {
+                    (dialogField(app, "exportSettingsDialog") as? AlertDialog)?.isShowing == true
+                })
+                instrumentation.runOnMainSync {
+                    val sheet = dialogField(app, "exportSettingsDialog")!!.window!!.decorView
+                    findTagged(sheet, "export_confirm")!!.performClick()
+                }
+                assertTrue("ACTION_CREATE_DOCUMENT was not intercepted", waitUntil {
+                    exportMonitor.hits == 1 && exportedFile.isFile && exportedFile.length() > 0 &&
+                        findTagged(app, "export_photo")?.isEnabled == true
+                })
+            } finally { instrumentation.removeMonitor(exportMonitor) }
+            val exported = BitmapFactory.decodeFile(exportedFile.absolutePath)
+            assertNotNull("export was not a decodable JPEG", exported)
+            assertEquals(1024, exported!!.width)
+            assertEquals(1024, exported.height)
+            assertFalse("JPEG export unexpectedly has alpha", exported.hasAlpha())
+            exported.recycle()
+            exportedFile.delete()
+
+            PhotoProcessor(context).use { processor ->
+                val source = processor.decodePreview(fixtureUri())
+                val cancelledOutput = File(context.cacheDir, "instrumented-cancelled.jpg")
+                cancelledOutput.delete()
+                cancelledOutput.writeBytes(byteArrayOf(1, 2, 3))
+                val cancelled = booleanArrayOf(false)
+                try {
+                    try {
+                        processor.export(
+                            fixtureUri(),
+                            processor.films.first { it.token == "KodakPortra400" },
+                            Uri.fromFile(cancelledOutput),
+                            { value -> if (value >= 10) cancelled[0] = true },
+                            { cancelled[0] }
+                        )
+                        fail("cancelled export unexpectedly completed")
+                    } catch (_: CancellationException) {
+                        // Expected: PhotoProcessor must remove a partially-created output.
+                    }
+                    assertFalse("cancelled export left output behind", cancelledOutput.exists())
+                    val recovered = processor.render(source, processor.films.first(), {}, { false })
+                    recovered.recycle()
+                } finally {
+                    source.recycle()
+                    cancelledOutput.delete()
+                }
+            }
         } finally {
-            source.recycle()
-            cancelledOutput.delete()
+            try {
+                editor?.let(::finishEditorAndAwaitWorkers)
+            } finally {
+                catalogFiles(context).forEach { runCatching { it.deleteRecursively() } }
+                catalogNames.forEach { name ->
+                    val backup = File(catalogBackup, name)
+                    if (backup.exists()) backup.copyRecursively(File(context.filesDir, name), overwrite = true)
+                }
+                val edit = context.getSharedPreferences("photo-settings", 0).edit().clear()
+                for ((key, value) in savedPreferences) when (value) {
+                    is String -> edit.putString(key, value)
+                    is Boolean -> edit.putBoolean(key, value)
+                    is Int -> edit.putInt(key, value)
+                    is Long -> edit.putLong(key, value)
+                    is Float -> edit.putFloat(key, value)
+                    is Set<*> -> edit.putStringSet(key, value.filterIsInstance<String>().toSet())
+                }
+                edit.commit()
+                catalogBackup.deleteRecursively()
+            }
         }
     }
 
@@ -209,6 +289,35 @@ class FilmPackInstrumentationTest :
         } finally {
             source.recycle()
         }
+    }
+
+    private fun dialogField(app: MainActivity, name: String): AlertDialog? =
+        MainActivity::class.java.getDeclaredField(name).let {
+            it.isAccessible = true
+            it.get(app) as? AlertDialog
+        }
+
+    private fun catalogFiles(context: android.content.Context): List<File> =
+        context.filesDir.listFiles().orEmpty()
+            .filter { it.name.startsWith("photo-library-v1") || it.name == "library-thumbs" }
+
+    private fun finishEditorAndAwaitWorkers(app: MainActivity) {
+        instrumentation.runOnMainSync { if (!app.isFinishing && !app.isDestroyed) app.finish() }
+        instrumentation.waitForIdleSync()
+        val deadline = SystemClock.elapsedRealtime() + 30_000L
+        while (!app.isDestroyed && SystemClock.elapsedRealtime() < deadline) {
+            instrumentation.waitForIdleSync()
+            SystemClock.sleep(30)
+        }
+        check(app.isDestroyed) { "Fixture Activity did not stop" }
+        for (name in listOf("worker", "thumbExecutor", "histogramExecutor", "librarySaveExecutor")) {
+            val executor = runCatching {
+                MainActivity::class.java.getDeclaredField(name).let { it.isAccessible = true; it.get(app) }
+            }.getOrNull() as? java.util.concurrent.ExecutorService ?: continue
+            executor.awaitTermination((deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0L),
+                java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
+        instrumentation.waitForIdleSync()
     }
 
     private fun fixtureUri(): Uri {
@@ -250,4 +359,3 @@ class FilmPackInstrumentationTest :
         return false
     }
 }
-

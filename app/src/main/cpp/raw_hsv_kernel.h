@@ -35,9 +35,12 @@ inline float sqrtF(float value) {
 inline float maxF(float a, float b) { return a > b ? a : b; }
 inline float minF(float a, float b) { return a < b ? a : b; }
 
-// Kotlin coerceIn(0f, 1f).
+// Kotlin coerceIn(0f, 1f). NaN collapses to 0 instead of passing through:
+// encode() below casts the scaled value to int, and a NaN reaching that cast
+// is undefined behaviour. Non-NaN values keep the exact same result (including
+// -0.0, which stays -0.0).
 inline float clamp01(float v) {
-    if (v < 0.f) return 0.f;
+    if (!(v >= 0.f)) return 0.f;
     if (v > 1.f) return 1.f;
     return v;
 }
@@ -109,7 +112,9 @@ inline void interpolate3(const float* grid, int base, float fs, float fh, float 
 
 // (table[i] + (p - i) * (table[i+1] - table[i])) * RECIP
 inline float samplePost(float x, const float* table) {
-    const float p = x * kQ15;
+    // Clamp before the int cast: a non-finite or out-of-range x must never
+    // index the curve with an undefined conversion.
+    const float p = clamp01(x) * kQ15;
     const int i = static_cast<int>(p);
     return (table[i] + (p - static_cast<float>(i)) * (table[i + 1] - table[i])) * kRecip;
 }

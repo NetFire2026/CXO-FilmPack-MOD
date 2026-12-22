@@ -46,10 +46,19 @@ class HeicGrainCompatibilityTest : ForegroundEditorTest() {
                         val fullLayer = grains.prepare(fullRequest)
                         val exported = engine.export(uri, film, Uri.fromFile(destination), {}, { false },
                             grain = fullLayer, settings = ExportSettings(ExportFormat.JPEG, 90, 1024))
-                        check(exported.width == 1024 && exported.height == 683)
+                        // MP7: platform HEIC output is display-oriented, so the
+                        // 1024 long edge keeps the source portrait/landscape shape.
+                        val displayWidth = if (preview.sourceExifOrientation >= 5) preview.sourceHeight else preview.sourceWidth
+                        val displayHeight = if (preview.sourceExifOrientation >= 5) preview.sourceWidth else preview.sourceHeight
+                        val scale = minOf(1.0, 1024.0 / maxOf(displayWidth, displayHeight))
+                        val wantWidth = kotlin.math.round(displayWidth * scale).toInt()
+                        val wantHeight = kotlin.math.round(displayHeight * scale).toInt()
+                        check(exported.width == wantWidth && exported.height == wantHeight) {
+                            "HEIC export geometry ${exported.width}x${exported.height} != ${wantWidth}x$wantHeight"
+                        }
                     }
                     instrumentation.sendStatus(2, Bundle().apply {
-                        putString("cxoHeicGrain", "{\"fixture\":\"$name\",\"previewWidth\":${ordinary.width},\"previewHeight\":${ordinary.height},\"grainWidth\":${preview.bitmap.width},\"grainHeight\":${preview.bitmap.height},\"sourceWidth\":${preview.sourceWidth},\"sourceHeight\":${preview.sourceHeight},\"bridge\":\"temporary-srgb-jpeg\"}")
+                        putString("cxoHeicGrain", "{\"fixture\":\"$name\",\"previewWidth\":${ordinary.width},\"previewHeight\":${ordinary.height},\"grainWidth\":${preview.bitmap.width},\"grainHeight\":${preview.bitmap.height},\"sourceWidth\":${preview.sourceWidth},\"sourceHeight\":${preview.sourceHeight},\"bridge\":\"direct-platform-decode\"}")
                     })
                 } finally { ordinary.recycle(); preview.bitmap.recycle() }
             }
