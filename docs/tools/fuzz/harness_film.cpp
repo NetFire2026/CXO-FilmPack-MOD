@@ -7,6 +7,7 @@
 
 #include "../../../app/src/main/cpp/film_kernel.h"
 
+#include <cstring>
 #include <vector>
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {

@@ -11,6 +11,7 @@
 
 #include "../../../app/src/main/cpp/cmm.cpp"
 
+#include <cstring>
 #include <vector>
 
 namespace {
