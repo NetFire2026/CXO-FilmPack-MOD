@@ -32,7 +32,16 @@ fi
 JNI_INCLUDE=""
 if [ -n "$NDK" ] && [ -d "$NDK/toolchains/llvm/prebuilt" ]; then
     HOST_DIR="$(ls "$NDK/toolchains/llvm/prebuilt" | grep -E 'linux|darwin|windows' | head -1)"
-    JNI_INCLUDE="-I$NDK/toolchains/llvm/prebuilt/$HOST_DIR/sysroot/usr/include"
+    JNI_H="$NDK/toolchains/llvm/prebuilt/$HOST_DIR/sysroot/usr/include/jni.h"
+    if [ -f "$JNI_H" ]; then
+        # jni.h alone, copied to a private include dir. Putting the NDK's whole
+        # sysroot/usr/include on -I would let Bionic's features.h shadow glibc's
+        # and every libstdc++ header fails with __GLIBC_PREREQ is not defined
+        # (GitHub's Ubuntu runner, clang++ against GCC 15's libstdc++).
+        mkdir -p "$OUT/jni_include"
+        cp "$JNI_H" "$OUT/jni_include/jni.h"
+        JNI_INCLUDE="-I$OUT/jni_include"
+    fi
 fi
 
 echo "== building fuzz harnesses (flags: $FLAGS) =="
