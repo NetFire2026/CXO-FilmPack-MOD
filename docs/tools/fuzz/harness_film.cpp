@@ -12,7 +12,7 @@
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     if (size < 32) return 0;
-    auto pick = [&data](size_t index, uint32_t modulus) -> uint32_t {
+    auto pick = [&data, size](size_t index, uint32_t modulus) -> uint32_t {
         return (static_cast<uint32_t>(data[index % size]) |
                 (static_cast<uint32_t>(data[(index + 1) % size]) << 8) |
                 (static_cast<uint32_t>(data[(index + 2) % size]) << 16) |
