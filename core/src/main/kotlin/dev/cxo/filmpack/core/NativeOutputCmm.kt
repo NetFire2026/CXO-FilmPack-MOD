@@ -64,7 +64,11 @@ class NativeOutputCmm private constructor(
             }
             require(kernel == KERNEL_SCALAR || kernel == KERNEL_NEON) { "Unknown output CMM kernel" }
             require(grid.size == 3) { "Expected three grid dimensions" }
-            require(table.size == grid[0] * grid[1] * grid[2] * 3) { "Invalid CLUT dimensions" }
+            // Same bounds as the kernel's header check (cmm.cpp) and as the
+            // CXOLCMS1 reader: with every dimension in 2..255 the CLUT size fits
+            // Int, so the comparison below cannot wrap on a hostile grid.
+            require(grid.all { it in 2..255 }) { "Invalid output CMM grid size" }
+            require(table.size.toLong() == grid.fold(3L) { acc, n -> acc * n }) { "Invalid CLUT dimensions" }
             val packed = ByteBuffer.allocateDirect(12 + table.size * 2)
                 .order(ByteOrder.nativeOrder())
             packed.asIntBuffer().put(grid)

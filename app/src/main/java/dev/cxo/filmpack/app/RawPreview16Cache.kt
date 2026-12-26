@@ -218,8 +218,9 @@ internal class RawPreview16Cache(context: Context) {
                     .put("previewSourceGrid", "${inWidth}x$inHeight")
                 FileOutputStream(tempSidecar).use { it.write(meta.toString().toByteArray()) }
                 // Publish the raster first; the sidecar is the commit marker.
-                // A crash in between can only leave an orphan sidecar, which
-                // open()/storeAsync() now detect and clear.
+                // A crash in between can therefore only leave a raster without
+                // its sidecar: open() reports a miss for it (the same state as a
+                // build still in progress) and trim() drops it once it is stale.
                 if (!tempImage.renameTo(image)) throw IOException("栅格落盘失败")
                 if (!tempSidecar.renameTo(sidecar)) {
                     image.delete()

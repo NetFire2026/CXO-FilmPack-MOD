@@ -72,7 +72,9 @@ internal object DiagTrace {
         val safe = DiagSanitizer.sanitize(message)
         Log.i(tag, safe)
         if (throwable != null) {
-            Log.w(tag, safe, throwable)
+            // Log.w(tag, msg, tr) prints the throwable verbatim, so the text is
+            // built and redacted here instead of handing the object to logcat.
+            Log.w(tag, safe + "\n" + DiagSanitizer.sanitizeThrowable(throwable))
         }
         val file = target ?: return
         val line = "${SystemClock.elapsedRealtime() - started}ms $tag $safe" +

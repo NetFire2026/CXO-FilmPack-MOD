@@ -22,5 +22,13 @@
 }
 -keep class dev.cxo.filmpack.app.RawSandboxService { *; }
 
+# Instrumentation reads which way the embedded-JPEG extraction ran
+# (RawPhotoStore.lastEmbeddedRoute). The getter has one production reader, the
+# RAW-embedded log line, and would otherwise be inlined into it and dropped,
+# leaving a minified build's tests with a NoSuchMethodError.
+-keep class dev.cxo.filmpack.app.RawPhotoStore {
+    public java.lang.String getLastEmbeddedRoute();
+}
+
 # Keep diagnostic stack traces readable without exposing app internals.
 -keepattributes SourceFile,LineNumberTable

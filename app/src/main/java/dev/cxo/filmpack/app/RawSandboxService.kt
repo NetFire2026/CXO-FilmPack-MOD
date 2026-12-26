@@ -24,10 +24,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * The sandbox runs under the same UID (a private process, not isolatedProcess)
  * because the path-based LibRaw / FlashRaw / DNG SDK decoders must open real
  * files: an isolatedProcess has no storage access and cannot reopen a
- * binder-duplicated fd via /proc/self/fd/N (SELinux denies it). Each call
- * stages the input PFD into this process's cache, runs the unchanged native
- * decoder on real paths, then streams the RGB16 result back into the output
- * PFD. No native code is modified for transport.
+ * binder-duplicated fd via /proc/self/fd/N (SELinux denies it). The PFD
+ * transports stage the input into this process's cache and stream the RGB16
+ * result back; the path transports, the default, open the main process's
+ * staged files in place. No native code is modified for transport.
  *
  * All decoder fallback decisions (including the b-multipass-raw admission
  * gate) happen inside this process, exactly as in-process. AIDL cannot carry
@@ -42,8 +42,7 @@ internal class RawSandboxService : Service() {
      * thread pool would otherwise run one per incoming call and exhaust the
      * sandbox process. C-6: the permit count follows the device's memory class
      * instead of a fixed 2 (one on low-RAM devices, three on devices with a
-     * large heap). Lightweight metadata probes stay ungated; embedded-preview
-     * extraction is gated because it also runs a native LibRaw pass. */
+     * large heap). Lightweight metadata probes stay ungated. */
     private val decodePermits by lazy {
         // Lazy so ActivityManager is resolved after attachBaseContext, not while
         // the Service constructor runs (where getSystemService returns null and
@@ -56,6 +55,14 @@ internal class RawSandboxService : Service() {
         }
         Semaphore(permits)
     }
+    /** The embedded-JPEG extraction is a metadata open plus one bounded read:
+     * a few milliseconds and a small LibRaw instance, but its callers sit on
+     * the screen's critical path (grid first paint, the editor placeholder).
+     * It takes this single permit of its own instead of a decode permit, so a
+     * thumbnail never queues behind whole-frame decodes — on a 2-permit device
+     * two open decodes would otherwise hold it for their full second. One at a
+     * time still bounds the thumbnail instances live in this process. */
+    private val embeddedPermit = Semaphore(1)
     private val cancelJanitor = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "cxo-sandbox-cancel-janitor").apply { isDaemon = true }
     }
@@ -74,10 +81,11 @@ internal class RawSandboxService : Service() {
             try {
                 val cutoff = System.currentTimeMillis() - CANCEL_TTL_MS
                 cancellations.keys.forEach { token ->
-                    // Scan cancellations rather than only explicit cancel()
-                    // calls: a rejected decodePath registers a flag but never
-                    // reaches its finally block. An in-flight decode is
-                    // protected by activeTokens and must keep its flag.
+                // Scan cancellations rather than only explicit cancel()
+                // calls: a call rejected before it reaches its finally block
+                // (a path outside the cache) registers a flag but never
+                // clears it. An in-flight call is protected by activeTokens
+                // and must keep its flag.
                     val touched = cancelTimestamps[token] ?: 0L
                     if (touched < cutoff && !activeTokens.contains(token)) {
                         cancellations.remove(token)
@@ -176,6 +184,7 @@ internal class RawSandboxService : Service() {
         override fun probeRawPath(inputPath: String, token: Int): RawSandboxResult {
             val flag = cancellations.getOrPut(token) { AtomicBoolean(false) }
             val src = sharedPath(inputPath) ?: return RawSandboxResult(RawSandboxResult.STATUS_REJECTED, "Path outside sandbox cache: $inputPath")
+            activeTokens.add(token)
             return try {
                 val probe = RawCancellationProbe { flag.get() }
                 if (probe.isCancelled()) return RawSandboxResult(RawSandboxResult.STATUS_CANCELLED)
@@ -186,7 +195,9 @@ internal class RawSandboxService : Service() {
                 Log.w("CXOSandbox", "probeRawPath failed: ${error.message}")
                 RawSandboxResult(RawSandboxResult.STATUS_ERROR, error.message)
             } finally {
+                activeTokens.remove(token)
                 cancellations.remove(token)
+                cancelTimestamps.remove(token)
             }
         }
 
@@ -197,6 +208,7 @@ internal class RawSandboxService : Service() {
         override fun probeDimensionsPath(inputPath: String, token: Int): RawSandboxResult {
             val flag = cancellations.getOrPut(token) { AtomicBoolean(false) }
             val src = sharedPath(inputPath) ?: return RawSandboxResult(RawSandboxResult.STATUS_REJECTED, "Path outside sandbox cache: $inputPath")
+            activeTokens.add(token)
             return try {
                 val probe = RawCancellationProbe { flag.get() }
                 if (probe.isCancelled()) return RawSandboxResult(RawSandboxResult.STATUS_CANCELLED)
@@ -207,7 +219,9 @@ internal class RawSandboxService : Service() {
                 Log.w("CXOSandbox", "probeDimensionsPath failed: ${error.message}")
                 RawSandboxResult(RawSandboxResult.STATUS_ERROR, error.message)
             } finally {
+                activeTokens.remove(token)
                 cancellations.remove(token)
+                cancelTimestamps.remove(token)
             }
         }
 
@@ -226,6 +240,7 @@ internal class RawSandboxService : Service() {
             val src = sharedPath(inputPath) ?: return RawSandboxResult(RawSandboxResult.STATUS_REJECTED, "Path outside sandbox cache: $inputPath")
             val out = sharedPath(outputPath)
                 ?: return RawSandboxResult(RawSandboxResult.STATUS_REJECTED, "Path outside sandbox cache: $outputPath")
+            activeTokens.add(token)
             return withEmbeddedGate {
                 try {
                     val probe = RawCancellationProbe { flag.get() }
@@ -237,7 +252,9 @@ internal class RawSandboxService : Service() {
                     Log.w("CXOSandbox", "decodeEmbeddedJpegPathToFile failed: ${error.message}")
                     RawSandboxResult(RawSandboxResult.STATUS_ERROR, error.message)
                 } finally {
+                    activeTokens.remove(token)
                     cancellations.remove(token)
+                    cancelTimestamps.remove(token)
                 }
             }
         }
@@ -294,6 +311,7 @@ internal class RawSandboxService : Service() {
         val flag = cancellations.getOrPut(token) { AtomicBoolean(false) }
         val work = File(stagingRoot, "p$token").apply { mkdirs() }
         val source = File(work, "source.raw")
+        activeTokens.add(token)
         return try {
             val probe = RawCancellationProbe { flag.get() }
             streamIn(input, source, probe)
@@ -304,17 +322,20 @@ internal class RawSandboxService : Service() {
             Log.w("CXOSandbox", "probe failed: ${error.message}")
             RawSandboxResult(RawSandboxResult.STATUS_ERROR, error.message)
         } finally {
+            activeTokens.remove(token)
             cancellations.remove(token)
+            cancelTimestamps.remove(token)
             work.deleteRecursively()
         }
     }
 
-    /** C-6: embedded-preview extraction runs a native LibRaw pass too, so it
-     * shares the decode permit pool. An interrupt while waiting is returned as
-     * a normal cancelled result, like the decode paths (L17). */
+    /** C-6: embedded-preview extraction runs a native LibRaw pass too, so it is
+     * bounded — by [embeddedPermit], not by the decode pool (see there). An
+     * interrupt while waiting is returned as a normal cancelled result, like
+     * the decode paths (L17). */
     private fun withEmbeddedGate(block: () -> RawSandboxResult): RawSandboxResult {
         try {
-            decodePermits.acquire()
+            embeddedPermit.acquire()
         } catch (interrupted: InterruptedException) {
             Thread.currentThread().interrupt()
             return RawSandboxResult(RawSandboxResult.STATUS_CANCELLED)
@@ -322,7 +343,7 @@ internal class RawSandboxService : Service() {
         try {
             return block()
         } finally {
-            decodePermits.release()
+            embeddedPermit.release()
         }
     }
 

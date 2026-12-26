@@ -19,10 +19,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Binds the isolated `:rawsandbox` decode service and mirrors the in-process
+ * Binds the private `:rawsandbox` decode process and mirrors the in-process
  * NativeRawBridge API. Kept distinct from [NativeRawBridge] so the main process
- * never loads the decoder JNI on the sandbox path: only the isolated process
- * does, which is where a native crash is contained.
+ * never loads the decoder JNI on the sandbox path: only that process does,
+ * which is where a native crash is contained. It is a private process under
+ * the same UID, not an `isolatedProcess` (the decoders open real files in the
+ * shared data directory; see RawSandboxService). One native path deliberately
+ * stays in the main process: the JPEG source decoder (`NativeJpegSource`).
+ * The embedded-JPEG extraction goes through here too (see [decodeEmbeddedJpeg]).
  *
  * Failure policy (per the a-process-isolation design):
  *  - Service not installed / bind timeout / `debug.cxo.sandbox=off` -> the
@@ -270,36 +274,64 @@ internal class RawSandboxClient private constructor(private val appContext: Cont
         } finally { watcher.stop() }
     }
 
+    /**
+     * Largest embedded JPEG of [input], extracted in the sandbox through the
+     * path transport: the source is read in place and only the JPEG crosses
+     * the process boundary, through a shared cache file (a multi-MB array
+     * cannot ride a Binder transaction). A refused path is not retried over
+     * the PFD transport: staging a whole RAW to fetch a few hundred KB of
+     * thumbnail is the cost this route exists to avoid, so it surfaces as
+     * [SandboxUnavailable] and the caller extracts in-process. `debug.cxo.sandbox=pfd`
+     * selects that stream-copy transport explicitly, for A/B only. A service
+     * crash is retried once and then reported as an IOException, never
+     * downgraded to an in-process call (the same policy as [decode]).
+     */
     fun decodeEmbeddedJpeg(input: File, cancelled: () -> Boolean): ByteArray {
         if (!connect()) throw unavailable()
-        val token = tokenSeq.getAndIncrement()
-        val watcher = CancellationWatcher(token, cancelled)
-        watcher.start()
-        // L16: the JPEG is transferred through a shared cache file instead of
-        // a Binder ByteArray (the transaction limit is ~1 MB; an embedded
-        // preview can be several MB). The temp lives under the app cache so
-        // the sandbox's sharedPath() accepts it.
-        val out = File(appContext.cacheDir, "raw-sandbox-embedded-${token}.jpg")
-        try {
-            var result = if (pathTransportEnabled) {
-                currentBinder().decodeEmbeddedJpegPathToFile(input.absolutePath, out.absolutePath, token)
-            } else null
-            if (pathTransportEnabled && result?.status == RawSandboxResult.STATUS_REJECTED) {
-                Log.w("CXOSandbox", "decodeEmbeddedJpegPathToFile rejected: ${result.metadata}; using PFD")
-                result = null
-            }
-            if (result == null) {
-                result = ParcelFileDescriptor.open(input, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                    currentBinder().decodeEmbeddedJpegToFile(pfd, out.absolutePath, token)
+        var lastCrash: Throwable? = null
+        for (attempt in 0..1) {
+            val token = tokenSeq.getAndIncrement()
+            val watcher = CancellationWatcher(token, cancelled)
+            watcher.start()
+            // The temp lives under the app cache so the sandbox's sharedPath() accepts it.
+            val out = File(appContext.cacheDir, "raw-sandbox-embedded-$token.jpg")
+            try {
+                val result = if (pathTransportEnabled) {
+                    val path = currentBinder().decodeEmbeddedJpegPathToFile(input.absolutePath, out.absolutePath, token)
+                    if (path.status == RawSandboxResult.STATUS_REJECTED) {
+                        Log.w("CXOSandbox", "decodeEmbeddedJpegPathToFile rejected: ${path.metadata}")
+                        throw unavailable("embedded path refused")
+                    }
+                    path
+                } else {
+                    ParcelFileDescriptor.open(input, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                        currentBinder().decodeEmbeddedJpegToFile(pfd, out.absolutePath, token)
+                    }
                 }
+                afterWatch(watcher)
+                unwrap(result, cancelled)
+                if (result.status == RawSandboxResult.STATUS_OK && out.isFile) return out.readBytes()
+                throw IOException("RAW sandbox returned no embedded JPEG")
+            } catch (crash: DeadObjectException) {
+                lastCrash = crash
+                Log.w("CXOSandbox", "service died mid-extract (attempt ${attempt + 1})")
+                disconnect(); connect(1000)
+                if (attempt == 1) throw IOException("RAW sandbox crashed twice", crash)
+            } catch (remote: RemoteException) {
+                lastCrash = remote
+                disconnect(); connect(1000)
+                if (attempt == 1) throw IOException("RAW sandbox transport failed", remote)
+            } catch (security: SecurityException) {
+                // A path this process cannot even hand over: not worth the copy
+                // transport either, the caller's own decoder opens it directly.
+                Log.w("CXOSandbox", "embedded path transport refused: ${security.message}")
+                throw unavailable("embedded path refused")
+            } finally {
+                out.delete()
+                watcher.stop()
             }
-            unwrap(result, cancelled)
-            if (result.status == RawSandboxResult.STATUS_OK && out.isFile) return out.readBytes()
-            throw IOException("RAW sandbox returned no embedded JPEG")
-        } finally {
-            out.delete()
-            watcher.stop()
         }
+        throw IOException("RAW sandbox embedded extraction failed", lastCrash)
     }
 
     /** Test hook: crash the sandbox process and confirm the main app survives. */
@@ -428,8 +460,8 @@ internal class RawSandboxClient private constructor(private val appContext: Cont
      * service crash (those become IOException). [reason] distinguishes a bind
      * timeout from a disabled service for diagnostics; the fallback policy is
      * deliberately the same for every reason. */
-    private fun unavailable(): SandboxUnavailable =
-        SandboxUnavailable("RAW sandbox unavailable (${lastUnavailableReason})")
+    private fun unavailable(detail: String = lastUnavailableReason): SandboxUnavailable =
+        SandboxUnavailable("RAW sandbox unavailable ($detail)")
 
     class SandboxUnavailable(message: String) : IOException(message)
 

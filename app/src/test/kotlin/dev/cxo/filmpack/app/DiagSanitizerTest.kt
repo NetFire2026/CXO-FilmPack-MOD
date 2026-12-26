@@ -1,6 +1,8 @@
 package dev.cxo.filmpack.app
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** JVM tests for the diagnostic location redaction applied to logcat and
@@ -78,5 +80,22 @@ class DiagSanitizerTest {
         val ioMessage = "openInputStream content://media/external/images/media/42 failed"
         val sanitized = "openInputStream content://[uri] failed"
         assertEquals(sanitized, DiagSanitizer.sanitize(ioMessage))
+    }
+
+    @Test
+    fun throwableTextKeepsCategoryAndFramesButRedactsLocations() {
+        // The logcat sink used to hand the Throwable object to Log.w, which
+        // prints its message and the whole "Caused by" chain unredacted.
+        val cause = java.io.IOException("decode content://media/external/photo/4751.NEF failed")
+        val failure = IllegalStateException(
+            "open /data/user/0/dev.cxo.filmpack.dbg/cache/raw-sandbox/source.raw failed", cause)
+        val text = DiagSanitizer.sanitizeThrowable(failure)
+        assertTrue(text, text.startsWith(
+            "java.lang.IllegalStateException: open [path.raw] failed"))
+        assertTrue(text, text.contains("Caused by: java.io.IOException: decode content://[uri.nef] failed"))
+        assertTrue(text, text.contains("at dev.cxo.filmpack.app.DiagSanitizerTest"))
+        assertFalse(text, text.contains("4751.NEF"))
+        assertFalse(text, text.contains("/data/user/0"))
+        assertFalse(text, text.contains("raw-sandbox"))
     }
 }

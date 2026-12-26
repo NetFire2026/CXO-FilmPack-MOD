@@ -105,6 +105,19 @@ internal fun batchRowsFor(width: Int, workers: Int): Int =
  * fan-out, so the regression risk there is a few extra Futures. */
 private fun defaultChunkFactor(): Int = DebugFlags.integer("debug.cxo.chunks", 2, 1..4)
 
+/** Opens one fallback tier of the RAW chain. Only a failure that means "this
+ *  tier cannot read the file" yields null, and the chain drops to the next
+ *  tier. Cancellation and memory exhaustion are not that, and propagate, exactly
+ *  as in the explicit catch blocks around every tier; runCatching swallowed
+ *  both and let a cancelled or exhausted open fall through to the embedded JPEG. */
+private inline fun <T> tierOrNull(block: () -> T): T? = try {
+    block()
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (exhausted: OutOfMemoryError) {
+    throw exhausted
+}
+
 /** Frozen colour core, with managed Android import and cancellable tiled processing.
  * Call decoding/render/export from a worker thread. This product path supports
  * a prepared full-resolution grain layer before output ICC conversion.
@@ -251,7 +264,7 @@ class PhotoProcessor(context: Context,
             // M9: a Tier-1 failure (a tile the bridge cannot read, an
             // over-budget frame) must fall through to Tier 2 instead of
             // escaping the fallback chain.
-            val srgb = runCatching { rawStore.openIfRaw(uri, cancelled) }.getOrNull()
+            val srgb = tierOrNull { rawStore.openIfRaw(uri, cancelled) }
             val tier1 = srgb?.use { photo ->
                 try {
                     // A lossy DNG can reach this tier too (LibRaw refuses it, the
@@ -524,7 +537,7 @@ class PhotoProcessor(context: Context,
             // per-photo metadata only fixes the resolution level, the source
             // geometry and the orientation. A fallback photo therefore takes
             // the same generic grain from its own pixels.
-            val srgb = runCatching { rawStore.openIfRaw(uri, cancelled) }.getOrNull()
+            val srgb = tierOrNull { rawStore.openIfRaw(uri, cancelled) }
             val tier1 = srgb?.use { photo ->
                 try {
                     lastPixelSource = PixelSource.fromRawMetadata(photo.metadata, genericBridge = true)
@@ -924,11 +937,15 @@ class PhotoProcessor(context: Context,
             // A level-grid grain layer cannot follow a decimated tile: its phase
             // is the level's, not the sensor's. Only the native layer is passed.
             val native = grain?.takeIf { it.invocationScale == 0 }
-            // Match whichever source the preview itself developed from: the
-            // 1280 grid for grain-free previews, the full frame for grained
-            // ones. Choosing the other one would shift the development and
-            // make the pipeline recompute the sample on every zoom.
-            val statistics = if (native == null) preview16.open(uri) else null
+            // Scene statistics come from the 1280 grid whenever it exists: the
+            // population every preview of this photo samples, grain-free and
+            // grained alike (a grained preview reads the full frame for its
+            // grain phase but still takes its statistics from the grid, see
+            // render()). A native-grain tile used to sample the full frame here,
+            // which put its exposure slightly beside the preview it zooms into.
+            // Picking any other population also makes the pipeline recompute
+            // the sample on every zoom.
+            val statistics = preview16.open(uri)
             try {
                 val sensor = rawPipeline.renderWindow(raw, statistics, film, intensity, post.development,
                     columns = grid.columns, rows = grid.rows,
@@ -962,7 +979,7 @@ class PhotoProcessor(context: Context,
         // are the generic sRGB bridge. Zoom must stay on that same source — on
         // some OEM ROMs the platform happily decodes a DNG as its embedded JPEG,
         // which would put the tile on a different (brighter) colour chain.
-        val bridge = runCatching { rawStore.openIfRaw(uri, cancelled) }.getOrNull()
+        val bridge = tierOrNull { rawStore.openIfRaw(uri, cancelled) }
         if (bridge != null) return bridge.use { srgb ->
             renderDngDetail(srgb, film, intensity, grain, post, window, cancelled,
                 rowTransform = developedRgbTransform(film, intensity, post.development), domain = "srgb")
@@ -1034,29 +1051,38 @@ class PhotoProcessor(context: Context,
                     // the film/entry sampling0 lane must use the same origin or
                     // the tile drifts from a 1:1 render when leftmost % 4 != 0.
                     apply(input, floats, width, leftmost)
-                    if (spanRow != null) {
-                        // Sparse row at true source offsets: grain is a pointwise
-                        // function of the pixel coordinate, so the filler between
-                        // real samples is never read as a value.
-                        java.util.Arrays.fill(spanRow, 0.5f)
+                    // Grain runs in source phase on a sparse row at the tile's
+                    // global columns, so the film/entry sampling0 lane shares the
+                    // same origin (apply above) and the tile does not drift from
+                    // a 1:1 render when leftmost % 4 != 0. finishRgbOutput owns
+                    // everything around the grain, so the tile follows the preview
+                    // at every intensity. At zero the base stays untouched sRGB
+                    // and the preview adds only the delta of entry -> grain in the
+                    // working space -> output CMM; grain used to be added straight
+                    // to the sRGB values here, skipping both colour stages, which
+                    // left the zoomed tile beside its preview.
+                    finishRgbOutput(floats, width, leftmost, intensity, spanRow != null) { values ->
+                        // hasGrain only steers the intensity-0 branch; at other
+                        // intensities the callback runs regardless, so a tile
+                        // without a layer leaves the values alone here.
+                        val sparse = spanRow ?: return@finishRgbOutput
+                        // Filler between real samples is never read back as a value:
+                        // grain is a pointwise function of the pixel coordinate.
+                        java.util.Arrays.fill(sparse, 0.5f)
                         for (dx in 0 until width) {
                             val to = relative[dx]
-                            spanRow[to] = floats[dx * 3]
-                            spanRow[to + 1] = floats[dx * 3 + 1]
-                            spanRow[to + 2] = floats[dx * 3 + 2]
+                            sparse[to] = values[dx * 3]
+                            sparse[to + 1] = values[dx * 3 + 1]
+                            sparse[to + 2] = values[dx * 3 + 2]
                         }
-                        requireNotNull(native).renderSourceLayout(spanRow, spanRow, span, leftmost, grid.rows[dy])
+                        requireNotNull(native).renderSourceLayout(sparse, sparse, span, leftmost, grid.rows[dy])
                         for (dx in 0 until width) {
                             val from = relative[dx]
-                            floats[dx * 3] = spanRow[from]
-                            floats[dx * 3 + 1] = spanRow[from + 1]
-                            floats[dx * 3 + 2] = spanRow[from + 2]
+                            values[dx * 3] = sparse[from]
+                            values[dx * 3 + 1] = sparse[from + 1]
+                            values[dx * 3 + 2] = sparse[from + 2]
                         }
                     }
-                    // Grain already ran in source phase, so finishRgbOutput only
-                    // still owes the output CMM (and deliberately adds nothing at
-                    // intensity 0, exactly like the preview).
-                    finishRgbOutput(floats, width, leftmost, intensity, false) { }
                     for (dx in 0 until width) {
                         val i = dx * 3
                         fun channel(value: Float): Int {
@@ -1193,28 +1219,55 @@ class PhotoProcessor(context: Context,
                 b.sampled[to + 1] = b.source[from + 1]
                 b.sampled[to + 2] = b.source[from + 2]
             }
-            transform(b.sampled, b.floats, width, 0)
-            // Sparse row at true sensor offsets: grain is a pointwise
-            // function of the pixel's own coordinate, so gaps are harmless
+            // The row transform gets the tile's global column origin: the
+            // bridge-sRGB route (developedRgbTransform) keeps the entry's
+            // sampling0 lanes on it, so x=0 drifted the tile from a 1:1 render
+            // whenever leftmost % 4 != 0. The ProRAW transform ignores x.
+            transform(b.sampled, b.floats, width, leftmost)
+            // Grain runs on a sparse row at true sensor offsets: it is a pointwise
+            // function of the pixel's own coordinate, so the gaps are harmless
             // filler while the tile keeps the sensor's native phase.
-            val row = if (b.span != null) {
-                java.util.Arrays.fill(b.span, 0.5f)
+            fun addGrain(values: FloatArray) {
+                // finishRgbOutput calls its callback at every intensity, with or
+                // without a layer (hasGrain only steers the intensity-0 branch);
+                // nothing to add when the tile has none.
+                val sparse = b.span ?: return
+                java.util.Arrays.fill(sparse, 0.5f)
                 for (dx in 0 until width) {
                     val to = relative[dx]
-                    b.span[to] = b.floats[dx * 3]
-                    b.span[to + 1] = b.floats[dx * 3 + 1]
-                    b.span[to + 2] = b.floats[dx * 3 + 2]
+                    sparse[to] = values[dx * 3]
+                    sparse[to + 1] = values[dx * 3 + 1]
+                    sparse[to + 2] = values[dx * 3 + 2]
                 }
-                requireNotNull(native).renderSourceLayout(b.span, b.span, span, leftmost, sensorY)
+                requireNotNull(native).renderSourceLayout(sparse, sparse, span, leftmost, sensorY)
                 for (dx in 0 until width) {
                     val from = relative[dx]
-                    b.cmm[dx * 3] = b.span[from]
-                    b.cmm[dx * 3 + 1] = b.span[from + 1]
-                    b.cmm[dx * 3 + 2] = b.span[from + 2]
+                    values[dx * 3] = sparse[from]
+                    values[dx * 3 + 1] = sparse[from + 1]
+                    values[dx * 3 + 2] = sparse[from + 2]
                 }
-                b.cmm
-            } else b.floats
-            outputCmm.render(row, row)
+            }
+            val row: FloatArray
+            if (rowTransform == null) {
+                // ProRAW / Indigo: grain in the working space, then the output
+                // CMM, in the order of the tile's own preview
+                // (renderProfiledDngPreview).
+                row = if (b.span != null) {
+                    b.floats.copyInto(b.cmm)
+                    addGrain(b.cmm)
+                    b.cmm
+                } else b.floats
+                outputCmm.render(row, row)
+            } else {
+                // Bridge sRGB: the preview is the sRGB render() path, so the tile
+                // ends through the same finishRgbOutput. At intensity 0 that is the
+                // delta method (entry -> grain in the working space -> output CMM,
+                // add the sRGB delta); grain used to be added straight to the sRGB
+                // values and pushed through the CMM, which left the zoomed tile
+                // beside its preview exactly as in renderSrgbDetail.
+                finishRgbOutput(b.floats, width, leftmost, intensity, native != null, ::addGrain)
+                row = b.floats
+            }
             for (dx in 0 until width) {
                 val i = dx * 3
                 out[outOffset + dx] = Color.rgb((row[i].coerceIn(0f, 1f) * 255f).roundToInt(),
@@ -1505,7 +1558,7 @@ class PhotoProcessor(context: Context,
                     fireReady()
                     return exportRgb16Rows(source.width, source.height, source.orientation,
                         source::readRows, dngTransform(source, film, intensity, cancelled, post.development), "Apple-ProRAW", film, outputUri,
-                        progress, cancelled, grain, start, post, settings, attributes)
+                        progress, cancelled, intensity, grain, start, post, settings, attributes)
                 }
                 rawStore.openCameraIfRaw(sourceUri, cancelled)?.use { source ->
                     rawPipeline.requireSupported(source, if (intensity == 0) null else film)
@@ -1520,12 +1573,12 @@ class PhotoProcessor(context: Context,
                 // M9: a Tier-1 failure must fall through to Tier 2, not escape
                 // the fallback chain. An EXIF copy-back failure (H2) is not a
                 // decode problem and must never be retried on another tier.
-                val srgb = runCatching { rawStore.openIfRaw(sourceUri, cancelled) }.getOrNull()
+                val srgb = tierOrNull { rawStore.openIfRaw(sourceUri, cancelled) }
                 val tier1 = srgb?.use { source ->
                     try {
                         exportRgb16Rows(source.width, source.height, source.orientation,
                             source::readRows, developedRgbTransform(film, intensity, post.development),
-                            "RAW-srgb", film, outputUri, progress, cancelled, grain, start, post, settings, attributes)
+                            "RAW-srgb", film, outputUri, progress, cancelled, intensity, grain, start, post, settings, attributes)
                     } catch (failure: Throwable) {
                         if (failure is CancellationException || cancelled() || failure is ExportExif.MetadataCopyBackException) throw failure
                         DiagTrace.log("CXOPerf", "RAW_EXPORT_TIER1_FAILED uri=$sourceUri ${failure.message}")
@@ -1714,7 +1767,7 @@ class PhotoProcessor(context: Context,
                     output[i] = Q15_TO_FLOAT[minOf(code, 32767)]
                 }
                 RawStageProbe.convert.add(System.nanoTime() - convertStart)
-            }, "RAW-camera", film, outputUri, progress, cancelled, grain, start, post, settings, attributes)
+            }, "RAW-camera", film, outputUri, progress, cancelled, intensity, grain, start, post, settings, attributes)
     }
 
     /** Tier 2 RAW export: stage the embedded JPEG into a cache file tagged with
@@ -1894,7 +1947,7 @@ class PhotoProcessor(context: Context,
                                readRows: (Int, Int, ShortArray) -> Unit,
                                apply: (ShortArray, FloatArray, Int, Int) -> Unit, route: String,
                                film: FilmChoice, outputUri: Uri, progress: (Int) -> Unit,
-                               cancelled: () -> Boolean, grain: PhotoGrainLayer?, start: Long,
+                               cancelled: () -> Boolean, intensity: Int, grain: PhotoGrainLayer?, start: Long,
                                post: PostEditingSettings, settings: ExportSettings,
                                attributes: Map<String, String>): ExportResult {
         grain?.requireSource(width, height, orientation)
@@ -1923,17 +1976,37 @@ class PhotoProcessor(context: Context,
         var floats = FloatArray(input.size)
         val pixels = IntArray(width * batchRows)
         var batchTop = -1
+        // The sRGB bridge route is the JPEG pipeline's colour stage: its preview
+        // goes through finishRgbOutput, where intensity 0 adds grain as an sRGB
+        // delta (entry -> grain in the working space -> output CMM). The export
+        // of that route ends the same way; the camera-linear routes keep grain in
+        // the working space ahead of the output CMM, as their previews do.
+        val bridgeRoute = route == "RAW-srgb"
+        val grainLayer = grain
         ParallelFilmTransform(apply = apply, cancelled = cancelled, after = { tile, w, x, y ->
             val afterStart = System.nanoTime()
-            // Grain stays in source coordinates, before the output ICC stage.
-            if (grain != null) {
+            // finishRgbOutput invokes its callback at every intensity, with or
+            // without a layer (hasGrain only steers the intensity-0 branch), so
+            // a no-layer call must be a no-op here.
+            var grainSpent = 0L
+            fun addGrain(values: FloatArray) {
+                val layer = grainLayer ?: return
                 val grainStart = System.nanoTime()
-                grain!!.renderSourceLayout(tile, tile, w, x, y)
-                grainNanos.add(System.nanoTime() - grainStart)
+                layer.renderSourceLayout(values, values, w, x, y)
+                grainSpent = System.nanoTime() - grainStart
+                grainNanos.add(grainSpent)
             }
-            val cmmStart = System.nanoTime()
-            outputCmm.render(tile, tile)
-            cmmNanos.add(System.nanoTime() - cmmStart)
+            if (bridgeRoute) {
+                finishRgbOutput(tile, w, x, intensity, grainLayer != null, ::addGrain)
+                // cmmNanos then covers the entry pass and the output CMM around the grain.
+                cmmNanos.add(System.nanoTime() - afterStart - grainSpent)
+            } else {
+                // Grain stays in source coordinates, before the output ICC stage.
+                if (grainLayer != null) addGrain(tile)
+                val cmmStart = System.nanoTime()
+                outputCmm.render(tile, tile)
+                cmmNanos.add(System.nanoTime() - cmmStart)
+            }
             afterNanos.add(System.nanoTime() - afterStart)
         }, workers = exportWorkers, chunksPerWorker = chunkFactor).use { parallel ->
             writeExport(outputUri, settings, attributes, orientation, cancelled) { stream ->
@@ -2057,9 +2130,15 @@ class PhotoProcessor(context: Context,
     internal fun deleteOutput(uri: Uri) = deleteOutputUri(context, uri)
 
     /** Call on the processing worker after queued work has observed cancellation. */
+    @Synchronized
     override fun close() {
         if (heifStoreDelegate.isInitialized()) heifStore.close()
         if (rawStoreDelegate.isInitialized()) rawStore.close()
         if (preview16Delegate.isInitialized()) preview16.close()
+        // The last film's LUT (up to ~1 MB) and its transform are plain managed
+        // objects; drop them now rather than when the processor itself is
+        // collected, in case the caller keeps the closed instance around.
+        // nativeEntry holds only a direct ByteBuffer and needs no release.
+        cachedId = null; cachedLut = null; cachedIntensity = -1; cachedTransform = null
     }
 }

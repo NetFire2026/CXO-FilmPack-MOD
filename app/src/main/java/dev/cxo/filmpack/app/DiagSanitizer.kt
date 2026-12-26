@@ -1,5 +1,8 @@
 package dev.cxo.filmpack.app
 
+import java.io.PrintWriter
+import java.io.StringWriter
+
 /**
  * Redacts user-identifying locations from diagnostic messages before they
  * reach logcat or `diag.log`. The file log is readable over adb without root
@@ -37,5 +40,15 @@ internal object DiagSanitizer {
         result = windowsPath.replace(result) { "[path${extension(it.value)}]" }
         result = posixPath.replace(result) { "[path${extension(it.value)}]" }
         return result
+    }
+
+    /** A throwable as logcat prints it for the three-argument `Log.w`: class,
+     *  message, the "Caused by" chain and the frames, with every location
+     *  redacted exactly like the message. Frames carry no paths, but the
+     *  exception messages (and the causes) often do. */
+    fun sanitizeThrowable(throwable: Throwable): String {
+        val text = StringWriter()
+        PrintWriter(text).use { throwable.printStackTrace(it) }
+        return sanitize(text.toString().trimEnd('\n'))
     }
 }

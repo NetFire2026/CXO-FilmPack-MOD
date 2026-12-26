@@ -51,6 +51,10 @@ fun main(args: Array<String>) {
     rejects { RawRenderingParameters.fromProvider(0f, Float.POSITIVE_INFINITY, identity, identity, identity) }
     rejects { RawRenderingParameters.fromProvider(0f, 0f, FloatArray(8), identity, identity) }
     rejects { RawRenderingParameters.fromProvider(0f, 0f, identity, identity.copyOf().also { it[0] = Float.NaN }, identity) }
+    // A rendering EV past the representable shoulder range is a corrupt profile,
+    // not an exposure to saturate (the builder used to accept any finite value).
+    rejects { RawRenderingParameters.fromProvider(1e3f, 0f, identity, identity, identity) }
+    rejects { RawRenderingParameters.fromProvider(0f, -1e3f, identity, identity, identity) }
     val default = RawRenderingParameters.fromProvider(.6f, .3f, identity, identity, identity)
     val alternate = RawRenderingParameters.fromProvider(.6f, .3f, identity, identity, identity, true)
     check(!default.preMatrix().contentEquals(alternate.preMatrix()))

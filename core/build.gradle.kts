@@ -5,20 +5,19 @@ plugins { id("org.jetbrains.kotlin.jvm") }
 kotlin { compilerOptions { jvmTarget.set(JvmTarget.JVM_17) } }
 tasks.withType<JavaExec>().configureEach { workingDir(rootProject.projectDir) }
 
-// Local verification fixtures are machine-specific. Override with
-// -PcxoEvidenceRoot=... or CXO_EVIDENCE_ROOT so CI/other machines can build
-// without editing this script.
-val evidenceRoot = providers.gradleProperty("cxoEvidenceRoot")
+// Local verification fixtures are machine-specific. Point them at the evidence
+// directory with -PcxoEvidenceRoot=... or CXO_EVIDENCE_ROOT. There is no default
+// on purpose: the fallback used to be one developer's home directory, which
+// meant nothing on any other machine and leaked a personal path into the repo.
+val evidenceRoot: String? = providers.gradleProperty("cxoEvidenceRoot")
     .orElse(providers.environmentVariable("CXO_EVIDENCE_ROOT"))
-    .orElse("/Users/chenyixuan/ReverseWork/DxOFilmPack/evidence").get()
+    .orNull
 
 // B-7: the verification tasks below read machine-specific fixtures from
-// evidenceRoot. Its default points at the original author's macOS checkout, so
-// on any other machine `check` used to fail in the middle of the list. Tasks
-// that need that root are skipped with a notice when the directory is absent;
-// machines that do have it run exactly as before. Override the root with
-// -PcxoEvidenceRoot=... or CXO_EVIDENCE_ROOT, or run a task directly to see the
-// missing-file error.
+// evidenceRoot, so on a machine without it `check` used to fail in the middle
+// of the list. Tasks that need that root are skipped with a notice when it is
+// not configured or absent; machines that have it run exactly as before.
+// Run a task directly to see the missing-file error.
 val evidenceRequiredTasks = listOf(
     "verifyEntryExact",
     "verifyStreamingJpeg",
@@ -45,16 +44,17 @@ val evidenceRequiredTasks = listOf(
     "verifyRawStrength",
     "verifyDngColorStage",
 )
-val evidenceRootPresent = file(evidenceRoot).isDirectory
+val evidenceRootPresent = evidenceRoot != null && file(evidenceRoot).isDirectory
+val evidenceRootLabel = evidenceRoot ?: "<unset: -PcxoEvidenceRoot=... or CXO_EVIDENCE_ROOT>"
 if (!evidenceRootPresent) {
     logger.lifecycle(
-        "core verification fixtures not found at '$evidenceRoot'; " +
+        "core verification fixtures not found at '$evidenceRootLabel'; " +
             "skipping ${evidenceRequiredTasks.size} evidence-dependent tasks " +
             "(set -PcxoEvidenceRoot=... or CXO_EVIDENCE_ROOT to enable them)."
     )
 }
 tasks.matching { it.name in evidenceRequiredTasks }.configureEach {
-    onlyIf("evidence root directory exists at $evidenceRoot") { evidenceRootPresent }
+    onlyIf("evidence root directory exists at $evidenceRootLabel") { evidenceRootPresent }
 }
 
 java {

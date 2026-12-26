@@ -17,7 +17,7 @@ An Android photo editor for RAW development, film color, grain and finishing.
 
 Develop camera RAW files or edit JPEG, PNG and HEIC on your Android device. Processing stays on your device; photos do not need to be uploaded.
 
-This is the **MOD** build (`dev.cxo.filmpack.mod`), based on upstream CXO FilmPack v1.1.0. On top of the upstream feature set it adds multi-core parallel rendering and C++/NEON kernels across decode / preview / export, extended format support (general DNG fallback, Project Indigo, JPEG XL ProRAW, monochrome DNG, GPR), an isolated RAW-decode sandbox process, and numerous quality and privacy fixes. See the [Chinese README](README.md) for the full list of MOD changes.
+This is the **MOD** build (`dev.cxo.filmpack.mod`), based on upstream CXO FilmPack v1.1.0. On top of the upstream feature set it adds multi-core parallel rendering and C++/NEON kernels across decode / preview / export, extended format support (general DNG fallback, Project Indigo, JPEG XL ProRAW, monochrome DNG, GPR), a RAW-decode sandbox running in a separate private process, and numerous quality and privacy fixes. See the [Chinese README](README.md) for the full list of MOD changes.
 
 **1.1.0 · A library and batch workflow.** Import multiple photos, keep a separate recipe for each one, copy settings and export a selection. Exposure and color adjustments now run before film rendering, preserving available RAW highlight headroom.
 

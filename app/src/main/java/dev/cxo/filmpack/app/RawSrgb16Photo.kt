@@ -707,15 +707,31 @@ internal class RawPhotoStore(context: Context) : Closeable {
             ?: NativeRawBridge.decodeIndigoDng(inputFile.absolutePath, rgbFile.absolutePath, probe)
     }
 
+    /** Which way the last [decodeEmbedded] ran, for the RAW-embedded log line
+     * and the instrumentation tests (kept by name, see proguard-rules.pro). */
+    @Volatile var lastEmbeddedRoute: String = "in-process"
+        private set
+
     private fun decodeEmbedded(probe: RawCancellationProbe): ByteArray {
-        // Deliberately NOT routed through the sandbox: the service stages the
-        // input PFD with a full-file copy before LibRaw runs, and unpack_thumb
-        // pays that copy for a few hundred KB of embedded JPEG. The library
-        // thumbnail path calls this serially per photo right after an import,
-        // so a 211 MB medium-format file turned the grid's instant first paint
-        // into a seconds-per-photo crawl (regression of 2026-12-18). The
-        // extraction itself is the cheapest native call here (no unpack or
-        // demosaic), well inside the crash risk the sandbox is meant to contain.
+        // Routed through the sandbox like the other decoders: LibRaw's thumbnail
+        // parser reads the same untrusted bytes as its raw parser, and a fault
+        // there should cost a thumbnail, not the app. Only the path transport is
+        // used: the staged file already lives in the shared cache, the sandbox
+        // reads it in place and hands back just the JPEG. (The PFD transport
+        // stages a second full copy, which is what made the library grid crawl
+        // on a 211 MB frame on 2026-12-18; that is no longer on this path.)
+        // `debug.cxo.sandboxEmbedded=off` keeps the extraction in-process for A/B.
+        if (sandbox.enabled && DebugFlags.flag("debug.cxo.sandboxEmbedded", true)) {
+            try {
+                val bytes = sandbox.decodeEmbeddedJpeg(inputFile) { probe.isCancelled() }
+                lastEmbeddedRoute = if (sandbox.pathTransportEnabled) "path" else "pfd"
+                return bytes
+            } catch (unavailable: RawSandboxClient.SandboxUnavailable) {
+                logSandboxFallback(unavailable)
+                // service not usable -> unchanged in-process path
+            }
+        }
+        lastEmbeddedRoute = "in-process"
         return NativeRawBridge.decodeEmbeddedJpeg(inputFile.absolutePath, probe)
     }
 
@@ -758,6 +774,7 @@ internal class RawPhotoStore(context: Context) : Closeable {
     fun openEmbeddedJpeg(uri: Uri, cancelled: () -> Boolean = { false }): Pair<Int, ByteArray>? {
         check(!closed) { "RAW photo store is closed" }
         checkCancelled(cancelled)
+        val started = SystemClock.elapsedRealtime()
         val probe = RawCancellationProbe(cancelled)
         try {
             if (stagedUri != uri.toString() || !inputFile.isFile) {
@@ -765,9 +782,13 @@ internal class RawPhotoStore(context: Context) : Closeable {
                 if (!stageRawSource(uri, probe)) return null
                 stagedUri = uri.toString()
             }
+            val staged = SystemClock.elapsedRealtime()
             val blob = decodeEmbedded(probe)
+            val extracted = SystemClock.elapsedRealtime()
             checkCancelled(cancelled)
             if (blob.size < 5) return null
+            Log.i("CXOPerf", "RAW-embedded bytes=${blob.size} stageMs=${staged - started} " +
+                "extractMs=${extracted - staged} elapsedMs=${extracted - started} sandbox=$lastEmbeddedRoute")
             var flip = 0
             for (i in 0..3) flip = flip or ((blob[i].toInt() and 255) shl (8 * i))
             return flip.coerceIn(0, 8) to blob.copyOfRange(4, blob.size)

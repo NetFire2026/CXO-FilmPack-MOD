@@ -14,14 +14,17 @@ object NativePostCurves {
     private const val Q15_MAX = 32767f
     private const val SAMPLE_COUNT = 32768
 
-    /** 2^(.84 - EV). Past |EV| ≈ 128 the power leaves the float range, and at
-     *  zero or infinity the shoulder below divides zero by zero; held to the
-     *  nearest finite value it stays finite at every sample. */
+    /** 2^(.84 - EV). Past |EV| ≈ 128 the power leaves the float range: an EV far
+     *  below .84 overflows it, an EV far above .84 underflows to zero. Held to
+     *  the nearest finite value it stays finite at every sample. The saturated
+     *  branches follow the sign of .84 - EV; they used to be swapped, so a large
+     *  negative EV came back as Float.MIN_VALUE and a large positive one as
+     *  MAX_VALUE, which turned both extremes into the same flat curve. */
     private fun shoulderGain(renderingEv: Float): Float =
         2.0.pow((.84f - renderingEv).toDouble()).toFloat().let { gain ->
             when {
-                gain.isFinite() -> gain
-                renderingEv > .84f -> Float.MAX_VALUE
+                gain.isFinite() && gain > 0f -> gain
+                renderingEv < .84f -> Float.MAX_VALUE
                 else -> Float.MIN_VALUE
             }
         }

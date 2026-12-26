@@ -82,7 +82,7 @@ CXO Film Pack：https://github.com/Macchen666816/CXO-FilmPack
 
 ## 五、稳定性与安全
 
-- **解码进程隔离沙箱**：RAW 解码挪入独立 `:rawsandbox` 进程，native 崩溃（SIGSEGV）不再杀主应用，自动重绑重试（真机 4/4：崩溃存活、输出 MD5 与进程内一致、取消经 binder 传播）；
+- **解码进程隔离沙箱**：RAW 解码挪入独立 `:rawsandbox` 进程（同 UID 私有进程，非 `isolatedProcess`；内嵌 JPEG 提取同样经沙箱——路径传输，不二次拷贝源文件，沙箱不可用时回退主进程；JPEG 源解码仍在主进程），native 崩溃（SIGSEGV）不再杀主应用，自动重绑重试（真机 4/4：崩溃存活、输出 MD5 与进程内一致、取消经 binder 传播）；
 - ProRAW 拒绝路径二次释放崩溃、缩略图黑屏、R8 混淆致 JNI 回调失效等十余个崩溃点修复；
 - 隐私：diag.log **URI/GPS 脱敏**，Release 默认不落盘；GPS 日志改 present/absent；
 - FlashRaw 预编译库**源码化**（可审计，59 项符号基线校验）；stable 开启 R8 minify+shrink（330→308MB）；CI + libFuzzer harness（色彩内核/重采样/胶片内核/JPEG 源）。

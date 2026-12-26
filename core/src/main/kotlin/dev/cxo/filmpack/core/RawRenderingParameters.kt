@@ -17,6 +17,11 @@ class RawRenderingParameters private constructor(
     fun postMatrix(): FloatArray = post.copyOf()
 
     companion object {
+        /** Widest rendering EV the postcurve builders accept (see
+         *  [NativePostCurves.buildForwardPostCurve]); well inside the ±128
+         *  where 2^(.84-EV) stops being representable. */
+        private const val MAX_RENDERING_EV = 64f
+
         fun fromProvider(
             sensorExposureBiasEv: Float,
             providerExposureEv: Float,
@@ -30,7 +35,12 @@ class RawRenderingParameters private constructor(
             val m1 = checked(targetM1)
             val m2 = checked(targetM2)
             val renderingEv = sensorExposureBiasEv - providerExposureEv
-            require(renderingEv.isFinite())
+            // Real camera/provider pairs sit within a few EV. The shoulder gain
+            // 2^(.84-EV) only exists up to |EV| ≈ 128, so anything past the bound
+            // is a corrupt profile rather than an exposure worth saturating.
+            require(renderingEv.isFinite() && abs(renderingEv) <= MAX_RENDERING_EV) {
+                "RAW rendering EV out of range"
+            }
             val pre = multiply(m1, inverse(multiply(feature5Matrix(feature5Enabled), fidelity)))
             require(pre.all(Float::isFinite)) { "RAW pre matrix overflow" }
             return RawRenderingParameters(renderingEv, pre, m2)

@@ -26,3 +26,4 @@ local.properties
 # 需要长期保存请另行备份，不要指望 Git。
 /releases/
 evidence/
+app/src/main/cpp/vendor/flashraw/*/libraw.a

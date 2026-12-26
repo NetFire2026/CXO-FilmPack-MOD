@@ -88,6 +88,22 @@ fun main(args: Array<String>) {
     check(zeroInverse.size == 32769)
     shorts(NativePostCurves.makeIncreasing(shortArrayOf(-32768, -3, -10, 0, -1, 32767, 32766)),
         shortArrayOf(-32768, -3, -3, 0, 0, 32767, 32767), "signed prefix maximum")
+    // Shoulder gain saturation follows the sign of .84 - EV: a far negative EV
+    // overflows to Float.MAX_VALUE, a far positive one underflows to
+    // Float.MIN_VALUE. The two branches used to be swapped, which made both
+    // extremes collapse into the same flat curve.
+    val unit = FloatArray(NativeCurves.SAMPLE_COUNT + 1) { it / NativeCurves.SAMPLE_COUNT.toFloat() }
+    val identity3 = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+    for (ev in listOf(-300f, 300f)) {
+        val forward = NativePostCurves.buildForwardPostCurve(unit, ev)
+        val channels = NativePostCurves.buildChannelForwardPostCurves(arrayOf(unit, unit, unit), ev, identity3, identity3)
+        check(forward.all(Float::isFinite) && channels.all { it.all(Float::isFinite) }) { "EV $ev is not finite" }
+    }
+    val saturateHigh = NativePostCurves.buildForwardPostCurve(unit, -300f)
+    val saturateLow = NativePostCurves.buildForwardPostCurve(unit, 300f)
+    check(saturateHigh.contentEquals(NativePostCurves.buildForwardPostCurve(unit, -200f)))
+    check(saturateLow.contentEquals(NativePostCurves.buildForwardPostCurve(unit, 200f)))
+    check(!saturateHigh.contentEquals(saturateLow))
     println("{\"actual_curves\":$actualCount,\"synthetic_curves\":$syntheticCount," +
         "\"inverse_inputs_accepted\":$inverseAccepted,\"inverse_inputs_rejected\":$inverseRejected," +
         "\"selector_inputs\":$selectorCount,\"float_raw_bits_compared\":$floatBitsCompared," +
