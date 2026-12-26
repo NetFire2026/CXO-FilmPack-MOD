@@ -61,7 +61,7 @@ echo "== building fuzz harnesses (flags: $FLAGS) =="
 if echo 'int main(){}' | "$CLANG" -x c - -ljpeg -o "$OUT/.jpeg_probe" 2>/dev/null; then
     rm -f "$OUT/.jpeg_probe"
     # shellcheck disable=SC2086
-    "$CLANG" $FLAGS "$HERE/harness_jpeg.cpp" -o "$OUT/fuzz_jpeg"
+    "$CLANG" $FLAGS "$HERE/harness_jpeg.cpp" -ljpeg -o "$OUT/fuzz_jpeg"
 else
     echo "!! system libjpeg headers missing; skipping fuzz_jpeg"
 fi
