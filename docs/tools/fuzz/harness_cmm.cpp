@@ -23,13 +23,13 @@ constexpr size_t kMinSize = 16;
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     if (size < kMinSize) return 0;
 
-    // Grid resolution per axis: 1..64, kept small so the derived table length
-    // stays bounded. The production caller always supplies grid >= 2 and a
-    // table of grid[0]*grid[1]*grid[2]*3 entries; the harness derives both
-    // from the input so a mismatch between caller and kernel shows up here.
-    uint32_t g0 = (data[0] % 64) + 1;
-    uint32_t g1 = (data[1] % 64) + 1;
-    uint32_t g2 = (data[2] % 64) + 1;
+    // Grid resolution per axis: 2..64 (the production caller — NativeOutputCmm
+    // and cmm.cpp's create — rejects grids outside 2..255), kept small so the
+    // derived table length stays bounded. The table always has exactly
+    // grid[0]*grid[1]*grid[2]*3 entries, as create requires.
+    uint32_t g0 = (data[0] % 63) + 2;
+    uint32_t g1 = (data[1] % 63) + 2;
+    uint32_t g2 = (data[2] % 63) + 2;
     const size_t tableFloats = static_cast<size_t>(g0) * g1 * g2 * 3;
     std::vector<uint16_t> table(tableFloats, 0);
     // Fill the table from the remaining bytes (cyclically), then poison the

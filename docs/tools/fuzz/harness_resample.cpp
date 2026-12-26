@@ -11,8 +11,21 @@
 #include "../../../app/src/main/cpp/resample.cpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <vector>
+
+namespace {
+
+// SrgbLinear.kt encodeDirect: linear value in 2^24 units -> rounded sRGB8.
+int32_t srgbEncodeDirect(int32_t linearValue) {
+    const double l = static_cast<double>(linearValue) / 16777216.0;
+    const double s = l <= 0.0031308 ? l * 12.92 : 1.055 * std::pow(l, 1.0 / 2.4) - 0.055;
+    const int v = static_cast<int>(std::floor(s * 255.0 + 0.5));
+    return v < 0 ? 0 : (v > 255 ? 255 : v);
+}
+
+} // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     if (size < 12) return 0;
@@ -64,18 +77,29 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         state.wl[static_cast<size_t>(x)] = lastWeight;
     }
 
-    // Production table ranges: sRGB linear codes are 0..2^24-1; the binary
-    // search thresholds are arbitrary int32 in production too.
+    // Production tables (SrgbLinear.kt): linear[c] is sRGB8 c in 2^24 linear
+    // units and thresholds[k-1] is the smallest linear value whose rounded
+    // 8-bit encoding is >= k. They are constants in production — the caller
+    // builds them once and createState() builds the encoder from them — and
+    // the encoder relies on the table being strictly increasing.
     state.linear.resize(256);
-    state.thresholds.resize(255);
     for (int i = 0; i < 256; ++i) {
-        state.linear[static_cast<size_t>(i)] =
-            static_cast<int32_t>(pick(static_cast<size_t>(16 + i * 4), 1u << 24));
+        const double c = i / 255.0;
+        const double lin = c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
+        state.linear[static_cast<size_t>(i)] = static_cast<int32_t>(std::floor(lin * 16777216.0 + 0.5));
     }
-    for (int i = 0; i < 255; ++i) {
-        state.thresholds[static_cast<size_t>(i)] = static_cast<int32_t>(
-            pick(static_cast<size_t>(1040 + i * 4), 0x7fffffffu));
+    state.thresholds.resize(255);
+    for (int k = 1; k <= 255; ++k) {
+        int32_t low = 0;
+        int32_t high = 16777216;
+        while (low < high) {
+            const int32_t mid = low + ((high - low) >> 1);
+            if (srgbEncodeDirect(mid) >= k) high = mid;
+            else low = mid + 1;
+        }
+        state.thresholds[static_cast<size_t>(k - 1)] = low;
     }
+    state.encoder.build(state.thresholds.data());
     state.vr.assign(static_cast<size_t>(width), 0);
     state.vg.assign(static_cast<size_t>(width), 0);
     state.vb.assign(static_cast<size_t>(width), 0);
