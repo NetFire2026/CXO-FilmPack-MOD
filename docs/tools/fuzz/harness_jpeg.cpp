@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <stdio.h>
+#include <setjmp.h>
 extern "C" {
 #include <jpeglib.h>
 #include <jerror.h>
