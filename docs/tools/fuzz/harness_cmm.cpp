@@ -49,8 +49,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     clut.stride[2] = 3;
     clut.table = table.data();
 
-    // Three pixels of raw float bit patterns: exercises the normalized fast
-    // path and the out-of-domain contract (NaN, infinities, denormals).
+    // Three pixels of raw float bit patterns, clamped into the closed range
+    // [0, 1] that the JNI render entry enforces with allNormalizedScalar/Neon
+    // before it calls the kernel (NaN, infinities and out-of-range values are
+    // rejected there). Denormals survive the clamp and stay adversarial.
     float pixels[9];
     for (size_t i = 0; i < 9; ++i) {
         uint32_t bits = 0;
@@ -58,7 +60,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         bits = (bits << 8) | data[(i * 4 + 4) % size];
         bits = (bits << 8) | data[(i * 4 + 5) % size];
         bits = (bits << 8) | data[(i * 4 + 6) % size];
-        std::memcpy(&pixels[i], &bits, sizeof(float));
+        float value;
+        std::memcpy(&value, &bits, sizeof(float));
+        if (!(value >= 0.0f)) value = 0.0f;       // NaN and negatives
+        else if (value > 1.0f) value = 1.0f;      // > 1 and +inf
+        pixels[i] = value;
     }
     float out[9];
     renderQ15(clut, pixels, out, 3);
