@@ -188,7 +188,8 @@ object RawColorIntentEstimator {
         return (intent * 100f).toInt().toFloat() / 100f
     }
 
-    private fun windows(source: Int, output: Int): IntArray {
+    /** Window bounds shared with the native scene sampler (NativeScene.kt). */
+    fun windows(source: Int, output: Int): IntArray {
         val ratio = source.toFloat() / output.toFloat()
         val span = ceil(ratio.toDouble()).toInt()
         val offset = (ratio * .5f).toInt() - span / 2

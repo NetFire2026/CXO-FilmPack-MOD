@@ -158,4 +158,60 @@ class NativeOutputCmmTest : InstrumentationTestCase() {
             assertTrue(sentinel.contentEquals(snapshot))
         }
     }
+
+    /** The fused preview band entry (CMM + ARGB pack in one pass) must be
+     *  bit-identical to render() followed by NativeArgbPacker.quantize on both
+     *  kernels, including NEON tails, band sizes and non-zero offsets. */
+    fun testFusedArgbPackMatchesRenderPlusPacker() {
+        val bytes = instrumentation.targetContext.assets
+            .open("films/output-cmm/widegamut-to-srgb.lcmsbin").use { it.readBytes() }
+        val transform = LcmsOptimizedQ15Transform.read(bytes)
+        val kernels = listOf(
+            createNative(transform, NativeOutputCmm.KERNEL_NEON),
+            createNative(transform, NativeOutputCmm.KERNEL_SCALAR),
+        )
+        val random = Random(20261227)
+        val edges = floatArrayOf(0f, -0f, 1f, 0.5f, 0.5f / 255f, 1.5f / 255f, 1f / 255f,
+            254.5f / 255f, 255f / 255f, 1e-7f, 1f - 1e-7f)
+        val sizes = intArrayOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 17, 101, 1001, 48000)
+        for (kernel in kernels) {
+            for (pixels in sizes) {
+                val source = FloatArray(pixels * 3)
+                for (i in source.indices) {
+                    source[i] = when {
+                        i < edges.size * 3 -> edges[i % edges.size]
+                        i % 17 == 0 -> random.nextInt(0, 32768) / 32767f
+                        else -> random.nextFloat()
+                    }
+                }
+                val rendered = FloatArray(source.size)
+                transform.renderNormalizedQ15ToRgb16(source, rendered)
+                val expected = IntArray(pixels)
+                NativeArgbPacker.quantize(rendered, expected, pixels)
+                val actual = IntArray(pixels) { 0x12345678 }
+                kernel.renderArgb(source, actual, pixels)
+                for (i in 0 until pixels) {
+                    assertEquals("fused pixels=$pixels index=$i", expected[i], actual[i])
+                }
+                // Non-zero offsets: only the span is read and written.
+                val pad = 7
+                val wide = FloatArray((pixels + pad) * 3) { index ->
+                    if (index < pad * 3) 0.25f else source[index - pad * 3]
+                }
+                val destination = IntArray(pixels + pad) { 0x5A5A5A5A }
+                kernel.renderArgb(wide, destination, pixels, pad, pad)
+                for (i in 0 until pad) assertEquals("guard head $i", 0x5A5A5A5A, destination[i])
+                for (i in 0 until pixels) {
+                    assertEquals("offset pixels=$pixels index=$i", expected[i], destination[pad + i])
+                }
+            }
+        }
+        // Invalid input leaves the destination untouched and throws.
+        val neon = kernels[0]
+        val sentinel = IntArray(4) { 0x11111111 }
+        assertTrue(runCatching { neon.renderArgb(floatArrayOf(.5f, Float.NaN, .5f), sentinel, 1) }.isFailure)
+        assertTrue(sentinel.all { it == 0x11111111 })
+        assertTrue(runCatching { neon.renderArgb(FloatArray(3), IntArray(0), 1) }.isFailure)
+        assertTrue(runCatching { neon.renderArgb(FloatArray(3), IntArray(1), -1) }.isFailure)
+    }
 }

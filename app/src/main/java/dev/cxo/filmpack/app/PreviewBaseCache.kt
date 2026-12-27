@@ -1,6 +1,7 @@
 package dev.cxo.filmpack.app
 
 import android.graphics.Bitmap
+import java.lang.ref.WeakReference
 import java.util.LinkedHashMap
 import java.util.concurrent.CancellationException
 import kotlin.math.roundToInt
@@ -20,6 +21,31 @@ internal class PreviewBaseCache(private val interactiveEdge: Int = 640,
     private val full = recent(fullSlots)
     private val small = recent(smallSlots)
 
+    // The unedited input stays constant across slider values. Keep one reduced
+    // copy only during a gesture; renderBase must treat its input as read-only.
+    private var inputOwner: WeakReference<Bitmap>? = null
+    private var inputGeneration = 0
+    private var reducedInput: Bitmap? = null
+
+    private fun releaseInput() {
+        reducedInput?.recycle()
+        reducedInput = null
+        inputOwner = null
+    }
+
+    private fun interactiveInput(source: Bitmap): Bitmap {
+        val generation = source.generationId
+        if (inputOwner?.get() === source && inputGeneration == generation) {
+            reducedInput?.let { return it }
+        }
+        releaseInput()
+        return shrink(source).also {
+            inputOwner = WeakReference(source)
+            inputGeneration = generation
+            reducedInput = it
+        }
+    }
+
     private fun recent(slots: Int) = object : LinkedHashMap<Any, Bitmap>(4, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Any, Bitmap>?): Boolean {
             if (size <= slots) return false
@@ -33,6 +59,7 @@ internal class PreviewBaseCache(private val interactiveEdge: Int = 640,
               edit: (Bitmap) -> Bitmap): Bitmap {
         fun check() { if (cancelled()) throw CancellationException() }
         check()
+        if (!interactive) releaseInput()
         val base = if (!interactive) {
             full[key] ?: run {
                 val next = renderBase(source)
@@ -50,8 +77,7 @@ internal class PreviewBaseCache(private val interactiveEdge: Int = 640,
                 // frame directly: grain layers are prepared for that target grid
                 // by the caller (renderBase receives the shrunken bitmap).
                 val next = if (complete != null) shrink(complete) else {
-                    val input = shrink(source)
-                    try { renderBase(input) } finally { input.recycle() }
+                    renderBase(interactiveInput(source))
                 }
                 try { check() } catch (failure: Throwable) { next.recycle(); throw failure }
                 small[key] = next
@@ -74,6 +100,7 @@ internal class PreviewBaseCache(private val interactiveEdge: Int = 640,
     }
 
     override fun close() {
+        releaseInput()
         full.values.forEach { it.recycle() }
         small.values.forEach { it.recycle() }
         full.clear(); small.clear()

@@ -63,6 +63,17 @@ class PostProcessTransform(val settings: PostProcessSettings) {
         cached(settings.copy(exposureEv = 0f, temperature = 0, tint = 0))
     }
 
+    /** Detached snapshot for platform-specific exact RAW scene statistics.
+     * Null scale denotes ProPhoto Q15 (already post-gain), otherwise the camera
+     * RGB16 gains for [scale] apply before the residual grid. */
+    class SceneTables(val gains: ShortArray, val coordinates: FloatArray, val grid: FloatArray)
+
+    fun sceneTables(scale: Double?): SceneTables {
+        val transform = if (scale == null) this else rawResidual
+        val gains = if (scale == null) ShortArray(0) else previewGains(scale)
+        return SceneTables(gains, linearCoordinates.copyOf(), transform.linearGrid.copyOf())
+    }
+
     private class ScaledGains(val scaleBits: Long, val channels: Array<ShortArray>)
     @Volatile private var scaledGains: ScaledGains? = null
 
@@ -86,6 +97,15 @@ class PostProcessTransform(val settings: PostProcessSettings) {
                 // In-flight callers keep their own complete table after replacement.
                 ScaledGains(bits, channels).also { scaledGains = it }.channels
             }
+        }
+    }
+
+    /** Flattened copy of the scaled RGB16 gain tables for the native scene sampler.
+     * Shares [gainsFor]'s rounding with the per-row transform. */
+    fun previewGains(scale: Double): ShortArray {
+        require(scale.isFinite() && scale > 0.0)
+        return ShortArray(3 * 65536).also { out ->
+            gainsFor(scale).forEachIndexed { c, values -> values.copyInto(out, c * 65536) }
         }
     }
 

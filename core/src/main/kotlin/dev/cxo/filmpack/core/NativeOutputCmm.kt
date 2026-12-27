@@ -22,6 +22,20 @@ class NativeOutputCmm private constructor(
         stats.addAndGet((source.size / 3).toLong())
     }
 
+    /** Fused working RGB -> opaque ARGB for the preview band path: the CMM
+     * tetrahedral evaluation and the 8-bit pack in one native pass. Bit-identical
+     * to [render] followed by NativeArgbPacker.quantize; there is no shared
+     * scratch, so band workers may call it concurrently on the read-only tables. */
+    fun renderArgb(source: FloatArray, destination: IntArray, pixels: Int,
+                   sourceOffset: Int = 0, destinationOffset: Int = 0) {
+        require(source.size % 3 == 0 && pixels >= 0 && sourceOffset >= 0 && destinationOffset >= 0)
+        require(sourceOffset.toLong() + pixels <= source.size / 3 &&
+            destinationOffset.toLong() + pixels <= destination.size)
+        NativeOutputCmmBridge.renderArgb(tables, source, destination, pixels, sourceOffset,
+            destinationOffset, kernel)
+        stats.addAndGet(pixels.toLong())
+    }
+
     companion object {
         const val KERNEL_SCALAR = 0
         const val KERNEL_NEON = 1
@@ -106,6 +120,10 @@ private object NativeOutputCmmBridge {
     private external fun isAArch64(): Boolean
     external fun render(
         tables: ByteBuffer, source: FloatArray, destination: FloatArray, kernel: Int,
+    )
+    external fun renderArgb(
+        tables: ByteBuffer, source: FloatArray, destination: IntArray, pixels: Int,
+        sourceOffset: Int, destinationOffset: Int, kernel: Int,
     )
 }
 

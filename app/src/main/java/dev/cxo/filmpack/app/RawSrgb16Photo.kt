@@ -105,6 +105,10 @@ internal class RawSrgb16Photo private constructor(
         openCounts.computeIfAbsent(openPath) { AtomicInteger(0) }.incrementAndGet()
     }
 
+    /** Independent descriptor for the native scene sampler: its pread64 reads
+     * do not disturb this handle's RandomAccessFile position. */
+    internal fun duplicateForStatistics() = android.os.ParcelFileDescriptor.dup(file.fd)
+
     fun readRows(top: Int, count: Int, dst: ShortArray) {
         check(!closed) { "RAW photo is closed" }
         require(top >= 0 && count > 0 && top.toLong() + count <= height)
@@ -304,6 +308,10 @@ internal class RawCameraLinear16Photo private constructor(
     init {
         openCounts.computeIfAbsent(openPath) { AtomicInteger(0) }.incrementAndGet()
     }
+
+    /** Independent descriptor for the native scene sampler: its pread64 reads
+     * do not disturb this handle's RandomAccessFile position. */
+    internal fun duplicateForStatistics() = android.os.ParcelFileDescriptor.dup(file.fd)
 
     fun readRows(top: Int, count: Int, dst: ShortArray) {
         check(!closed) { "RAW camera photo is closed" }

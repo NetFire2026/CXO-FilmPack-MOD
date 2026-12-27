@@ -846,20 +846,34 @@ class PhotoProcessor(context: Context,
         val apply = developedRgbTransform(film,intensity,post.development)
         val total = source.width.toLong()*source.height
         var completed = 0L; var last = -1
-        val result = BitmapFilmAdapter(256,16).renderSrgb16(source,transform = Srgb16TileTransform { input,output,count,x,y,width ->
-            checkCancelled(cancelled)
-            val src = if (input.size == count*3) input else input.copyOf(count*3)
-            val dst = if (output.size == count*3) output else FloatArray(count*3)
-            apply(src,dst,width,x)
-            finishRgbOutput(dst, width, x, intensity, grain != null) { values ->
-                grain?.kernel?.renderNormalizedRgb(values,values,width,x,y)
-            }
-            if (dst !== output) dst.copyInto(output)
-            completed += count
-            val percent = (completed*100/total).toInt()
-            if (percent != last) { last = percent; progress(percent) }
-            checkCancelled(cancelled)
-        })
+        // Interactive previews of ordinary images use the same independent row
+        // transforms on the export pool, as the RAW preview workers do. Only
+        // grain-free frames take this path: a grain layer is prepared for the
+        // tile grid and stays on the serial adapter.
+        val parallel = if (interactive && total >= 65536 && grain == null)
+            ParallelFilmTransform(apply, cancelled, after = { values, width, x, _ ->
+                finishRgbOutput(values, width, x, intensity, false) {}
+            }, workers = minOf(4, exportWorkers)) else null
+        val result = parallel.use {
+            val adapter = if (parallel != null) BitmapFilmAdapter(minOf(source.width, 1024), 64)
+                else BitmapFilmAdapter(256,16)
+            adapter.renderSrgb16(source,transform = Srgb16TileTransform { input,output,count,x,y,width ->
+                checkCancelled(cancelled)
+                val src = if (input.size == count*3) input else input.copyOf(count*3)
+                val dst = if (output.size == count*3) output else FloatArray(count*3)
+                if (parallel != null) parallel.render(src,dst,width,x,y) else {
+                    apply(src,dst,width,x)
+                    finishRgbOutput(dst, width, x, intensity, grain != null) { values ->
+                        grain?.kernel?.renderNormalizedRgb(values,values,width,x,y)
+                    }
+                }
+                if (dst !== output) dst.copyInto(output)
+                completed += count
+                val percent = (completed*100/total).toInt()
+                if (percent != last) { last = percent; progress(percent) }
+                checkCancelled(cancelled)
+            })
+        }
         return applyPostEditing(context,result,post,cancelled)
     }
 
@@ -1668,32 +1682,55 @@ class PhotoProcessor(context: Context,
         // DNG transform are immutable/ThreadLocal), so split them across the
         // same preview pool the detail tiles use. Each worker gets its own
         // cache handle and row buffers.
-        fun rowBuffers() = ProfiledRowBuffers(source.width, width)
-        fun renderRow(handle: RawSrgb16Photo, y: Int, b: ProfiledRowBuffers, out: IntArray, offset: Int) {
-            checkCancelled(cancelled)
-            handle.readRows((y.toLong() * source.height / height).toInt(), 1, b.row)
-            for (x in 0 until width) {
-                val from = (x.toLong() * source.width / width).toInt() * 3
-                b.row.copyInto(b.sampled, x * 3, from, from + 3)
+        val packNative = NativeArgbPacker.supported
+        // Bands of up to 32 rows: the output CMM + ARGB pack runs once per band
+        // instead of once per row, and setPixels writes a whole band at a time.
+        val bandRows = minOf(32, maxOf(1, 65536 / width))
+        fun rowBuffers() = ProfiledRowBuffers(source.width, width, bandRows)
+        // Fill one band of up to [rows] rows into b.band (working RGB floats;
+        // grain already applied in the absolute row y).
+        fun fillBand(handle: RawSrgb16Photo, top: Int, rows: Int, b: ProfiledRowBuffers) {
+            for (y in top until top + rows) {
+                checkCancelled(cancelled)
+                handle.readRows((y.toLong() * source.height / height).toInt(), 1, b.row)
+                for (x in 0 until width) {
+                    val from = (x.toLong() * source.width / width).toInt() * 3
+                    b.row.copyInto(b.sampled, x * 3, from, from + 3)
+                }
+                apply(b.sampled, b.working, width, 0)
+                grain?.renderPreviewSourceLayout(b.working, b.working, width, 0, y)
+                b.working.copyInto(b.band, (y - top) * width * 3)
             }
-            apply(b.sampled, b.working, width, 0)
-            grain?.renderPreviewSourceLayout(b.working, b.working, width, 0, y)
-            outputCmm.render(b.working, b.working)
-            for (x in 0 until width) {
-                val o = x * 3
-                out[offset + x] = Color.rgb(
-                    (b.working[o].coerceIn(0f, 1f) * 255f).roundToInt(),
-                    (b.working[o + 1].coerceIn(0f, 1f) * 255f).roundToInt(),
-                    (b.working[o + 2].coerceIn(0f, 1f) * 255f).roundToInt())
+        }
+        // Pack b.band into b.bandPixels: one fused native CMM + ARGB pass per
+        // band, else the reference CMM followed by the packer.
+        fun packBand(rows: Int, b: ProfiledRowBuffers) {
+            val pixels = width * rows
+            if (!outputCmm.renderArgb(b.band, b.bandPixels, pixels)) {
+                outputCmm.render(b.band, b.band)
+                if (packNative) {
+                    NativeArgbPacker.quantize(b.band, b.bandPixels, pixels)
+                } else {
+                    for (x in 0 until pixels) {
+                        val o = x * 3
+                        b.bandPixels[x] = Color.rgb(
+                            (b.band[o].coerceIn(0f, 1f) * 255f).roundToInt(),
+                            (b.band[o + 1].coerceIn(0f, 1f) * 255f).roundToInt(),
+                            (b.band[o + 2].coerceIn(0f, 1f) * 255f).roundToInt())
+                    }
+                }
             }
         }
         try {
             if (workers <= 1) {
                 val b = rowBuffers()
-                val pixels = IntArray(width)
-                for (y in 0 until height) {
-                    renderRow(source, y, b, pixels, 0)
-                    bitmap.setPixels(pixels, 0, width, 0, y, width, 1)
+                var top = 0
+                while (top < height) {
+                    val rows = minOf(bandRows, height - top)
+                    fillBand(source, top, rows, b)
+                    packBand(rows, b)
+                    bitmap.setPixels(b.bandPixels, 0, width, 0, top, width, rows)
+                    top += rows
                 }
             } else {
                 val chunks = rawPipeline.detailChunkCount(height, workers)
@@ -1705,9 +1742,15 @@ class PhotoProcessor(context: Context,
                     rawPipeline.runDetailChunks(height, workers, cancelled) { index, start, end, stopped ->
                         val handle = handles[minOf(index, handles.lastIndex)]
                         val b = rowBuffers()
-                        for (y in start until end) {
+                        var top = start
+                        while (top < end) {
                             if (stopped()) return@runDetailChunks
-                            renderRow(handle, y, b, pixels, y * width)
+                            val rows = minOf(bandRows, end - top)
+                            fillBand(handle, top, rows, b)
+                            if (stopped()) return@runDetailChunks
+                            packBand(rows, b)
+                            b.bandPixels.copyInto(pixels, top * width, 0, width * rows)
+                            top += rows
                         }
                     }
                     bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
@@ -1723,10 +1766,12 @@ class PhotoProcessor(context: Context,
     }
 
     /** Per-worker row scratch for the profiled-DNG preview. */
-    private class ProfiledRowBuffers(sourceWidth: Int, width: Int) {
+    private class ProfiledRowBuffers(sourceWidth: Int, width: Int, bandRows: Int) {
         val row = ShortArray(sourceWidth * 3)
         val sampled = ShortArray(width * 3)
         val working = FloatArray(width * 3)
+        val band = FloatArray(width * bandRows * 3)
+        val bandPixels = IntArray(width * bandRows)
     }
 
     private class RawExportScratch(size: Int) {
@@ -1973,7 +2018,9 @@ class PhotoProcessor(context: Context,
         val batchRows = batchRowsFor(width, exportWorkers)
         val chunkFactor = defaultChunkFactor()
         var input = ShortArray(width * batchRows * 3)
-        var floats = FloatArray(input.size)
+        // With the native packer the workers emit ARGB directly (renderPacked),
+        // so the aggregate float buffer is not needed at all.
+        var floats = if (packNative) FloatArray(0) else FloatArray(input.size)
         val pixels = IntArray(width * batchRows)
         var batchTop = -1
         // The sRGB bridge route is the JPEG pipeline's colour stage: its preview
@@ -2018,18 +2065,27 @@ class PhotoProcessor(context: Context,
                         batchTop = top
                         val rows = minOf(batchRows, height - top)
                         val size = width * rows * 3
-                        if (input.size != size) { input = ShortArray(size); floats = FloatArray(size) }
+                        if (input.size != size) {
+                            input = ShortArray(size)
+                            if (!packNative) floats = FloatArray(size)
+                        }
                         var tick = System.nanoTime()
                         readRows(top, rows, input)
                         readNanos += System.nanoTime() - tick
                         tick = System.nanoTime()
-                        parallel.render(input, floats, width, 0, top)
+                        if (packNative) {
+                            // Film, grain, output CMM and ARGB packing all run on
+                            // the workers; the owner only applies post decorations.
+                            parallel.renderPacked(input, pixels, width, 0, top) { values, dest, count ->
+                                NativeArgbPacker.quantize(values, dest, count)
+                            }
+                        } else {
+                            parallel.render(input, floats, width, 0, top)
+                        }
                         computeNanos += System.nanoTime() - tick
                         tick = System.nanoTime()
                         val packed = width * rows
-                        if (packNative && floats.size >= packed * 3) {
-                            NativeArgbPacker.quantize(floats, pixels, packed)
-                        } else {
+                        if (!packNative) {
                             for (i in 0 until packed) {
                                 val o = i * 3
                                 val r = floats[o]; val g = floats[o + 1]; val b = floats[o + 2]
@@ -2074,7 +2130,7 @@ class PhotoProcessor(context: Context,
         val filmNative = NativeRgbFilm.isSupported && !"kotlin".equals(filmMode, ignoreCase = true)
         DiagTrace.log("CXOPerf", "$route ${film.token} ${width}x${height} workers=$exportWorkers chunks=$chunkFactor " +
             "readMs=${readNanos/1_000_000} filmGrainCmmMs=${computeNanos/1_000_000} " +
-            "filmNative=$filmNative entryNative=$nativeEntryEnabled packNative=$packNative filmMs=$filmMs " +
+            "filmNative=$filmNative entryNative=$nativeEntryEnabled packNative=$packNative packInWorkers=$packNative filmMs=$filmMs " +
             "rawPrepMs=$rawPrepareMs rawSensorMs=$rawSensorMs rawRenderMs=$rawRenderMs rawToneMs=$rawToneMs rawConvertMs=$rawConvertMs rawCopyMs=$rawCopyMs rawCopyInMs=$rawCopyInMs rawSyncMs=$rawSyncMs postRgbMs=$postRgbMs postLinearMs=$postLinearMs postNative=${postTransformNativePixels - postNativeBase} postPath=${PostTransformNativeStatus.reason} rawHsvNative=${rawHsvFilmNativePixels - hsvNativeBase} rawHsv=${RawHsvFilmStatus.reason} rawRgbNative=${rawRgbFilmNativePixels - rgbNativeBase} rawRgb=${RawRgbFilmStatus.reason} " +
             "sensorMs=$sensorMs entryMs=$entryMs filmKernelMs=$filmKernelMs " +
             "grainMs=$grainMs grainNative=${nativeGrainPixels - grainNativeBase} grainPath=${NativeGrainNativeStatus.reason} " +

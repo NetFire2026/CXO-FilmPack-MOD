@@ -184,7 +184,8 @@ if(NOT ANDROID_ABI STREQUAL "arm64-v8a")
     add_library(cxo_cmm SHARED unsupported.cpp)
     add_library(cxo_post SHARED unsupported.cpp)
     add_library(cxo_resample SHARED unsupported.cpp)
-    foreach(_cxo_target cxo_pack cxo_film cxo_entry cxo_jpeg cxo_rawhsv cxo_rawrgb cxo_grain cxo_cmm cxo_post cxo_resample)
+    add_library(cxo_scene SHARED unsupported.cpp)
+    foreach(_cxo_target cxo_pack cxo_film cxo_entry cxo_jpeg cxo_rawhsv cxo_rawrgb cxo_grain cxo_cmm cxo_post cxo_resample cxo_scene)
         cxo_hide_symbols(${_cxo_target})
         target_link_options(${_cxo_target} PRIVATE -Wl,-z,max-page-size=16384)
     endforeach()
@@ -285,4 +286,14 @@ target_compile_features(cxo_resample PRIVATE cxx_std_17)
 target_compile_options(cxo_resample PRIVATE -O3 -Wall -Wextra -Werror)
 cxo_hide_symbols(cxo_resample)
 target_link_options(cxo_resample PRIVATE -Wl,-z,max-page-size=16384)
+
+# Exact RAW scene statistics sampler (scene.cpp) and the ARM64 sensor matrix
+# kernel (sensor.cpp): both reproduce the Kotlin references bit for bit, so
+# the same rounding discipline as cxo_film applies (no FMA, no fast-math).
+add_library(cxo_scene SHARED scene.cpp sensor.cpp)
+target_compile_features(cxo_scene PRIVATE cxx_std_17)
+target_compile_options(cxo_scene PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off -frounding-math)
+cxo_hide_symbols(cxo_scene)
+target_link_options(cxo_scene PRIVATE -Wl,-z,max-page-size=16384)
+target_link_libraries(cxo_scene PRIVATE m)
 

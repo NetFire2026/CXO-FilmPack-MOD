@@ -159,11 +159,13 @@ internal class RawRenderPipeline(context: Context) {
                     // rowStride doc); the per-row disk read + transform on a
                     // full-resolution source dominates the sample cost.
                     val stride = min(4, max(1, source.height / 1600))
-                    RawColorIntentEstimator.meanDownsampleQ15(source.width, source.height,
-                        { y, target ->
-                            source.readRows(y, 1, target)
-                            adjustment.applyLinearQ15InPlace(target)
-                        }, cancelled, stride)
+                    NativeScene.sample(source.width, source.height, adjustment, null, stride,
+                        source::duplicateForStatistics, cancelled)
+                        ?: RawColorIntentEstimator.meanDownsampleQ15(source.width, source.height,
+                            { y, target ->
+                                source.readRows(y, 1, target)
+                                adjustment.applyLinearQ15InPlace(target)
+                            }, cancelled, stride)
                 }
                 sampled.also {
                     dngSample = it
@@ -201,6 +203,7 @@ internal class RawRenderPipeline(context: Context) {
         val sensorEv = DebugFlags.text("debug.cxo.dngsensorev")?.toFloatOrNull() ?: -0.7f
         val sensor = if (film != null) RawSensorToWorking(sensorMatrix, sensorEv,
             if (!runtimeBw) intents?.rendering?.let(RawColorIntentEstimator::throughNativePercent) ?: 0f else 0f) else null
+        val sensorPass = sensor?.let { SensorPass(it) }
         // Diagnostic for the Indigo film overexposure report: dump the exact
         // prepare-time numbers so the offline JVM probe can be compared 1:1.
         if (film != null && provider != null && bake != null) {
@@ -292,7 +295,7 @@ internal class RawRenderPipeline(context: Context) {
                 }
             } else {
                 val stageStats = if (film != null && !filmStatsLogged.get()) q15Stats(buffers[0]) else null
-                sensor.renderQ15(buffers[0], buffers[0])
+                requireNotNull(sensorPass).render(buffers[0], buffers[0])
                 val sensorStats = if (stageStats != null) q15Stats(buffers[0]) else null
                 if (rgb != null) rgb.renderQ15(buffers[0], buffers[1], intensity)
                 else requireNotNull(renderer).renderQ15(buffers[0], buffers[1], intensity)
@@ -347,50 +350,66 @@ internal class RawRenderPipeline(context: Context) {
         val sourceOffsets = IntArray(outWidth) { dx ->
             (dx.toLong() * source.width / outWidth).toInt().coerceIn(0, source.width - 1) * 3
         }
-        val argb = IntArray(outWidth)
         val stageBase = RawStageProbe.snapshot()
         val workers = previewWorkerCount(outHeight)
+        val packNative = NativeArgbPacker.supported
+        // Bands of up to 32 rows: the output CMM (and its fused ARGB pack) runs
+        // once per band instead of once per row, and setPixels writes a whole
+        // band at a time. 65536 pixels bounds one band's float buffer to 768 KB.
+        val bandRows = minOf(32, maxOf(1, 65536 / outWidth))
         var readNanos = 0L; var selectNanos = 0L; var transformNanos = 0L
         var convertNanos = 0L; var grainCmmNanos = 0L; var argbNanos = 0L; var setPixelsNanos = 0L
         try {
             if (workers <= 1) {
-                for (dy in 0 until outHeight) {
-                    checkCancelled(cancelled)
-                    var tick = System.nanoTime()
-                    val sourceY = (dy.toLong() * source.height / outHeight).toInt().coerceIn(0, source.height - 1)
-                    source.readRows(sourceY, 1, sourceRow)
-                    readNanos += System.nanoTime() - tick
-                    // The RAW colour chain is pointwise. Select the same nearest
-                    // samples before rendering instead of computing discarded columns.
-                    // Scene statistics still use their independent full-source sampler.
-                    tick = System.nanoTime()
-                    for (dx in 0 until outWidth) {
-                        val from = sourceOffsets[dx]
-                        val to = dx * 3
-                        sampled[to] = sourceRow[from]
-                        sampled[to + 1] = sourceRow[from + 1]
-                        sampled[to + 2] = sourceRow[from + 2]
+                val band = FloatArray(outWidth * bandRows * 3)
+                val bandPixels = IntArray(outWidth * bandRows)
+                var top = 0
+                while (top < outHeight) {
+                    val rows = minOf(bandRows, outHeight - top)
+                    for (dy in top until top + rows) {
+                        checkCancelled(cancelled)
+                        var tick = System.nanoTime()
+                        val sourceY = (dy.toLong() * source.height / outHeight).toInt().coerceIn(0, source.height - 1)
+                        source.readRows(sourceY, 1, sourceRow)
+                        readNanos += System.nanoTime() - tick
+                        // The RAW colour chain is pointwise. Select the same nearest
+                        // samples before rendering instead of computing discarded columns.
+                        // Scene statistics still use their independent full-source sampler.
+                        tick = System.nanoTime()
+                        for (dx in 0 until outWidth) {
+                            val from = sourceOffsets[dx]
+                            val to = dx * 3
+                            sampled[to] = sourceRow[from]
+                            sampled[to + 1] = sourceRow[from + 1]
+                            sampled[to + 2] = sourceRow[from + 2]
+                        }
+                        selectNanos += System.nanoTime() - tick
+                        tick = System.nanoTime()
+                        transform(sampled, normalized, working, encoded)
+                        transformNanos += System.nanoTime() - tick
+                        tick = System.nanoTime()
+                        for (i in encoded.indices) cmm[i] = encoded[i].toInt() / 32767f
+                        convertNanos += System.nanoTime() - tick
+                        tick = System.nanoTime()
+                        beforeOutputCmm?.invoke(cmm, outWidth, dy)
+                        cmm.copyInto(band, (dy - top) * outWidth * 3)
+                        grainCmmNanos += System.nanoTime() - tick
                     }
-                    selectNanos += System.nanoTime() - tick
-                    tick = System.nanoTime()
-                    transform(sampled, normalized, working, encoded)
-                    transformNanos += System.nanoTime() - tick
-                    tick = System.nanoTime()
-                    for (i in encoded.indices) cmm[i] = encoded[i].toInt() / 32767f
-                    convertNanos += System.nanoTime() - tick
-                    tick = System.nanoTime()
-                    beforeOutputCmm?.invoke(cmm, outWidth, dy)
-                    grainCmmNanos += System.nanoTime() - tick
-                    tick = System.nanoTime()
-                    outputCmm.render(cmm, cmm)
-                    for (dx in 0 until outWidth) {
-                        val i = dx * 3
-                        argb[dx] = Color.rgb(q8(cmm[i]), q8(cmm[i + 1]), q8(cmm[i + 2]))
+                    var tick = System.nanoTime()
+                    val pixels = outWidth * rows
+                    if (!outputCmm.renderArgb(band, bandPixels, pixels)) {
+                        outputCmm.render(band, band)
+                        if (packNative) NativeArgbPacker.quantize(band, bandPixels, pixels)
+                        else for (i in 0 until pixels) {
+                            val o = i * 3
+                            bandPixels[i] = Color.rgb(q8(band[o]), q8(band[o + 1]), q8(band[o + 2]))
+                        }
                     }
                     argbNanos += System.nanoTime() - tick
                     tick = System.nanoTime()
-                    bitmap.setPixels(argb, 0, outWidth, 0, dy, outWidth, 1)
+                    bitmap.setPixels(bandPixels, 0, outWidth, 0, top, outWidth, rows)
                     setPixelsNanos += System.nanoTime() - tick
+                    top += rows
                 }
             } else {
                 checkCancelled(cancelled)
@@ -406,41 +425,52 @@ internal class RawRenderPipeline(context: Context) {
                         val rowWorking = ShortArray(rowSampled.size)
                         val rowEncoded = ShortArray(rowSampled.size)
                         val rowCmm = FloatArray(rowSampled.size)
-                        for (dy in start until end) {
-                            if (stopped()) throw CancellationException("RAW 操作已取消")
-                            checkCancelled(cancelled)
-                            var tick = System.nanoTime()
-                            val sourceY = (dy.toLong() * source.height / outHeight).toInt()
-                                .coerceIn(0, source.height - 1)
-                            reader.readRows(sourceY, 1, rowSource)
-                            local[0] += System.nanoTime() - tick
-                            tick = System.nanoTime()
-                            for (dx in 0 until outWidth) {
-                                val from = sourceOffsets[dx]
-                                val to = dx * 3
-                                rowSampled[to] = rowSource[from]
-                                rowSampled[to + 1] = rowSource[from + 1]
-                                rowSampled[to + 2] = rowSource[from + 2]
+                        val band = FloatArray(outWidth * bandRows * 3)
+                        val bandPixels = IntArray(outWidth * bandRows)
+                        var top = start
+                        while (top < end) {
+                            val rows = minOf(bandRows, end - top)
+                            for (dy in top until top + rows) {
+                                if (stopped()) throw CancellationException("RAW 操作已取消")
+                                checkCancelled(cancelled)
+                                var tick = System.nanoTime()
+                                val sourceY = (dy.toLong() * source.height / outHeight).toInt()
+                                    .coerceIn(0, source.height - 1)
+                                reader.readRows(sourceY, 1, rowSource)
+                                local[0] += System.nanoTime() - tick
+                                tick = System.nanoTime()
+                                for (dx in 0 until outWidth) {
+                                    val from = sourceOffsets[dx]
+                                    val to = dx * 3
+                                    rowSampled[to] = rowSource[from]
+                                    rowSampled[to + 1] = rowSource[from + 1]
+                                    rowSampled[to + 2] = rowSource[from + 2]
+                                }
+                                local[1] += System.nanoTime() - tick
+                                tick = System.nanoTime()
+                                transform(rowSampled, rowNormalized, rowWorking, rowEncoded)
+                                local[2] += System.nanoTime() - tick
+                                tick = System.nanoTime()
+                                for (i in rowEncoded.indices) rowCmm[i] = rowEncoded[i].toInt() / 32767f
+                                local[3] += System.nanoTime() - tick
+                                tick = System.nanoTime()
+                                beforeOutputCmm?.invoke(rowCmm, outWidth, dy)
+                                rowCmm.copyInto(band, (dy - top) * outWidth * 3)
+                                local[4] += System.nanoTime() - tick
                             }
-                            local[1] += System.nanoTime() - tick
-                            tick = System.nanoTime()
-                            transform(rowSampled, rowNormalized, rowWorking, rowEncoded)
-                            local[2] += System.nanoTime() - tick
-                            tick = System.nanoTime()
-                            for (i in rowEncoded.indices) rowCmm[i] = rowEncoded[i].toInt() / 32767f
-                            local[3] += System.nanoTime() - tick
-                            tick = System.nanoTime()
-                            beforeOutputCmm?.invoke(rowCmm, outWidth, dy)
-                            local[4] += System.nanoTime() - tick
-                            tick = System.nanoTime()
-                            outputCmm.render(rowCmm, rowCmm)
-                            val outBase = dy * outWidth
-                            for (dx in 0 until outWidth) {
-                                val i = dx * 3
-                                allArgb[outBase + dx] = Color.rgb(
-                                    q8(rowCmm[i]), q8(rowCmm[i + 1]), q8(rowCmm[i + 2]))
+                            val packStart = System.nanoTime()
+                            val pixels = outWidth * rows
+                            if (!outputCmm.renderArgb(band, bandPixels, pixels)) {
+                                outputCmm.render(band, band)
+                                if (packNative) NativeArgbPacker.quantize(band, bandPixels, pixels)
+                                else for (i in 0 until pixels) {
+                                    val o = i * 3
+                                    bandPixels[i] = Color.rgb(q8(band[o]), q8(band[o + 1]), q8(band[o + 2]))
+                                }
                             }
-                            local[5] += System.nanoTime() - tick
+                            bandPixels.copyInto(allArgb, top * outWidth, 0, pixels)
+                            local[5] += System.nanoTime() - packStart
+                            top += rows
                         }
                     }
                 }
@@ -898,10 +928,12 @@ internal class RawRenderPipeline(context: Context) {
                 // Strided mean for full-resolution sources (see the estimator's
                 // rowStride doc); small preview grids keep stride 1.
                 val stride = min(4, max(1, source.height / 1600))
-                RawColorIntentEstimator.meanDownsampleQ15(source.width, source.height, { y, normalized ->
-                    source.readRows(y, 1, rawRow)
-                    adjustment.applyScaledLinearRgb16ToQ15(rawRow, normalized, scale)
-                }, cancelled, stride)
+                NativeScene.sample(source.width, source.height, adjustment, scale, stride,
+                    source::duplicateForStatistics, cancelled)
+                    ?: RawColorIntentEstimator.meanDownsampleQ15(source.width, source.height, { y, normalized ->
+                        source.readRows(y, 1, rawRow)
+                        adjustment.applyScaledLinearRgb16ToQ15(rawRow, normalized, scale)
+                    }, cancelled, stride)
             }
             sampled.also {
                 state.sample = it
@@ -942,6 +974,7 @@ internal class RawRenderPipeline(context: Context) {
             // the rendering consumer even when the estimator has a result.
             highlightControl = if (film != null && !runtimeBw) renderingIntent(stats, development, interactive, cancelled) else 0f,
         )
+        val sensorPass = SensorPass(sensor)
         val rgbRenderer = rgbContext?.let { rgbRendererFor(it) }
         val renderer = bake?.let { prepared ->
             val selected = requireNotNull(film)
@@ -957,7 +990,7 @@ internal class RawRenderPipeline(context: Context) {
                 RawCameraNormalization.scale(source.maximumAfterProcess, source.rawBps) * source.cameraLinearScale)
             RawStageProbe.prepare.add(System.nanoTime() - tick)
             tick = System.nanoTime()
-            sensor.renderQ15(normalized, working)
+            sensorPass.render(normalized, working)
             RawStageProbe.sensor.add(System.nanoTime() - tick)
             tick = System.nanoTime()
             when {

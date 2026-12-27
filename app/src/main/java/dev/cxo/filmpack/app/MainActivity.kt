@@ -142,6 +142,10 @@ class MainActivity : ComponentActivity() {
     private var histogramView: HistogramOverlayView? = null
     private val histogramGeneration = AtomicInteger()
     private var grainPreview: PhotoGrainPreview? = null
+    // Set when the last load ran with grain enabled but produced no grain
+    // geometry (an unusable-RAW fallback): renderPreview must not reload again
+    // in a loop, and renders without a grain layer as before.
+    private var grainUnavailable = false
     private var pendingExportGrain = GrainSettings()
     private var pendingExportPreview: PhotoGrainPreview? = null
     private var pendingBatchItems = emptyList<BatchPhotoItem>()
@@ -2090,6 +2094,7 @@ class MainActivity : ComponentActivity() {
                         photoToken.set(token)
                         original = decoded
                         grainPreview = metadata
+                        grainUnavailable = useGrain && metadata == null
                         pixelSource = base.source
                         loading = false
                         updatePhoto()
@@ -2128,6 +2133,15 @@ class MainActivity : ComponentActivity() {
         // quick placeholder. Rendering it would put a blurred stand-in into
         // the cache under a key that later reads as the real photo.
         if(processor==null || destroyed || loading || exporting || choosingDestination || importingPack)return
+        // A grain toggle or Apply can arrive before the grain geometry for the
+        // current source is ready. Never enqueue a frame without it: reload
+        // the photo with grain first instead of rendering a grain-free base.
+        // A load that already ran with grain and found none (fallback RAW)
+        // must not reload again.
+        if (grainSettings.enabled && grainPreview == null && !grainUnavailable) {
+            sourceUri?.let(::loadPhotoInternal)
+            return
+        }
         val generation=previewGeneration.incrementAndGet()
         // A quick tap/release should still show the latest small frame before
         // full-source statistics finish. Export remains locked until the exact follow-up.

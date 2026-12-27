@@ -21,6 +21,7 @@ internal class ParallelFilmTransform(
     private val slots = (workers * chunksPerWorker).coerceAtLeast(1)
     private val inputs = arrayOfNulls<ShortArray>(slots)
     private val outputs = arrayOfNulls<FloatArray>(slots)
+    private val packed = arrayOfNulls<IntArray>(slots)
 
     fun render(source: ShortArray, destination: FloatArray, width: Int, x: Int, y: Int = 0) {
         require(width > 0 && source.size == destination.size && source.size % (width*3) == 0)
@@ -58,11 +59,68 @@ internal class ParallelFilmTransform(
                 RawStageProbe.copy.add(System.nanoTime() - backStart)
             }
         }
+        execute(jobs)
+    }
+
+    /** Produce the final ARGB pixels on each worker: apply -> after (grain and
+     * output CMM) -> pack -> copy back. Avoids the aggregate float copy back to
+     * the owner and the serial pack pass over the whole batch. The pack callback
+     * must be thread-safe. */
+    fun renderPacked(source: ShortArray, destination: IntArray, width: Int, x: Int, y: Int = 0,
+                     pack: (FloatArray, IntArray, Int) -> Unit) {
+        require(width > 0 && source.size % (width * 3) == 0 && destination.size >= source.size / 3)
+        val rows = source.size / 3 / width
+        val threads = minOf(workers, rows)
+        if (executor == null || threads <= 1) {
+            checkCancellation()
+            val output = outputs[0]?.takeIf { it.size == source.size }
+                ?: FloatArray(source.size).also { outputs[0] = it }
+            val pixels = packed[0]?.takeIf { it.size == source.size / 3 }
+                ?: IntArray(source.size / 3).also { packed[0] = it }
+            apply(source, output, width, x)
+            after(output, width, x, y)
+            checkCancellation()
+            pack(output, pixels, source.size / 3)
+            checkCancellation()
+            pixels.copyInto(destination)
+            return
+        }
+        val count = minOf(threads * chunksPerWorker, rows)
+        val jobs = (0 until count).map { index ->
+            val start = (rows * index / count) * width * 3
+            val end = (rows * (index + 1) / count) * width * 3
+            val length = end - start
+            val input = inputs[index]?.takeIf { it.size == length }
+                ?: ShortArray(length).also { inputs[index] = it }
+            val output = outputs[index]?.takeIf { it.size == length }
+                ?: FloatArray(length).also { outputs[index] = it }
+            val pixels = packed[index]?.takeIf { it.size == length / 3 }
+                ?: IntArray(length / 3).also { packed[index] = it }
+            Callable {
+                checkCancellation()
+                val copyStart = System.nanoTime()
+                source.copyInto(input, 0, start, end)
+                RawStageProbe.copyIn.add(System.nanoTime() - copyStart)
+                apply(input, output, width, x)
+                after(output, width, x, y + start / 3 / width)
+                checkCancellation()
+                // A batch may be wider than a single output tile.
+                pack(output, pixels, length / 3)
+                checkCancellation()
+                val backStart = System.nanoTime()
+                pixels.copyInto(destination, start / 3)
+                RawStageProbe.copy.add(System.nanoTime() - backStart)
+            }
+        }
+        execute(jobs)
+    }
+
+    private fun <T> execute(jobs: List<Callable<T>>) {
         // Ordinary worker failures are observed after every job finishes. Owner
         // interruption is terminal: close joins cancelled workers before unwind.
         try {
             val syncStart = System.nanoTime()
-            for (future in executor.invokeAll(jobs)) {
+            for (future in executor!!.invokeAll(jobs)) {
                 try { future.get() }
                 catch (failure: ExecutionException) { throw failure.cause ?: failure }
             }

@@ -47,6 +47,11 @@ class RawSensorToWorking(matrix: FloatArray, exposureEv: Float, highlightControl
         s = high * high * p + 1f
     }
 
+    /** Prepared constants for the ARM64 kernel (SensorPass.kt), with all
+     * profile-dependent rounding already done here. */
+    fun kernelParameters(): FloatArray =
+        m + floatArrayOf(gain, u, v, knee, lower, ratioU, ratioV, low, high, p, q, s)
+
     /** Interleaved RGB; supports exact in-place use, without per-pixel allocations.
      * Codes must be nonnegative signed Q15 (0..32767), not RGB16 unsigned carriers.
      */
