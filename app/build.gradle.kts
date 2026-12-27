@@ -161,9 +161,13 @@ val publicSigningKeyPassword = signingValue("keyPassword")
 val publicSigningReady = publicSigningStore != null && publicSigningStorePassword != null &&
     publicSigningKeyAlias != null && publicSigningKeyPassword != null
 
+val depthLab = providers.gradleProperty("cxoDepthLab").orNull?.let { file(it) }
+val stableDepth = depthLab ?: gradle.gradleUserHomeDir.resolve("cxo-depth")
+
 android {
     namespace = "dev.cxo.filmpack.app"
-    buildFeatures { compose = true; aidl = true }
+    androidResources.noCompress += "onnx"
+    buildFeatures { compose = true; aidl = true; buildConfig = true }
     compileSdk = 37
     ndkVersion = "30.0.16248370"
     externalNativeBuild {
@@ -181,10 +185,11 @@ android {
         // the release identity instead of colliding with its signing key.
         applicationId = if (providers.gradleProperty("cxo.debugId").orElse("false").get() == "true")
             "dev.cxo.filmpack.dbg" else "dev.cxo.filmpack.mod"
+        buildConfigField("boolean", "EXPERIMENTAL_GPU_OUTPUT", "false")
         minSdk = 26
         targetSdk = 37
-        versionCode = 40
-        versionName = "1.2.4"
+        versionCode = 41
+        versionName = "2.0.0"
         ndk { abiFilters += listOf("arm64-v8a","armeabi-v7a","x86","x86_64") }
         externalNativeBuild { cmake { arguments += "-DANDROID_STL=c++_static" } }
         testInstrumentationRunner = "android.test.InstrumentationTestRunner"
@@ -245,8 +250,8 @@ android {
 androidComponents.onVariants { variant ->
     if (variant.buildType == "stable" || variant.buildType == "perf") {
         variant.outputs.forEach { output ->
-            output.versionCode.set(40)
-            output.versionName.set("1.2.4")
+            output.versionCode.set(41)
+            output.versionName.set("2.0.0")
         }
     }
     variant.sources.assets?.addGeneratedSourceDirectory(stageProductFilmAssets) { it.assetsDirectory }
@@ -258,4 +263,51 @@ dependencies {
     implementation(project(":core"))
     implementation(project(":android-adapter"))
     testImplementation("junit:junit:4.13.2")
+}
+
+// Stable and perf always ship the depth pipeline (bokeh/portrait/composition/AI).
+// Debug can too when -PcxoDepthLab=<models dir> is supplied; otherwise it compiles
+// the noDepth stubs so everyday debug builds stay fast.
+for (type in listOf("debug", "stable", "perf")) {
+    val source = android.sourceSets.getByName(type)
+    val inputsDir = when (type) {
+        "debug" -> depthLab
+        else -> stableDepth
+    }
+    if (inputsDir == null) {
+        source.kotlin.srcDir("src/noDepth/kotlin")
+        continue
+    }
+    source.kotlin.srcDirs("src/depthLab/kotlin", "src/depthCommon/kotlin")
+    val models = listOf(
+        "proxy", "body_pose", "person_seg", "face_landmarks", "face_parsing_512",
+        "skin_retouch_512", "purephoto_span_x4", "drunet_rgb_512", "nafnet_rgb_512",
+    ).map { inputsDir.resolve("$it.onnx") }
+    val ncnnModels = listOf("purephoto_span_x4", "drunet_rgb_512")
+        .flatMap { base -> listOf("$base.ncnn.param", "$base.ncnn.bin") }
+        .map { inputsDir.resolve(it) }
+        .filter { it.exists() }
+    val stageDepth = tasks.register<StageProductFilmAssets>("stageDepthModelFor$type") {
+        (models + ncnnModels).forEach { inputs.file(it) }
+        from(models + ncnnModels)
+        assetsDirectory.set(layout.buildDirectory.dir("depthLabAssets/$type"))
+        into(assetsDirectory)
+    }
+    androidComponents.onVariants(androidComponents.selector().withBuildType(type)) { variant ->
+        variant.sources.assets?.addGeneratedSourceDirectory(stageDepth) { it.assetsDirectory }
+    }
+    dependencies.add("${type}Implementation", files(inputsDir.resolve("ort.aar")))
+}
+
+val testAar = providers.gradleProperty("cxoDepthTestAar").orNull
+if (android.testBuildType == "stable") {
+    android.sourceSets.getByName("androidTest").kotlin.srcDirs("src/depthTest/kotlin", "src/depthLabTest/kotlin")
+} else if (testAar != null || (depthLab != null && android.testBuildType == "perf")) {
+    require(android.testBuildType == "perf")
+    val tests = android.sourceSets.getByName("androidTest")
+    tests.kotlin.srcDir("src/depthTest/kotlin")
+    if (depthLab == null) {
+        tests.kotlin.srcDir("src/depthCommon/kotlin")
+        dependencies.add("androidTestImplementation", files(requireNotNull(testAar)))
+    } else tests.kotlin.srcDir("src/depthLabTest/kotlin")
 }

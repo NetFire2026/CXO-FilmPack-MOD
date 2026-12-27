@@ -120,6 +120,8 @@ pub mod tags {
     pub const CAMERA_CALIBRATION1: u16 = 0xC623;
     pub const CAMERA_CALIBRATION2: u16 = 0xC624;
     pub const ANALOG_BALANCE: u16 = 0xC627;
+    pub const CAMERA_CALIBRATION_SIGNATURE: u16 = 0xC6F3;
+    pub const PROFILE_CALIBRATION_SIGNATURE: u16 = 0xC6F4;
     pub const AS_SHOT_NEUTRAL: u16 = 0xC628;
     pub const AS_SHOT_WHITE_XY: u16 = 0xC629;
     pub const BASELINE_EXPOSURE: u16 = 0xC62A;
@@ -371,6 +373,12 @@ pub struct Tiff<'a> {
     pub ifds: Vec<Ifd<'a>>,
 }
 
+/// Whether `data` starts with a BigTIFF header (magic 43, 8-byte offsets), whose directories
+/// [`Tiff`] does not read.
+pub fn is_bigtiff(data: &[u8]) -> bool {
+    matches!(data.get(..8), Some(b"II+\0\x08\0\0\0" | b"MM\0+\0\x08\0\0"))
+}
+
 struct ParseState {
     visited: Vec<u32>,
     count: usize,
@@ -388,6 +396,9 @@ impl<'a> Tiff<'a> {
             Some(b"MM") => ByteOrder::Big,
             _ => return Err(Error::UnsupportedFormat("not a TIFF header".into())),
         };
+        if is_bigtiff(data) {
+            return Err(Error::UnsupportedFormat("BigTIFF is not supported".into()));
+        }
         // Magic is 42 for TIFF; ORF uses 0x4F52/0x5352, RW2 0x55, others vary — accept any.
         let first = data.u32_at(order, 4)?;
         Self::parse_from(data, order, first, opts)

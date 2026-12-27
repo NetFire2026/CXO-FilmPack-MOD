@@ -163,7 +163,7 @@ target_compile_options(cxo_flashraw_fallback PRIVATE -O3 -Wall -Wextra -Werror)
 target_include_directories(cxo_flashraw_fallback PRIVATE "${FLASHRAW_SOURCE}/include")
 target_link_libraries(cxo_flashraw_fallback PUBLIC cxo_flashraw)
 
-add_library(cxo_raw SHARED raw_bridge.cpp apple_proraw_bridge.cpp dng_shape.cpp)
+add_library(cxo_raw SHARED raw_bridge.cpp apple_proraw_bridge.cpp indigo_dng_bridge.cpp dng_shape.cpp)
 target_compile_features(cxo_raw PRIVATE cxx_std_17)
 # -fopenmp defines _OPENMP so raw_bridge.cpp can size the LibRaw team.
 target_compile_options(cxo_raw PRIVATE -O3 -Wall -Wextra -Werror -fopenmp)
@@ -171,6 +171,13 @@ cxo_hide_symbols(cxo_raw)
 # P7: link the static OpenMP runtime into libcxo_raw (no libomp.so NEEDED).
 target_link_options(cxo_raw PRIVATE -Wl,-z,max-page-size=16384 -fopenmp -static-openmp)
 target_link_libraries(cxo_raw PRIVATE cxo_raw_vendor cxo_dng_sdk cxo_flashraw_fallback jxl jxl_threads)
+
+# Output color table pack kernel used by OutputColorTransform (depthLab/ExperimentalPipeline).
+add_library(cxo_output SHARED output_bridge.cpp)
+target_compile_features(cxo_output PRIVATE cxx_std_17)
+target_compile_options(cxo_output PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off)
+target_link_options(cxo_output PRIVATE -Wl,-z,max-page-size=16384)
+cxo_hide_symbols(cxo_output)
 
 if(NOT ANDROID_ABI STREQUAL "arm64-v8a")
     # No exact native kernels on other ABIs: the Kotlin reference is used.
@@ -185,7 +192,8 @@ if(NOT ANDROID_ABI STREQUAL "arm64-v8a")
     add_library(cxo_post SHARED unsupported.cpp)
     add_library(cxo_resample SHARED unsupported.cpp)
     add_library(cxo_scene SHARED unsupported.cpp)
-    foreach(_cxo_target cxo_pack cxo_film cxo_entry cxo_jpeg cxo_rawhsv cxo_rawrgb cxo_grain cxo_cmm cxo_post cxo_resample cxo_scene)
+    add_library(cxo_ncnn SHARED unsupported.cpp)
+    foreach(_cxo_target cxo_pack cxo_film cxo_entry cxo_jpeg cxo_rawhsv cxo_rawrgb cxo_grain cxo_cmm cxo_post cxo_resample cxo_scene cxo_ncnn)
         cxo_hide_symbols(${_cxo_target})
         target_link_options(${_cxo_target} PRIVATE -Wl,-z,max-page-size=16384)
     endforeach()
@@ -296,4 +304,26 @@ target_compile_options(cxo_scene PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-mat
 cxo_hide_symbols(cxo_scene)
 target_link_options(cxo_scene PRIVATE -Wl,-z,max-page-size=16384)
 target_link_libraries(cxo_scene PRIVATE m)
+
+# Vulkan GPU inference for the depthLab AI models (PurePhoto-SPAN 4x super-res,
+# DRUNet/NAFNet denoise) through the prebuilt ncnn 20261020 arm64-v8a static
+# archives in vendor/ncnn/arm64-v8a (see VENDOR.md). The bridge only converts
+# between direct FloatBuffers and ncnn::Mat; ONNX Runtime on the CPU remains the
+# fallback for every other ABI and whenever a Vulkan session cannot be created.
+set(NCNN_VENDOR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/ncnn/${ANDROID_ABI}")
+add_library(cxo_ncnn SHARED ncnn_bridge.cpp)
+target_compile_features(cxo_ncnn PRIVATE cxx_std_17)
+target_include_directories(cxo_ncnn PRIVATE "${NCNN_VENDOR}/include")
+target_compile_options(cxo_ncnn PRIVATE -O3 -Wall -Wextra -fno-rtti -fno-exceptions)
+cxo_hide_symbols(cxo_ncnn)
+target_link_options(cxo_ncnn PRIVATE -Wl,-z,max-page-size=16384 -fopenmp -static-openmp)
+target_link_libraries(cxo_ncnn PRIVATE
+    "${NCNN_VENDOR}/lib/libncnn.a"
+    "${NCNN_VENDOR}/lib/libglslang.a"
+    "${NCNN_VENDOR}/lib/libglslang-default-resource-limits.a"
+    "${NCNN_VENDOR}/lib/libMachineIndependent.a"
+    "${NCNN_VENDOR}/lib/libOSDependent.a"
+    "${NCNN_VENDOR}/lib/libGenericCodeGen.a"
+    "${NCNN_VENDOR}/lib/libSPIRV.a"
+    vulkan log android m)
 

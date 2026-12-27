@@ -32,3 +32,25 @@
 
 # Keep diagnostic stack traces readable without exposing app internals.
 -keepattributes SourceFile,LineNumberTable
+
+# ONNX Runtime (depthLab AI): its JNI looks up ai.onnxruntime classes and
+# methods by name (GetMethodID on OnnxTensor / OnnxSequence / ...). Without
+# keeping them, R8 renames the classes and the first inference aborts with
+# "JNI DETECTED ERROR IN APPLICATION: java_class == null".
+-keep class ai.onnxruntime.** { *; }
+-dontwarn ai.onnxruntime.**
+
+
+# ncnn Vulkan bridge (depthLab AI GPU path): JNI entry points are bound by name.
+-keep class dev.cxo.filmpack.app.NcnnBridge { *; }
+
+# The foreground export queue is started from the Manifest and MainActivity and is
+# driven through internal callbacks; shrinking any of these breaks notification
+# cancellation and result delivery while keeping an Activity-independent render.
+-keep class dev.cxo.filmpack.app.ForegroundExportService { *; }
+-keep class dev.cxo.filmpack.app.ForegroundExportManager { *; }
+-keep class dev.cxo.filmpack.app.ExportJob { *; }
+-keep class dev.cxo.filmpack.app.SingleExportJob { *; }
+-keep class dev.cxo.filmpack.app.BatchExportJob { *; }
+-keep class dev.cxo.filmpack.app.ExportJobOutcome { *; }
+-keep class dev.cxo.filmpack.app.ExportJobListener { *; }

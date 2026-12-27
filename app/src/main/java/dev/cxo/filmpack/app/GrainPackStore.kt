@@ -121,6 +121,12 @@ class GrainPackStore(context: Context) : Closeable {
         }
     }
 
+    fun interactive(request: PhotoGrainRequest, width: Int, height: Int): PhotoGrainLayer {
+        currentLoader()?.let { return it.interactive(request, width, height) }
+        synchronized(ioLock) { ensureInstalledLocked() }
+        return requireNotNull(currentLoader()).interactive(request, width, height)
+    }
+
     fun prepare(request: PhotoGrainRequest, targetDisplayWidth: Int = 0,
                 targetDisplayHeight: Int = 0): PhotoGrainLayer {
         currentLoader()?.let { return it.prepare(request, targetDisplayWidth, targetDisplayHeight) }

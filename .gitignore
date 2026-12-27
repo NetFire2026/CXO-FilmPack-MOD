@@ -27,3 +27,4 @@ local.properties
 /releases/
 evidence/
 app/src/main/cpp/vendor/flashraw/*/libraw.a
+app/src/main/cpp/vendor/ncnn/*/lib/*.a

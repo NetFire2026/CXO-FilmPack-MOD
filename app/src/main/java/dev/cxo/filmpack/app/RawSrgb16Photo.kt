@@ -43,6 +43,9 @@ internal object NativeRawBridge {
      * RAWs. Output cache contract matches decodeAppleProRaw (prophoto_linear_q15). */
     external fun decodeIndigoDng(inputPath: String, outputPath: String, cancellation: RawCancellationProbe): String?
 
+    /** Project Indigo / Adobe-profiled non-Apple three-channel Linear DNG; null for other RAWs. */
+    external fun decodeIndigoLinearDng(inputPath: String, outputPath: String, cancellation: RawCancellationProbe): String?
+
     /** Metadata-only RAW probe for TIFF streams whose provider lost name/MIME. */
     external fun probeRaw(inputPath: String, cancellation: RawCancellationProbe): Boolean
 
@@ -255,7 +258,10 @@ internal class RawSrgb16Photo private constructor(
             val expected = width.toLong() * height * 6L
             require(expected <= MAX_RGB_BYTES) { "RAW RGB16 cache exceeds the ${MAX_RGB_BYTES / 1_000_000}MB limit" }
             val domain = metadata.optString("colorDomain", "srgb_encoded")
-            require(domain == "srgb_encoded" || domain == "prophoto_linear_q15") { "Unsupported RGB16 cache domain" }
+            val allowIndigoDomain = domain == "indigo_linear_srgb" && ExperimentalLab.isAvailable
+            require(domain == "srgb_encoded" || domain == "prophoto_linear_q15" || allowIndigoDomain) {
+                "Unsupported RGB16 cache domain"
+            }
             // L14: register the handle and open the file under the same lock
             // markForEviction() and close() use. Without it, a concurrent
             // eviction could see zero handles, then this constructor's
@@ -589,6 +595,51 @@ internal class RawPhotoStore(context: Context) : Closeable {
             clearCurrent(deleteFiles = true)
             throw unavailableDecoder(failure)
         }
+    }
+
+    /** Project Indigo / Adobe-profiled Linear DNG route (experimental depthLab only; 100% no-op in stable). */
+    @Synchronized
+    fun openIndigoLinearDng(uri: Uri, cancelled: () -> Boolean = { false }): RawSrgb16Photo? {
+        if (!ExperimentalLab.isAvailable) return null
+        check(!closed) { "RAW photo store is closed" }
+        checkCancelled(cancelled)
+        val key = uri.toString()
+        if (key == currentUri && rgbFile.isFile) {
+            return if (currentMetadata?.optString("colorDomain") == "indigo_linear_srgb")
+                RawSrgb16Photo.open(rgbFile, currentMetadata!!) else null
+        }
+        val probe = RawCancellationProbe(cancelled)
+        try {
+            if (stagedUri != key || !inputFile.isFile) {
+                clearCurrent(deleteFiles = true)
+                if (!stageRawSource(uri, probe)) return null
+                stagedUri = key
+            }
+            val output = decodeIndigoLinear(probe) ?: return null
+            checkCancelled(cancelled)
+            val metadata = JSONObject(output).put("decodeId", UUID.randomUUID().toString())
+            val photo = RawSrgb16Photo.open(rgbFile, metadata)
+            metadataFile.writeText(metadata.toString())
+            inputFile.delete(); stagedUri = null
+            currentUri = key; currentMetadata = metadata
+            Log.i("CXOPerf", "Indigo-LinearDNG decoded ${photo.width}x${photo.height} isIndigo=${metadata.optBoolean("isIndigo")}")
+            return photo
+        } catch (failure: Throwable) {
+            clearCurrent(deleteFiles = true)
+            throw failure
+        }
+    }
+
+    private fun decodeIndigoLinear(probe: RawCancellationProbe): String? {
+        if (sandbox.enabled) {
+            try {
+                sandbox.decode(RawSandboxService.MODE_INDIGO_LINEAR, inputFile, rgbFile) { probe.isCancelled() }
+                    ?.let { return it }
+            } catch (unavailable: RawSandboxClient.SandboxUnavailable) {
+                logSandboxFallback(unavailable)
+            }
+        }
+        return NativeRawBridge.decodeIndigoLinearDng(inputFile.absolutePath, rgbFile.absolutePath, probe)
     }
 
     /** Decode a supported RAW into the explicit camera-linear boundary for the RAW renderer.
@@ -1056,4 +1107,12 @@ internal class RawPhotoStore(context: Context) : Closeable {
          * pairs of large sensors (e.g. 60 MP + 105 MP) coexist. */
         private const val MAX_PROFILED_BYTES = 800L * 1024L * 1024L
     }
+}
+
+/** The Indigo decoder stores scene-linear sRGB. Encode only at the SDR handoff. */
+internal fun encodeIndigoLinearU16(linear: Float): Short {
+    val value = linear.coerceIn(0f, 1f)
+    val encoded = if (value <= 0.0031308f) 12.92 * value
+    else 1.055 * Math.pow(value.toDouble(), 1.0 / 2.4) - 0.055
+    return kotlin.math.round(encoded * 65535.0).toInt().toShort()
 }

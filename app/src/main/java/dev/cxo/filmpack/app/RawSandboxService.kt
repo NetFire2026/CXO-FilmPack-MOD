@@ -290,6 +290,7 @@ internal class RawSandboxService : Service() {
         MODE_CAMERA -> NativeRawBridge.decodeCamera(source.absolutePath, decoded.absolutePath, probe)
         MODE_APPLE_PRORAW -> NativeRawBridge.decodeAppleProRaw(source.absolutePath, decoded.absolutePath, probe)
         MODE_INDIGO -> NativeRawBridge.decodeIndigoDng(source.absolutePath, decoded.absolutePath, probe)
+        MODE_INDIGO_LINEAR -> NativeRawBridge.decodeIndigoLinearDng(source.absolutePath, decoded.absolutePath, probe)
         else -> throw IllegalArgumentException("Unknown RAW sandbox decode mode=$mode")
     }
 
@@ -394,6 +395,7 @@ internal class RawSandboxService : Service() {
         const val MODE_CAMERA = 1
         const val MODE_APPLE_PRORAW = 2
         const val MODE_INDIGO = 3
+        const val MODE_INDIGO_LINEAR = 4
         /** Cancel flags for tokens that never reach a decode are stale after
          * this long; kept bounded by the janitor. */
         private const val CANCEL_TTL_MS = 120_000L

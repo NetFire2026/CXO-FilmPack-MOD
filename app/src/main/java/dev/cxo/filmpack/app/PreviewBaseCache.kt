@@ -1,6 +1,7 @@
 package dev.cxo.filmpack.app
 
 import android.graphics.Bitmap
+import dev.cxo.filmpack.core.PostProcessSettings
 import java.lang.ref.WeakReference
 import java.util.LinkedHashMap
 import java.util.concurrent.CancellationException
@@ -18,6 +19,19 @@ import kotlin.math.roundToInt
 internal class PreviewBaseCache(private val interactiveEdge: Int = 640,
                                 private val fullSlots: Int = 3,
                                 private val smallSlots: Int = 2) : java.io.Closeable {
+    /** Canonical cache key covering all stages up to Stage 7 (Grain runs after Stage 5 Portrait). */
+    data class PreviewKey(
+        val image: Int,
+        val film: String,
+        val intensity: Int,
+        val grain: GrainSettings,
+        val development: PostProcessSettings,
+        val lens: LensRecipe?,
+        val denoise: DenoiseConfig = DenoiseConfig(),
+        val perspective: PerspectiveConfig = PerspectiveConfig(),
+        val portrait: PortraitConfig = PortraitConfig(),
+        val indigoColorMode: IndigoColorMode = IndigoColorMode.LINEAR,
+    )
     private val full = recent(fullSlots)
     private val small = recent(smallSlots)
 
@@ -54,12 +68,12 @@ internal class PreviewBaseCache(private val interactiveEdge: Int = 640,
         }
     }
 
-    fun frame(key: Any, source: Bitmap, interactive: Boolean,
+    fun frame(key: Any, source: Bitmap, interactive: Boolean, preserveInputGrid: Boolean = false,
               cancelled: () -> Boolean, renderBase: (Bitmap) -> Bitmap,
               edit: (Bitmap) -> Bitmap): Bitmap {
         fun check() { if (cancelled()) throw CancellationException() }
         check()
-        if (!interactive) releaseInput()
+        if (!interactive || preserveInputGrid) releaseInput()
         val base = if (!interactive) {
             full[key] ?: run {
                 val next = renderBase(source)
@@ -76,7 +90,12 @@ internal class PreviewBaseCache(private val interactiveEdge: Int = 640,
                 // Any caller that can shrink its input can also render the small
                 // frame directly: grain layers are prepared for that target grid
                 // by the caller (renderBase receives the shrunken bitmap).
-                val next = if (complete != null) shrink(complete) else {
+                val next = if (complete != null) shrink(complete) else if (preserveInputGrid) {
+                    // Grain has an explicit native coordinate grid. Rendering a
+                    // freely resized source would change its size/orientation.
+                    val rendered = renderBase(source)
+                    try { shrink(rendered) } finally { rendered.recycle() }
+                } else {
                     renderBase(interactiveInput(source))
                 }
                 try { check() } catch (failure: Throwable) { next.recycle(); throw failure }

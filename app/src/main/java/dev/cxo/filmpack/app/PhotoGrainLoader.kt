@@ -46,6 +46,20 @@ class PhotoGrainLoader(
         var variant: Int = -1
         var kernel: NativeGrain8Patch? = null
     }
+    private var reduced: PhotoGrainLayer? = null
+
+    @Synchronized
+    fun interactive(request: PhotoGrainRequest, width: Int, height: Int): PhotoGrainLayer {
+        val full = prepare(request)
+        if (width == full.width && height == full.height) return full
+        reduced?.takeIf { it.width == width && it.height == height }?.let { return it }
+        val transpose = full.sourceExifOrientation >= 5
+        return PhotoGrainLayer(width, height,
+            full.kernel.reducedPreview(width, height, full.width, full.height),
+            if (transpose) height else width, if (transpose) width else height,
+            full.sourceExifOrientation, full.invocationScale).also { reduced = it }
+    }
+
     private var sourceIdentifier: String? = null
     private var sourceRgb: ByteArray? = null
     /** Two slots, not one: a zoomed 1:1 tile needs the *native* preparation
@@ -121,6 +135,7 @@ class PhotoGrainLoader(
 
     @Synchronized
     fun clear() {
+        reduced = null
         sourceIdentifier = null; sourceRgb = null; preparations.clear()
     }
 

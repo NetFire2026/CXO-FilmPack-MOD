@@ -6,6 +6,14 @@
          Geotag carry-over is a core feature, so the runtime permission is
          requested at import time in MainActivity. -->
     <uses-permission android:name="android.permission.ACCESS_MEDIA_LOCATION" />
+    <!-- The export is a foreground data-sync task: a persistent notification carries
+         progress and cancellation so leaving the editor, rotating, or opening the
+         gallery never aborts a render. Normal permission on API 26; the runtime
+         POST_NOTIFICATIONS check is done before startForegroundService on API 33+. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- No system backup. The library is a list of URIs and recipes whose read
          grants do not survive a restore, so a restored catalog is a grid of
          photos this install cannot open; originals are never copied here, so
@@ -35,5 +43,12 @@
             android:name=".RawSandboxService"
             android:exported="false"
             android:process=":rawsandbox" />
+        <!-- Owns PhotoProcessor/GrainPackStore and a serial export queue. It is
+             started only when POST_NOTIFICATIONS is already granted; without it
+             MainActivity keeps the previous in-Activity worker fallback. -->
+        <service
+            android:name=".ForegroundExportService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
     </application>
 </manifest>

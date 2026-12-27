@@ -33,7 +33,7 @@ import kotlin.math.sqrt
 /** Camera-linear RAW path with independent source-camera calibration and
  * provider parameters constructed at the actual white-balance temperature.
  */
-internal class RawRenderPipeline(context: Context) {
+internal class RawRenderPipeline(context: Context, private val accelerator: PreviewDevelopment? = null) {
     private val context = context.applicationContext
     /** Test/A-B override for preview rows: 0 auto, 1 sequential, >1 fixed workers. */
     internal var previewWorkerOverride: Int = 0
@@ -93,6 +93,43 @@ internal class RawRenderPipeline(context: Context) {
     private var interactiveSource: RawInteractiveSceneSample? = null
     private val outputCmm by lazy {
         FixedWideGamutToSrgb.read(context.assets.open("films/output-cmm/widegamut-to-srgb.lcmsbin").use { it.readBytes() })
+    }
+
+    // Worker-owned. Sample the unchanged sensor grid once, before development.
+    // 640² RGB16 costs at most 2.35 MiB. Never use this grid for export or lens rows.
+    private class PreviewGrid(val id: String, val width: Int, val height: Int, val data: ShortArray)
+    private var previewGrid: PreviewGrid? = null
+
+    internal class PreviewRows(private val data: ShortArray, private val width: Int, val developed: Boolean) {
+        operator fun invoke(y: Int, dst: ShortArray) {
+            val offset = y * width * 3
+            data.copyInto(dst, 0, offset, offset + width * 3)
+        }
+    }
+
+    internal fun interactiveRows(raw: RawCameraLinear16Photo, width: Int, height: Int,
+                                 cancelled: () -> Boolean, settings: PostProcessSettings): PreviewRows? {
+        if (max(width, height) > 640) return null
+        val grid = previewGrid?.takeIf { it.id == raw.decodeId && it.width == width && it.height == height }
+            ?: run {
+                val data = ShortArray(width * height * 3)
+                val offsets = IntArray(width) { (it.toLong() * raw.width / width).toInt() * 3 }
+                val row = ShortArray(raw.width * 3)
+                for (y in 0 until height) {
+                    checkCancelled(cancelled)
+                    raw.readRows((y.toLong() * raw.height / height).toInt(), 1, row)
+                    var to = y * width * 3
+                    for (from in offsets) {
+                        data[to++] = row[from]
+                        data[to++] = row[from + 1]
+                        data[to++] = row[from + 2]
+                    }
+                }
+                PreviewGrid(raw.decodeId, width, height, data).also { previewGrid = it }
+            }
+        val scale = RawCameraNormalization.scale(raw.maximumAfterProcess, raw.rawBps) * raw.cameraLinearScale
+        val adjusted = accelerator?.develop(grid.data, settings, scale, cancelled)
+        return PreviewRows(adjusted ?: grid.data, width, adjusted != null)
     }
 
     fun supports(source: RawCameraLinear16Photo, film: FilmChoice?): Boolean {
@@ -853,11 +890,16 @@ internal class RawRenderPipeline(context: Context) {
     /** Prepare once per export, then reuse immutable parameters across its row batches.
      * Scene intent is resolved on the owner thread before the returned plan is used. */
     fun prepareRows(source: RawCameraLinear16Photo, film: FilmChoice?, intensity: Int = 100,
-                    development: PostProcessSettings = PostProcessSettings(), cancelled: () -> Boolean): (ShortArray, ShortArray, ShortArray, ShortArray) -> Unit {
+                    development: PostProcessSettings = PostProcessSettings(), cancelled: () -> Boolean): (ShortArray, ShortArray, ShortArray, ShortArray) -> Unit =
+        prepareRows(source, film, intensity, development, cancelled, interactive = false)
+
+    internal fun prepareRows(source: RawCameraLinear16Photo, film: FilmChoice?, intensity: Int,
+                             development: PostProcessSettings, cancelled: () -> Boolean,
+                             interactive: Boolean, developed: Boolean = false): (ShortArray, ShortArray, ShortArray, ShortArray) -> Unit {
         require(intensity in 0..200) { "强度必须在 0 到 200 之间" }
         require(supports(source, if (intensity == 0) null else film)) { "当前 RAW 机身或胶片尚未进入受控核心路径" }
         checkCancelled(cancelled)
-        val apply = transform(source, film, intensity, cancelled, development)
+        val apply = transform(source, film, intensity, cancelled, development, interactive, developed = developed)
         return { input, normalized, working, encoded ->
             checkCancelled(cancelled)
             apply(input, normalized, working, encoded)
@@ -954,8 +996,8 @@ internal class RawRenderPipeline(context: Context) {
         return sampled
     }
 
-    private fun transform(source: RawCameraLinear16Photo, film: FilmChoice?, intensity: Int, cancelled: () -> Boolean, development: PostProcessSettings, interactive: Boolean = false, statistics: RawCameraLinear16Photo? = null): (ShortArray, ShortArray, ShortArray, ShortArray) -> Unit {
-        if (intensity == 0 && film != null) return transform(source, null, 100, cancelled, development, interactive, statistics)
+    private fun transform(source: RawCameraLinear16Photo, film: FilmChoice?, intensity: Int, cancelled: () -> Boolean, development: PostProcessSettings, interactive: Boolean = false, statistics: RawCameraLinear16Photo? = null, developed: Boolean = false): (ShortArray, ShortArray, ShortArray, ShortArray) -> Unit {
+        if (intensity == 0 && film != null) return transform(source, null, 100, cancelled, development, interactive, statistics, developed)
         // Scene statistics come from the grid the preview sampled, when the
         // caller has one: a detail tile rendered from the full decode must not
         // re-derive exposure/colour from a different population.
@@ -986,7 +1028,7 @@ internal class RawRenderPipeline(context: Context) {
         }
         return { input, normalized, working, encoded ->
             var tick = System.nanoTime()
-            adjustment.applyScaledLinearRgb16ToQ15(input, normalized,
+            if (developed) input.copyInto(normalized) else adjustment.applyScaledLinearRgb16ToQ15(input, normalized,
                 RawCameraNormalization.scale(source.maximumAfterProcess, source.rawBps) * source.cameraLinearScale)
             RawStageProbe.prepare.add(System.nanoTime() - tick)
             tick = System.nanoTime()

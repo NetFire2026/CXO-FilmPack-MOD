@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Rebuild the four Android libraw.a archives from the vendored FlashRaw v0.7.0
+# Rebuild the four Android libraw.a archives from the vendored FlashRaw v0.7.2
 # source tree (flashraw-src/). The archives are the flashraw-libraw-compat
 # crate output; they are source-compatible with the headers in include/libraw/.
 #
@@ -8,7 +8,7 @@
 #
 # Overrides:
 #   ANDROID_NDK_HOME      NDK root (auto-detected from ANDROID_HOME/local.properties)
-#   FLASHRAW_SOURCE_DIR   alternate source tree (must be v0.7.0)
+#   FLASHRAW_SOURCE_DIR   alternate source tree (must be v0.7.2)
 #   CARGO_TARGET_DIR      cargo target dir (default: ./build-target)
 #   FLASHRAW_ANDROID_API  NDK API level (default: 26, matches app minSdk)
 #   FLASHRAW_OFFLINE=1    force cargo offline (default: 0, fetch as needed)
@@ -55,8 +55,8 @@ for tool in "$STRIP" "$OBJCOPY" "$NM" "$AR"; do
     [[ -x "$tool" ]] || { echo "Missing NDK tool: $tool" >&2; exit 1; }
 done
 [[ -f "$SRC_DIR/Cargo.toml" ]] || { echo "Missing source: $SRC_DIR" >&2; exit 1; }
-grep -q '^version = "0.7.0"' "$SRC_DIR/Cargo.toml" || {
-    echo "FlashRaw source is not 0.7.0: $SRC_DIR" >&2; exit 1;
+grep -q '^version = "0.7.2"' "$SRC_DIR/Cargo.toml" || {
+    echo "FlashRaw source is not 0.7.2: $SRC_DIR" >&2; exit 1;
 }
 
 OFFLINE_FLAG=()

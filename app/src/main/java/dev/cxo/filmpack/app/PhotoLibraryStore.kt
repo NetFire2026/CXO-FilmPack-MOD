@@ -35,9 +35,17 @@ data class PhotoRecipe(
         val parts = mutableListOf<String>()
         val name = filmName?.takeIf { it.isNotBlank() } ?: filmToken.ifBlank { "默认胶片" }
         parts += "$name · $intensity%"
+        post.lens?.takeIf { it.enabled }?.let { parts += "虚化 ƒ/${it.aperture}" }
         if (grain.enabled) parts += "颗粒 ${grain.intensity}"
         if (!post.development.isIdentity) parts += "调色"
         if (post.edge.id.isNotEmpty() && post.edge.intensity > 0) parts += "边框"
+        if (ExperimentalLab.isAvailable) {
+            val exp = post.experimental
+            if (exp.denoise.enabled) parts += "降噪"
+            if (exp.perspective.isActive) parts += "构图"
+            if (exp.portrait.isActive) parts += "人像"
+            if (exp.superRes.enabled) parts += "超分"
+        }
         return parts.joinToString(" · ")
     }
 }
@@ -47,14 +55,40 @@ data class CopySettingsMask(
     val includeFilm: Boolean = true,
     val includeGrain: Boolean = true,
     val includePost: Boolean = true,
+    val includeBokeh: Boolean = includePost,
+    val includePortrait: Boolean = includePost,
+    val includePerspective: Boolean = includePost,
+    val includeDenoise: Boolean = includePost,
+    val includeSuperRes: Boolean = includePost,
+    val includeIndigoColorMode: Boolean = includePost,
+    val includeSheetLayout: Boolean = includePost,
 ) {
-    val anySelected: Boolean get() = includeFilm || includeGrain || includePost
+    val anySelected: Boolean
+        get() = includeFilm || includeGrain || includePost ||
+            includeBokeh || includePortrait || includePerspective ||
+            includeDenoise || includeSuperRes || includeIndigoColorMode || includeSheetLayout
 
     fun apply(source: PhotoRecipe, target: PhotoRecipe): PhotoRecipe = target.copy(
         filmToken = if (includeFilm) source.filmToken else target.filmToken,
         intensity = if (includeFilm) source.intensity else target.intensity,
         grain = if (includeGrain) source.grain else target.grain,
-        post = if (includePost) source.post else target.post,
+        post = target.post.copy(
+            development = if (includePost) source.post.development else target.post.development,
+            edge = if (includePost) source.post.edge else target.post.edge,
+            lens = if (includeBokeh) source.post.lens else target.post.lens,
+            experimental = target.post.experimental.copy(
+                portrait = if (includePortrait) source.post.experimental.portrait else target.post.experimental.portrait,
+                perspective = if (includePerspective) source.post.experimental.perspective else target.post.experimental.perspective,
+                denoise = if (includeDenoise) source.post.experimental.denoise else target.post.experimental.denoise,
+                superRes = if (includeSuperRes) source.post.experimental.superRes else target.post.experimental.superRes,
+                watermark = if (includePost) source.post.experimental.watermark else target.post.experimental.watermark,
+                contactSheet = if (includeSheetLayout) source.post.experimental.contactSheet else target.post.experimental.contactSheet,
+                indigoColorMode = if (includeIndigoColorMode) source.post.experimental.indigoColorMode else target.post.experimental.indigoColorMode,
+                sheetCrop = if (includeSheetLayout) source.post.experimental.sheetCrop else target.post.experimental.sheetCrop,
+                sheetCropFraming = if (includeSheetLayout) source.post.experimental.sheetCropFraming else target.post.experimental.sheetCropFraming,
+                sheetVertical = if (includeSheetLayout) source.post.experimental.sheetVertical else target.post.experimental.sheetVertical,
+            ),
+        ),
     )
 }
 
@@ -610,7 +644,7 @@ internal class PhotoLibraryStore(
         }
     }.getOrNull()?.takeIf { it.isNotBlank() } ?: "照片"
 
-    private fun encodeRecipe(recipe: PhotoRecipe): JSONObject = JSONObject().apply {
+    internal fun encodeRecipe(recipe: PhotoRecipe): JSONObject = JSONObject().apply {
         put("filmToken", recipe.filmToken)
         put("intensity", recipe.intensity)
         put("grain", JSONObject().apply {
@@ -623,6 +657,12 @@ internal class PhotoLibraryStore(
             put("seed", g.seed)
         })
         put("post", JSONObject().apply {
+            recipe.post.lens?.let { lens ->
+                put("lens", ExperimentalRecipeCodec.encodeLens(lens))
+            }
+            if (ExperimentalLab.isAvailable && !recipe.post.experimental.isIdentity) {
+                put("experimental", ExperimentalRecipeCodec.encodeExperimental(recipe.post.experimental))
+            }
             val d = recipe.post.development
             put("ev", d.exposureEv.toDouble())
             put("brightness", d.brightness)
@@ -662,6 +702,10 @@ internal class PhotoLibraryStore(
         val post = if (pObj != null) {
             fun v(k: String) = pObj.optInt(k, 0).coerceIn(-100, 100)
             PostEditingSettings(
+                lens = ExperimentalRecipeCodec.decodeLens(pObj.optJSONObject("lens")),
+                experimental = if (ExperimentalLab.isAvailable) {
+                    ExperimentalRecipeCodec.decodeExperimental(pObj.optJSONObject("experimental"))
+                } else ExperimentalSettings(),
                 development = PostProcessSettings(
                     exposureEv = pObj.optDouble("ev", 0.0).toFloat().takeIf { it.isFinite() }?.coerceIn(-3f, 3f) ?: 0f,
                     brightness = v("brightness"),

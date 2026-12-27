@@ -243,6 +243,7 @@ abstract class CatalogControl(context: Context, protected val environment: Catal
 class CatalogGlassButton(context: Context, environment: CatalogGlassEnvironment, val accent: Boolean = false) : CatalogControl(context, environment) {
     var text: CharSequence by mutableStateOf("")
     var textSize: Float by mutableFloatStateOf(12f)
+    var compactLabel by mutableStateOf(false)
     var iconKind: String? by mutableStateOf(null)
     var maxLines: Int by mutableIntStateOf(1)
     private var foreground by mutableIntStateOf(EditorPalette.text)
@@ -255,6 +256,7 @@ class CatalogGlassButton(context: Context, environment: CatalogGlassEnvironment,
                 // inside the Compose View, before the original drawBackdrop modifier.
                 val horizontalGutter = 8.dp + maxWidth / 24f
                 LiquidButton(
+                    horizontalPadding = if (compactLabel) 5.dp else 16.dp,
                     onClick = { if (enabledState) performClick() }, backdrop = backdrop,
                     modifier = Modifier.fillMaxWidth().padding(horizontal = horizontalGutter, vertical = 8.dp).semantics {
                         if (!enabledState) disabled()

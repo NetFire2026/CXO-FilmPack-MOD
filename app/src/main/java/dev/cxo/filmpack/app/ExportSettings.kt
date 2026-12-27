@@ -11,6 +11,9 @@ data class ExportSettings(
     val jpegQuality: Int = 98,
     /** Zero keeps the original size; positive values cap the longest stored edge. */
     val maxLongEdge: Int = 0,
+    val watermark: WatermarkOptions = WatermarkOptions(),
+    val contactSheet: ContactSheetOptions = ContactSheetOptions(),
+    val contactSheetMode: Boolean = false,
 ) {
     init {
         require(jpegQuality in 1..100) { "JPEG quality must be 1..100" }

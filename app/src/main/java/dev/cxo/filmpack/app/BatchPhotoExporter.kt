@@ -46,6 +46,7 @@ internal data class BatchPhotoFailure(val name: String, val reason: String)
 internal data class BatchPhotoResult(
     val total: Int, val succeeded: Int, val failures: List<BatchPhotoFailure>,
     val cancelled: Boolean, val elapsedMillis: Long,
+    val diagnostics: List<ExperimentalDiagnosticItem> = emptyList(),
 ) {
     val remaining: Int get() = total - succeeded - failures.size
 }
@@ -162,7 +163,12 @@ internal class BatchPhotoExporter(
         val queue = items.distinctBy { it.uri }
         require(queue.isNotEmpty()) { "请先选择照片" }
         val started = SystemClock.elapsedRealtime()
+        val exportSettings = queue.first().settings.export
+        if (ExperimentalLab.isAvailable && exportSettings.contactSheetMode) {
+            return runContactSheet(queue, exportSettings, destination, progress, cancelled, started)
+        }
         val failures = mutableListOf<BatchPhotoFailure>()
+        val allDiagnostics = mutableListOf<ExperimentalDiagnosticItem>()
         var succeeded = 0
         var stopped = false
         // MP2: one-photo lookahead. While photo N is being encoded, a single
@@ -228,9 +234,10 @@ internal class BatchPhotoExporter(
                     val created = destination.create(outputName(name, settings, index), settings.export.format.mimeType)
                     require(created != source) { "保存位置不能覆盖原照片" }
                     output = created
-                    engine.export(source, settings.film, created, ::report, cancelled,
+                    val result = engine.export(source, settings.film, created, ::report, cancelled,
                         settings.intensity, grain, settings.post, settings.export,
-                        onSourceReady = { startLookahead(index + 1) })
+                        onSourceReady = { startLookahead(index + 1) }, frameNumber = index + 1)
+                    allDiagnostics += result.diagnostics
                     destination.finalize(created)
                     // Gallery apps with their own media index (MIUI Gallery) may not
                     // notice an externally-published MediaStore row while they are
@@ -271,7 +278,66 @@ internal class BatchPhotoExporter(
             runCatching { lookahead.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS) }
         }
         return BatchPhotoResult(queue.size, succeeded, failures.toList(), stopped,
-            SystemClock.elapsedRealtime() - started)
+            SystemClock.elapsedRealtime() - started, allDiagnostics.distinct())
+    }
+
+    private fun runContactSheet(
+        queue: List<BatchPhotoItem>,
+        exportSettings: ExportSettings,
+        destination: BatchPhotoDestination,
+        progress: (BatchPhotoProgress) -> Unit,
+        cancelled: () -> Boolean,
+        started: Long,
+    ): BatchPhotoResult {
+        val sheetName = "contact-sheet-${exportSettings.contactSheet.format.name.lowercase()}-${System.currentTimeMillis()}.${exportSettings.format.extension}"
+        val created = destination.create(sheetName, exportSettings.format.mimeType)
+        var stopped = false
+        try {
+            val exportItems = queue.mapIndexed { idx, item ->
+                if (cancelled() || Thread.currentThread().isInterrupted) throw CancellationException()
+                val s = item.settings
+                val grain = prepareGrain(item, cancelled)
+                ContactSheetExportItem(
+                    uri = item.uri,
+                    film = s.film,
+                    intensity = s.intensity,
+                    grain = grain,
+                    post = s.post,
+                    displayName = item.displayName?.takeIf { it.isNotBlank() } ?: sourceName(item.uri),
+                )
+            }
+            val stage = ExperimentalLab.facade.exportContactSheet(
+                context = appContext,
+                processor = engine,
+                items = exportItems,
+                outputUri = created,
+                settings = exportSettings,
+                progress = { pct ->
+                    val curIdx = ((pct * queue.size) / 100).coerceIn(0, queue.lastIndex)
+                    val curName = queue[curIdx].displayName?.takeIf { it.isNotBlank() } ?: sourceName(queue[curIdx].uri)
+                    progress(BatchPhotoProgress(curIdx + 1, queue.size, curName, pct, 0, 0, SystemClock.elapsedRealtime() - started, created))
+                },
+                cancelled = cancelled,
+            )
+            destination.finalize(created)
+            progress(BatchPhotoProgress(queue.size, queue.size, sheetName, 100, queue.size, 0, SystemClock.elapsedRealtime() - started, created))
+            return BatchPhotoResult(queue.size, queue.size, emptyList(), false,
+                SystemClock.elapsedRealtime() - started, stage.diagnostics)
+        } catch (failure: Exception) {
+            outputCleanup(created, null)
+            if (cancelled() || failure is CancellationException || Thread.currentThread().isInterrupted) {
+                stopped = true
+                return BatchPhotoResult(queue.size, 0, emptyList(), stopped, SystemClock.elapsedRealtime() - started)
+            }
+            val reason = failure.message?.takeIf { it.isNotBlank() } ?: "联系表导出失败"
+            return BatchPhotoResult(queue.size, 0, listOf(BatchPhotoFailure(sheetName, reason)), false,
+                SystemClock.elapsedRealtime() - started)
+        }
+    }
+
+    private fun outputCleanup(created: Uri, source: Uri?) {
+        if (source != null && (created == source || engine.overwritesSource(source, created))) return
+        engine.deleteOutput(created)
     }
 
     private fun sourceName(uri: Uri): String = runCatching {

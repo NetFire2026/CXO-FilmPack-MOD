@@ -35,6 +35,40 @@ class NativeGrain8Patch(
      *  publishes a native snapshot or a "ready" status. */
     private val native = NativeGrain8Native.create(pixels, patchWidth, period, amplitude, monochrome)
 
+    /** Interaction only. Sample the prepared display-space patch at the four
+     * bilinear taps of each reduced pixel, keeping the original phase and seed. */
+    fun reducedPreview(width: Int, height: Int, originalWidth: Int, originalHeight: Int): NativeGrain8Patch {
+        require(width in 1..640 && height in 1..640 && width <= originalWidth && height <= originalHeight)
+        val side = maxOf(width, height)
+        val patch = ByteArray(side * side * 3)
+        fun axis(i: Int, source: Int, target: Int) =
+            ((i + .5) * source / target - .5).coerceIn(0.0, source - 1.0)
+        val xs = DoubleArray(width) { axis(it, originalWidth, width) }
+        for (y in 0 until height) {
+            val fy = axis(y, originalHeight, height)
+            val row = fy.toInt()
+            val a = row % period * patchWidth
+            val b = (row + 1) % period * patchWidth
+            val v = fy - row
+            for (x in 0 until width) {
+                val col = xs[x].toInt()
+                val l = col % period
+                val r = (col + 1) % period
+                val u = xs[x] - col
+                for (c in 0..2) {
+                    val al = pixels[(a+l)*3+c].toInt() and 255
+                    val ar = pixels[(a+r)*3+c].toInt() and 255
+                    val bl = pixels[(b+l)*3+c].toInt() and 255
+                    val br = pixels[(b+r)*3+c].toInt() and 255
+                    val top = al + (ar-al)*u
+                    val bottom = bl + (br-bl)*u
+                    patch[(y*side+x)*3+c] = (top + (bottom-top)*v + .5).toInt().toByte()
+                }
+            }
+        }
+        return NativeGrain8Patch(patch, side, side, side, amplitude, !monochrome)
+    }
+
     /**
      * Bridge from the film core's normalized internal encoded RGB to the Q15
      * grain node. This performs no ICC conversion: input and output stay in

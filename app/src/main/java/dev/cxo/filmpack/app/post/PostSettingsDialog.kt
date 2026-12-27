@@ -165,7 +165,7 @@ fun createPostSettingsDialog(
         }, LinearLayout.LayoutParams(0, dp(64), 1f))
         addView(CatalogGlassButton(activity, environment, true).apply {
             text = "应用"; tag = "post_apply"; setOnClickListener {
-                onApply(PostEditingSettings(development, edge)); dialog.dismiss()
+                onApply(current.copy(development = development, edge = edge)); dialog.dismiss()
             }
         }, LinearLayout.LayoutParams(0, dp(64), 1f))
     }

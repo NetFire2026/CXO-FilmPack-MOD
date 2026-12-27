@@ -713,3 +713,25 @@ val indigoFilmProbe = tasks.register<JavaExec>("indigoFilmProbe") {
         "ColorModeArgentiqueKodakPortra400", "../indigo-probe", "4",
     ))
 }
+
+val verifyPerspectiveMath = tasks.register<JavaExec>("verifyPerspectiveMath") {
+    dependsOn(verification.classesTaskName)
+    classpath = verification.runtimeClasspath
+    mainClass.set("dev.cxo.filmpack.core.PerspectiveMathVerificationKt")
+}
+
+val verifySuperResPlan = tasks.register<JavaExec>("verifySuperResPlan") {
+    dependsOn(verification.classesTaskName)
+    classpath = verification.runtimeClasspath
+    mainClass.set("dev.cxo.filmpack.core.SuperResPlanVerificationKt")
+}
+
+val verifyNoiseAndBokehMath = tasks.register<JavaExec>("verifyNoiseAndBokehMath") {
+    dependsOn(verification.classesTaskName)
+    classpath = verification.runtimeClasspath
+    mainClass.set("dev.cxo.filmpack.core.NoiseAndBokehMathVerificationKt")
+}
+
+tasks.named("check") {
+    dependsOn(verifyPerspectiveMath, verifySuperResPlan, verifyNoiseAndBokehMath)
+}

@@ -90,3 +90,15 @@ Java_dev_cxo_filmpack_core_NativePostBridge_applyLinearQ15(
 extern "C" JNIEXPORT void JNICALL
 Java_dev_cxo_filmpack_core_NativePostBridge_applyGains(
     JNIEnv*, jobject, jshortArray, jshortArray, jshortArray, jshortArray, jshortArray) { }
+
+// ncnn Vulkan bridge is arm64-v8a only; other ABIs stay on ONNX Runtime CPU.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_cxo_filmpack_app_NcnnBridge_nativeAvailable(JNIEnv*, jclass) { return JNI_FALSE; }
+extern "C" JNIEXPORT jlong JNICALL
+Java_dev_cxo_filmpack_app_NcnnBridge_nativeCreate(
+    JNIEnv*, jclass, jstring, jstring, jint, jboolean, jboolean) { return 0; }
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_cxo_filmpack_app_NcnnBridge_nativeRun(
+    JNIEnv*, jclass, jlong, jobject, jobject, jint, jint, jint, jint, jint, jint) { return -100; }
+extern "C" JNIEXPORT void JNICALL
+Java_dev_cxo_filmpack_app_NcnnBridge_nativeClose(JNIEnv*, jclass, jlong) { }

@@ -3,29 +3,53 @@ package dev.cxo.filmpack.app.post
 import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Bitmap
+import dev.cxo.filmpack.app.ExperimentalLab
+import dev.cxo.filmpack.app.ExperimentalRecipeCodec
+import dev.cxo.filmpack.app.ExperimentalSettings
 import dev.cxo.filmpack.core.PostProcessSettings
 import dev.cxo.filmpack.core.ToneCurvePreset
+import org.json.JSONObject
 
 /** Immutable settings captured together for each preview and export. */
 data class PostEditingSettings(
     val development: PostProcessSettings = PostProcessSettings(),
     val edge: EdgeDefectSettings = EdgeDefectSettings(),
+    val lens: dev.cxo.filmpack.app.LensRecipe? = null,
+    val experimental: ExperimentalSettings = ExperimentalSettings(),
 ) {
     val isIdentity: Boolean get() = development.isIdentity && (edge.id.isEmpty() || edge.intensity == 0)
+    val hasExperimentalEdits: Boolean get() = (lens?.isActive == true) || !experimental.isIdentity
     fun save(p: SharedPreferences) {
         val d=development
-        p.edit().putFloat("post.ev",d.exposureEv).putInt("post.brightness",d.brightness)
+        val editor = p.edit().putFloat("post.ev",d.exposureEv).putInt("post.brightness",d.brightness)
             .putInt("post.contrast",d.contrast).putInt("post.temperature",d.temperature)
             .putInt("post.tint",d.tint).putInt("post.hue",d.hue).putInt("post.saturation",d.saturation)
             .putInt("post.vibrance",d.vibrance).putInt("post.highlights",d.highlights)
             .putInt("post.shadows",d.shadows).putInt("post.whites",d.whites).putInt("post.blacks",d.blacks)
             .putString("post.curve",d.curve.name).putString("post.edge.id",edge.id)
             .putInt("post.edge.intensity",edge.intensity).putString("post.edge.position",edge.position.name)
-            .putLong("post.edge.seed",edge.seed).apply()
+            .putLong("post.edge.seed",edge.seed)
+        if (ExperimentalLab.isAvailable) {
+            if (lens != null) editor.putString("post.lens", ExperimentalRecipeCodec.encodeLens(lens).toString())
+            else editor.remove("post.lens")
+            if (!experimental.isIdentity) editor.putString("post.experimental", ExperimentalRecipeCodec.encodeExperimental(experimental).toString())
+            else editor.remove("post.experimental")
+        }
+        editor.apply()
     }
     companion object {
         fun read(p: SharedPreferences): PostEditingSettings {
             fun value(k:String)=p.getInt("post.$k",0).coerceIn(-100,100)
+            val lens = if (ExperimentalLab.isAvailable) {
+                p.getString("post.lens", null)?.let { raw ->
+                    runCatching { ExperimentalRecipeCodec.decodeLens(JSONObject(raw)) }.getOrNull()
+                }
+            } else null
+            val experimental = if (ExperimentalLab.isAvailable) {
+                p.getString("post.experimental", null)?.let { raw ->
+                    runCatching { ExperimentalRecipeCodec.decodeExperimental(JSONObject(raw)) }.getOrNull()
+                } ?: ExperimentalSettings()
+            } else ExperimentalSettings()
             return PostEditingSettings(PostProcessSettings(
                 exposureEv=p.getFloat("post.ev",0f).takeIf {it.isFinite()}?.coerceIn(-3f,3f) ?: 0f,
                 brightness=value("brightness"),contrast=value("contrast"),temperature=value("temperature"),
@@ -35,7 +59,9 @@ data class PostEditingSettings(
                 curve=ToneCurvePreset.entries.firstOrNull {it.name==p.getString("post.curve","")} ?: ToneCurvePreset.LINEAR),
                 EdgeDefectSettings(p.getString("post.edge.id","") ?: "",p.getInt("post.edge.intensity",50).coerceIn(0,100),
                     EdgePosition.entries.firstOrNull {it.name==p.getString("post.edge.position","")} ?: EdgePosition.ALL,
-                    p.getLong("post.edge.seed",0)))
+                    p.getLong("post.edge.seed",0)),
+                lens = lens,
+                experimental = experimental)
         }
     }
 }
