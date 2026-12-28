@@ -15,11 +15,11 @@ import kotlinx.coroutines.CancellationException as CoroutineCancellationExceptio
 class ModelStoreAndVersionTest : InstrumentationTestCase() {
 
     fun testExperimentalVersionAndContractDefaults() {
-        check(BuildConfig.VERSION_NAME == "1.2.0") {
-            "Expected performance depthLab versionName 1.2.0, got ${BuildConfig.VERSION_NAME}"
+        check(BuildConfig.VERSION_NAME == "2.0.0") {
+            "Expected performance depthLab versionName 2.0.0, got ${BuildConfig.VERSION_NAME}"
         }
-        check(BuildConfig.VERSION_CODE == 36) {
-            "Expected performance depthLab versionCode 36, got ${BuildConfig.VERSION_CODE}"
+        check(BuildConfig.VERSION_CODE == 41) {
+            "Expected performance depthLab versionCode 41, got ${BuildConfig.VERSION_CODE}"
         }
         check(ExperimentalLab.isAvailable) { "Expected ExperimentalLab.isAvailable == true in depthLab" }
 

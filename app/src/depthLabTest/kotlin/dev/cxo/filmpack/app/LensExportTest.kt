@@ -18,7 +18,8 @@ class LensExportTest : InstrumentationTestCase() {
             val recipe = PhotoRecipe(post=post)
             val store = PhotoLibraryStore(context,dir)
             store.load()
-            store.save(listOf(LibraryPhoto("t","file:///test","test",false,10,true,recipe)))
+            val photoFile = File(dir,"test").apply { writeBytes(ByteArray(8)) }
+            store.save(listOf(LibraryPhoto("t","file://${photoFile.absolutePath}","test",false,10,true,recipe)))
             check(PhotoLibraryStore(context,dir).load().single().recipe == recipe)
             check(CopySettingsMask().apply(recipe,PhotoRecipe()).post == post)
             check(CopySettingsMask(includePost=false).apply(recipe,PhotoRecipe()).post.lens == null)

@@ -38,7 +38,13 @@ class BundledModelsTest : InstrumentationTestCase() {
                                 "face_landmarks" -> 468 * 3
                                 "person_seg" -> 512 * 512
                                 "face_parsing" -> 19 * 512 * 512
-                                "super_res" -> 3 * 1024 * 1024
+                                // The bundled super-res model is the 4x PurePhoto-SPAN, whose
+                                // output follows its input size (e.g. 224 -> 896), unlike the
+                                // retired fixed-1024 sr_x2_512. Assert the shape it actually ran.
+                                "super_res" -> {
+                                    val shape = output.info.shape
+                                    (shape[1] * shape[2] * shape[3]).toInt()
+                                }
                                 else -> 3 * 512 * 512
                             }
                             assertEquals(spec.id, expected, values.remaining())

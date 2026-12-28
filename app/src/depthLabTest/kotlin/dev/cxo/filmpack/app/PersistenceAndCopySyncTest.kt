@@ -20,9 +20,9 @@ class PersistenceAndCopySyncTest : InstrumentationTestCase() {
         val context = instrumentation.targetContext
         assertTrue("Expected ExperimentalLab available in performance depthLab build", ExperimentalLab.isAvailable)
         val pkg = context.packageManager.getPackageInfo(context.packageName, 0)
-        assertEquals("1.2.0", pkg.versionName)
+        assertEquals("2.0.0", pkg.versionName)
         val code = if (Build.VERSION.SDK_INT >= 28) pkg.longVersionCode else @Suppress("DEPRECATION") pkg.versionCode.toLong()
-        assertEquals(36L, code)
+        assertEquals(41L, code)
         val lenses = ExperimentalLab.facade.availableLenses()
         assertEquals(6, lenses.size)
         assertTrue(lenses.any { it.id == "SUMMILUX_50" })
@@ -33,6 +33,8 @@ class PersistenceAndCopySyncTest : InstrumentationTestCase() {
         val context = instrumentation.targetContext
         val dir = File(context.cacheDir, "v110-compat-${System.nanoTime()}").apply { mkdirs() }
         try {
+            // load() drops file:// entries whose target is unreadable, so the fixture must be a real file.
+            val legacyFile = File(dir, "old.jpg").apply { writeBytes(ByteArray(8)) }
             val catalog = File(dir, "photo-library-v1.json")
             catalog.writeText(
                 """
@@ -41,7 +43,7 @@ class PersistenceAndCopySyncTest : InstrumentationTestCase() {
                   "photos": [
                     {
                       "id": "p1",
-                      "uri": "file:///sdcard/DCIM/old.jpg",
+                      "uri": "file://${legacyFile.absolutePath}",
                       "displayName": "old.jpg",
                       "isRaw": false,
                       "addedAt": 12345,
@@ -112,7 +114,9 @@ class PersistenceAndCopySyncTest : InstrumentationTestCase() {
                         contrast = 12,
                         curve = ToneCurvePreset.entries.last(),
                     ),
-                    edge = EdgeDefectSettings("border", 65, EdgePosition.BOTTOM, 42L),
+                    // Must be an edge id shipped by assets/edge-defects/catalog.json;
+                    // load() switches off ids this build no longer ships.
+                    edge = EdgeDefectSettings("fuitelum1", 65, EdgePosition.BOTTOM, 42L),
                     lens = LensRecipe(
                         profile = "ZEISS_BIOTAR",
                         aperture = 1.4f,
@@ -198,9 +202,11 @@ class PersistenceAndCopySyncTest : InstrumentationTestCase() {
                 ),
             )
 
+            // load() drops file:// entries whose target is unreadable, so the fixture must be a real file.
+            val photoFile = File(dir, "r1.dng").apply { writeBytes(ByteArray(8)) }
             val store = PhotoLibraryStore(context, dir)
             store.load()
-            store.save(listOf(LibraryPhoto("r1", "file:///r1.dng", "r1.dng", true, 100L, true, fullRecipe)))
+            store.save(listOf(LibraryPhoto("r1", "file://${photoFile.absolutePath}", "r1.dng", true, 100L, true, fullRecipe)))
             val reloaded = PhotoLibraryStore(context, dir).load().single().recipe
             assertEquals(fullRecipe, reloaded)
 

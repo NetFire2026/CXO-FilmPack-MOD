@@ -323,12 +323,15 @@ class Gate2BoundaryAndStressTest : InstrumentationTestCase() {
 
         ExperimentalLinearFrame(16, 12, channels = 3, cacheDir = context.cacheDir).use { small ->
             small.fill(0.25f)
-            // Missing sr_x2_512.onnx with detail = NaN must fall back to Lanczos-3 + emit SUPERRES_MODEL_MISSING without NaN
+            // Missing super-res model with detail = NaN must fall back to Lanczos-3 + emit
+            // SUPERRES_MODEL_MISSING without NaN. Models ship inside the APK now, so force
+            // the missing case through the resolver hook.
             val missing = SuperResEngine.apply(
                 context = context,
                 frame = small,
                 config = SuperResConfig(enabled = true, detail = Float.NaN),
                 interactive = false,
+                resolveModel = { _, _ -> null },
             )
             check(missing.diagnostics.any { it.code == DiagnosticCodes.SUPERRES_MODEL_MISSING })
             missing.value.use { out ->
@@ -490,9 +493,11 @@ class Gate2BoundaryAndStressTest : InstrumentationTestCase() {
             val nonRaw = DenoiseEngine.apply(context, frame, cfg, isCameraBayerRaw = false, interactive = false)
             check(nonRaw.value === frame && nonRaw.diagnostics.any { it.code == DiagnosticCodes.DENOISE_NON_RAW_SKIPPED })
 
+            // Models ship inside the APK now; force the missing-model path via the resolver hook.
             for (m in DenoiseModel.entries) {
                 val missing = DenoiseEngine.apply(
                     context, frame, cfg.copy(model = m), isCameraBayerRaw = true, interactive = false,
+                    resolveModel = { _, _ -> null },
                 )
                 check(missing.value === frame && missing.diagnostics.any { it.code == DiagnosticCodes.DENOISE_MODEL_MISSING })
             }
@@ -779,6 +784,9 @@ class Gate2BoundaryAndStressTest : InstrumentationTestCase() {
         val context = instrumentation.targetContext
         val dir = File(context.cacheDir, "legacy-corrupt-${System.nanoTime()}").apply { mkdirs() }
         try {
+            // load() drops file:// entries whose target is unreadable, so the fixture must be real files.
+            val legacyJpg = File(dir, "IMG_0001.JPG").apply { writeBytes(ByteArray(8)) }
+            val legacyDng = File(dir, "IMG_0002.DNG").apply { writeBytes(ByteArray(8)) }
             val catalog = File(dir, "photo-library-v1.json")
             catalog.writeText(
                 """
@@ -787,7 +795,7 @@ class Gate2BoundaryAndStressTest : InstrumentationTestCase() {
                   "photos": [
                     {
                       "id": "legacy-minimal",
-                      "uri": "file:///DCIM/IMG_0001.JPG",
+                      "uri": "file://${legacyJpg.absolutePath}",
                       "displayName": "IMG_0001.JPG",
                       "isRaw": false,
                       "addedAt": 1000,
@@ -799,7 +807,7 @@ class Gate2BoundaryAndStressTest : InstrumentationTestCase() {
                     },
                     {
                       "id": "corrupt-enums",
-                      "uri": "file:///DCIM/IMG_0002.DNG",
+                      "uri": "file://${legacyDng.absolutePath}",
                       "displayName": "IMG_0002.DNG",
                       "isRaw": true,
                       "addedAt": 2000,
@@ -915,7 +923,9 @@ class Gate2BoundaryAndStressTest : InstrumentationTestCase() {
                 grain = GrainSettings(enabled = true, identifier = "g-src", intensity = 90),
                 post = PostEditingSettings(
                     development = PostProcessSettings(exposureEv = 1.25f, contrast = 15),
-                    edge = EdgeDefectSettings(id = "leak", intensity = 70, position = EdgePosition.TOP, seed = 9L),
+                    // Must be an edge id shipped by assets/edge-defects/catalog.json;
+                    // load() switches off ids this build no longer ships.
+                    edge = EdgeDefectSettings(id = "fuitelum1", intensity = 70, position = EdgePosition.TOP, seed = 9L),
                     lens = LensRecipe("ZEISS_BIOTAR", 1.4f, 0.3f, 0.7f, enabled = true, dofWidth = 0.22f),
                     experimental = ExperimentalSettings(
                         portrait = PortraitConfig(enabled = true, smooth = 60, acne = 20),
@@ -1016,7 +1026,8 @@ class Gate2BoundaryAndStressTest : InstrumentationTestCase() {
                         check(applied.post.experimental.sheetVertical == src.post.experimental.sheetVertical)
                     }
                 }
-                LibraryPhoto("m-$idx", "file:///m-$idx.dng", "m-$idx.dng", true, 100L + idx, true, applied)
+                val photoFile = File(dir, "m-$idx.dng").apply { writeBytes(ByteArray(8)) }
+                LibraryPhoto("m-$idx", "file://${photoFile.absolutePath}", "m-$idx.dng", true, 100L + idx, true, applied)
             }
 
             // Full PhotoLibraryStore save/load round-trip across all 10 masked recipes
