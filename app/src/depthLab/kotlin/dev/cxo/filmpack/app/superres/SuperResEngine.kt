@@ -6,6 +6,8 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
 import android.content.Context
+import android.util.Log
+import dev.cxo.filmpack.app.DebugFlags
 import dev.cxo.filmpack.app.DiagnosticCodes
 import dev.cxo.filmpack.app.DiagnosticSeverity
 import dev.cxo.filmpack.app.ExperimentalDiagnostic
@@ -15,6 +17,7 @@ import dev.cxo.filmpack.app.StageResult
 import dev.cxo.filmpack.app.SuperResConfig
 import dev.cxo.filmpack.app.models.ModelStore
 import dev.cxo.filmpack.app.models.ResolvedModel
+import dev.cxo.filmpack.app.PerformanceTiming
 import java.io.Closeable
 import java.io.File
 import java.nio.FloatBuffer
@@ -257,11 +260,26 @@ internal object SuperResEngine {
         progress: (Double) -> Unit = {},
         resolveModel: (Context, dev.cxo.filmpack.app.models.ModelSpec) -> ResolvedModel? = ModelStore::resolve,
         tileModelOverride: SuperResTileModel? = null,
+        exportMaxEdge: Int = Int.MAX_VALUE,
     ): StageResult<ExperimentalLinearFrame> {
         if (cancelled()) throw CancellationException("AI 超分已取消")
         val clamped = config.clamped()
         if (interactive || !clamped.isActive) {
             return StageResult(frame)
+        }
+        // Size-limited exports cannot benefit from an upscaling-only stage:
+        // plan.output would exceed the requested long edge and get discarded.
+        if (exportMaxEdge < Int.MAX_VALUE && exportMaxEdge <= max(frame.width, frame.height)) {
+            val diag = ExperimentalDiagnostic.emit(
+                ExperimentalDiagnosticItem(
+                    code = DiagnosticCodes.SUPERRES_EXPORT_DOWNSCALE_SKIPPED,
+                    stage = STAGE_NAME,
+                    severity = DiagnosticSeverity.INFO,
+                    userMessage = "限尺寸导出已跳过 AI 超分（目标长边 ${exportMaxEdge}px ≤ 当前 ${max(frame.width, frame.height)}px）",
+                    detail = "exportMaxEdge=$exportMaxEdge frame=${frame.width}x${frame.height}",
+                ),
+            )
+            return StageResult(frame, listOf(diag))
         }
 
         val plan = SuperResPlan.plan(frame.width, frame.height)
@@ -299,7 +317,7 @@ internal object SuperResEngine {
             val spanResolved = spanSpec?.let { resolveModel(context, it) }
             if (spanResolved != null) {
                 val spanModel = try {
-                    PurePhotoSpanEngine.openModel(context, spanResolved)
+                    PurePhotoSpanEngine.acquireModel(context, spanResolved, diagnostics)
                 } catch (t: Throwable) {
                     ExperimentalDiagnostic.rethrowIfCancellation(t)
                     diagnostics += ExperimentalDiagnostic.emit(
@@ -315,15 +333,41 @@ internal object SuperResEngine {
                     null
                 }
                 if (spanModel != null) {
+                    var modelInput = frame
+                    var ownsModelInput = false
                     try {
+                        // Target-aware SPAN: the 4x model multiplies pixels by 16, so when
+                        // the plan caps output at 50MP the model only needs ~plan.output/4
+                        // input pixels (≈3.1MP for 24MP->50MP), not the full 24MP grid.
+                        // The Lanczos detail base still comes from the original [frame].
+                        if (DebugFlags.flag("debug.cxo.sr.target_aware", true) && plan.needsDownscaleCap) {
+                            val srW = max(2, (plan.outputWidth + 3) / 4)
+                            val srH = max(2, (plan.outputHeight + 3) / 4)
+                            if (srW < frame.width && srH < frame.height) {
+                                val tDown = System.nanoTime()
+                                modelInput = Lanczos3Resampler.resize(frame, srW, srH, cacheDir, cancelled)
+                                ownsModelInput = true
+                                val tiles = ((srW + 479) / 480) * ((srH + 479) / 480)
+                                PerformanceTiming.log(
+                                    "SR_TARGET_AWARE src=${frame.width}x${frame.height} " +
+                                        "srInput=${srW}x${srH} planOut=${plan.outputWidth}x${plan.outputHeight} " +
+                                        "tiles=$tiles downscale=${(System.nanoTime() - tDown) / 1_000_000L}ms",
+                                )
+                                Log.i(
+                                    "CXOSR",
+                                    "SR_TARGET_AWARE enabled (setprop debug.cxo.sr.target_aware 0 to A/B)",
+                                )
+                            }
+                        }
                         val spanResult = PurePhotoSpanEngine.apply(
-                            frame = frame,
+                            frame = modelInput,
                             config = clamped,
                             plan = plan,
                             model = spanModel,
                             cacheDir = cacheDir,
                             cancelled = cancelled,
                             progress = progress,
+                            baseFrame = frame,
                         )
                         return if (diagnostics.isEmpty()) {
                             spanResult
@@ -344,7 +388,8 @@ internal object SuperResEngine {
                         )
                         return StageResult(frame, diagnostics)
                     } finally {
-                        runCatching { spanModel.close() }
+                        if (ownsModelInput) runCatching { modelInput.close() }
+                        // Cached session stays alive across exports.
                     }
                 }
             }

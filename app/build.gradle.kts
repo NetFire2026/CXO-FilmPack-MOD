@@ -283,15 +283,25 @@ for (type in listOf("debug", "stable", "perf")) {
         "proxy", "body_pose", "person_seg", "face_landmarks", "face_parsing_512",
         "skin_retouch_512", "purephoto_span_x4", "drunet_rgb_512", "nafnet_rgb_512",
     ).map { inputsDir.resolve("$it.onnx") }
-    val ncnnModels = listOf("purephoto_span_x4", "drunet_rgb_512")
+    val ncnnRequired = listOf("purephoto_span_x4", "drunet_rgb_512")
         .flatMap { base -> listOf("$base.ncnn.param", "$base.ncnn.bin") }
         .map { inputsDir.resolve(it) }
-        .filter { it.exists() }
+    // Do not let `exists()` silently drop GPU assets: without them both AI engines
+    // fall back to ONNX Runtime CPU (several times slower on 24MP exports).
+    val ncnnModels = ncnnRequired.filter { it.exists() }
     val stageDepth = tasks.register<StageProductFilmAssets>("stageDepthModelFor$type") {
         (models + ncnnModels).forEach { inputs.file(it) }
         from(models + ncnnModels)
         assetsDirectory.set(layout.buildDirectory.dir("depthLabAssets/$type"))
         into(assetsDirectory)
+        doFirst {
+            val missing = ncnnRequired.filter { !it.isFile || it.length() <= 0L }
+            check(missing.isEmpty()) {
+                "Missing ncnn Vulkan assets for $type in ${inputsDir.absolutePath}: " +
+                    missing.joinToString { it.name } +
+                    ". AI denoise/super-res would silently fall back to ORT CPU."
+            }
+        }
     }
     androidComponents.onVariants(androidComponents.selector().withBuildType(type)) { variant ->
         variant.sources.assets?.addGeneratedSourceDirectory(stageDepth) { it.assetsDirectory }
@@ -300,6 +310,9 @@ for (type in listOf("debug", "stable", "perf")) {
 }
 
 val testAar = providers.gradleProperty("cxoDepthTestAar").orNull
+if (depthLab != null && android.testBuildType == "debug") {
+    android.sourceSets.getByName("androidTest").kotlin.srcDir("src/depthLabTest/kotlin")
+}
 if (android.testBuildType == "stable") {
     android.sourceSets.getByName("androidTest").kotlin.srcDirs("src/depthTest/kotlin", "src/depthLabTest/kotlin")
 } else if (testAar != null || (depthLab != null && android.testBuildType == "perf")) {

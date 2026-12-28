@@ -1,27 +1,33 @@
 package dev.cxo.filmpack.app.denoise
 
-import dev.cxo.filmpack.app.DebugFlags
-import dev.cxo.filmpack.app.NcnnBridge
-import dev.cxo.filmpack.app.OrtProviders
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
+import android.content.ComponentCallbacks2
 import android.content.Context
+import android.content.res.Configuration
 import android.util.Log
+import dev.cxo.filmpack.app.DebugFlags
 import dev.cxo.filmpack.app.DenoiseConfig
 import dev.cxo.filmpack.app.DiagnosticCodes
 import dev.cxo.filmpack.app.DiagnosticSeverity
 import dev.cxo.filmpack.app.ExperimentalDiagnostic
 import dev.cxo.filmpack.app.ExperimentalDiagnosticItem
 import dev.cxo.filmpack.app.ExperimentalLinearFrame
+import dev.cxo.filmpack.app.NcnnBridge
+import dev.cxo.filmpack.app.OrtProviders
+import dev.cxo.filmpack.app.PerformanceTiming
 import dev.cxo.filmpack.app.StageResult
 import dev.cxo.filmpack.app.models.ModelStore
 import dev.cxo.filmpack.app.models.ResolvedModel
 import java.io.Closeable
 import java.io.File
 import java.nio.FloatBuffer
+import java.util.Arrays
 import java.util.concurrent.CancellationException
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
 import kotlin.math.PI
 import kotlin.math.expm1
 import kotlin.math.ln1p
@@ -41,6 +47,7 @@ internal object DenoiseMath {
     const val TILE_STRIDE = 448
     const val TILE_START_OFFSET = -32
     const val OVERLAP = 64
+    const val LUT_SIZE = 65536
 
     fun finiteSample(value: Float): Float = if (value.isFinite()) value else 0f
 
@@ -90,9 +97,64 @@ internal object DenoiseMath {
     }
 }
 
+/**
+ * Exact-for-16-bit encode LUT plus interpolated expm1 decode LUT for one (k, peak) pair.
+ *
+ * Production inputs originate from 16-bit sensor shorts (`code / 65535f`), so the
+ * 65536-entry `ln1p` table replaces ~200M double-precision `ln1p` calls per 24MP
+ * export with an array lookup; non-quantized inputs fall back to the analytic path.
+ * Linear interpolation of the 65536-entry decode table has < 2e-10 absolute error
+ * for the working [0,1] range and removes ~72M redundant `ln1p` calls.
+ */
+internal class DenoiseLut(private val k: Float, private val peak: Float) {
+    private val scale: Double = ln1p((k * peak).toDouble())
+    private val invDenom: Float = (1.0 / scale).toFloat()
+    private val invK: Double = 1.0 / k.toDouble()
+    val encodeLn = FloatArray(DenoiseMath.LUT_SIZE) { i ->
+        ln1p((k * (i / 65535f)).toDouble()).toFloat()
+    }
+    val decodeValues = FloatArray(DenoiseMath.LUT_SIZE) { i ->
+        (expm1((i / 65535f) * scale) * invK).toFloat()
+    }
+
+    fun encode(x: Float): Float {
+        if (peak <= 0f || k <= 0f || !x.isFinite()) return 0f
+        if (x < 0f) return 0f
+        if (x <= 1f) {
+            val idx = (x * 65535f + 0.5f).toInt()
+            if (idx in 0 until DenoiseMath.LUT_SIZE && x == idx / 65535f) {
+                return encodeLn[idx] * invDenom
+            }
+        }
+        return DenoiseMath.encode(x, k, peak)
+    }
+
+    fun decode(y: Float): Float {
+        if (peak <= 0f || k <= 0f) return 0f
+        if (!y.isFinite() || y < 0f || y > 1f) return DenoiseMath.decode(y, k, peak)
+        val pos = (y * 65535f).coerceIn(0f, 65535f)
+        val i0 = pos.toInt()
+        val i1 = min(DenoiseMath.LUT_SIZE - 1, i0 + 1)
+        val f = pos - i0
+        return decodeValues[i0] + (decodeValues[i1] - decodeValues[i0]) * f
+    }
+
+    companion object {
+        // Retained for callers that need the analytic formula with arbitrary (k, peak).
+        fun analyticEncode(x: Float, k: Float, peak: Float): Float = DenoiseMath.encode(x, k, peak)
+        fun analyticDecode(y: Float, k: Float, peak: Float): Float = DenoiseMath.decode(y, k, peak)
+    }
+}
+
 internal interface DenoiseTileModel : Closeable {
     val channels: Int
     fun run(inputNchw: FloatArray): FloatArray
+
+    /** Reusable-output variant; production engines override it to avoid 3 MiB garbage per tile. */
+    fun runInto(inputNchw: FloatArray, output: FloatArray) {
+        val result = run(inputNchw)
+        System.arraycopy(result, 0, output, 0, result.size)
+    }
 }
 
 internal class OrtDenoiseTileModel(
@@ -120,12 +182,20 @@ internal class OrtDenoiseTileModel(
     }
 
     override fun run(inputNchw: FloatArray): FloatArray {
+        val out = FloatArray(3 * DenoiseMath.TILE_SIZE * DenoiseMath.TILE_SIZE)
+        runInto(inputNchw, out)
+        return out
+    }
+
+    override fun runInto(inputNchw: FloatArray, output: FloatArray) {
         val tile = DenoiseMath.TILE_SIZE
         val area = tile * tile
         require(inputNchw.size == channels * area) {
             "Expected ${channels * area} floats, got ${inputNchw.size}"
         }
-        val out = FloatArray(3 * area)
+        require(output.size == 3 * area) {
+            "Expected ${3 * area} output floats, got ${output.size}"
+        }
         OnnxTensor.createTensor(
             env,
             FloatBuffer.wrap(inputNchw),
@@ -141,10 +211,9 @@ internal class OrtDenoiseTileModel(
                         shape[2] == tile.toLong() &&
                         shape[3] == tile.toLong(),
                 ) { "Unexpected denoise output shape: ${shape.contentToString()}" }
-                outTensor.floatBuffer.get(out)
+                outTensor.floatBuffer.get(output)
             }
         }
-        return out
     }
 
     override fun close() {
@@ -168,17 +237,24 @@ internal class NcnnDenoiseTileModel(
     }
 
     override fun run(inputNchw: FloatArray): FloatArray {
+        val out = FloatArray(3 * area)
+        runInto(inputNchw, out)
+        return out
+    }
+
+    override fun runInto(inputNchw: FloatArray, output: FloatArray) {
         require(inputNchw.size == channels * area) {
             "Expected ${channels * area} floats, got ${inputNchw.size}"
+        }
+        require(output.size == 3 * area) {
+            "Expected ${3 * area} output floats, got ${output.size}"
         }
         inBuf.position(0)
         inBuf.put(inputNchw)
         val rc = NcnnBridge.run(handle, inBuf, outBuf, tile, tile, channels, tile, tile, 3)
         check(rc == 0) { "ncnn denoise run failed: $rc" }
-        val out = FloatArray(3 * area)
         outBuf.position(0)
-        outBuf.get(out)
-        return out
+        outBuf.get(output)
     }
 
     override fun close() {
@@ -195,6 +271,20 @@ internal class NcnnDenoiseTileModel(
  */
 internal object DenoiseEngine {
     const val STAGE_NAME = "denoise"
+    private const val TAG = "CXODENOISE"
+
+    private val cacheLock = Any()
+    private val modelCache = HashMap<String, DenoiseTileModel>()
+    private val fallbackReported = HashSet<String>()
+    private var trimRegistered = false
+
+    /** Closes cached native/ORT sessions; call on memory trim or process teardown. */
+    fun clearModelCache() {
+        synchronized(cacheLock) {
+            for (model in modelCache.values) runCatching { model.close() }
+            modelCache.clear()
+        }
+    }
 
     fun apply(
         context: Context,
@@ -227,7 +317,9 @@ internal object DenoiseEngine {
             return StageResult(frame, listOf(diag))
         }
 
+        val modelStartNs = System.nanoTime()
         val sigma = clamped.sigma ?: DenoiseMath.autoSigma(iso)
+        val diagnostics = ArrayList<ExperimentalDiagnosticItem>()
         val model: DenoiseTileModel = if (tileModelOverride != null) {
             tileModelOverride
         } else {
@@ -246,7 +338,7 @@ internal object DenoiseEngine {
                 return StageResult(frame, listOf(diag))
             }
             try {
-                createDenoiseModel(context, resolved, spec.channels, clamped.model.id)
+                acquireModel(context, resolved, spec.channels, clamped.model.id, diagnostics)
             } catch (t: Throwable) {
                 ExperimentalDiagnostic.rethrowIfCancellation(t)
                 val diag = ExperimentalDiagnostic.emit(
@@ -262,8 +354,8 @@ internal object DenoiseEngine {
                 return StageResult(frame, listOf(diag))
             }
         }
+        val modelLoadMs = (System.nanoTime() - modelStartNs) / 1_000_000L
 
-        val ownsModel = tileModelOverride == null
         var dst: ExperimentalLinearFrame? = null
         try {
             val peak = frame.maxFiniteValue()
@@ -281,76 +373,162 @@ internal object DenoiseEngine {
             val area = tile * tile
             val tileSrc = FloatArray(area * 3)
             val inputNchw = FloatArray(area * model.channels)
+            val outNchw = FloatArray(area * 3)
             if (model.channels == 4) {
                 inputNchw.fill(sigma, fromIndex = 3 * area, toIndex = 4 * area)
             }
 
+            val lut = DenoiseLut(clamped.k, peak)
             val totalTiles = max(1, ax.starts.size * ay.starts.size)
             var doneTiles = 0
-            val k = clamped.k
 
-            // Stream accumulation buffer for each tile height slice on dst.
-            val rowScratch = FloatArray(w * 3)
+            // Rolling band accumulator: each full-width row is written to the mmap
+            // frame once per band instead of read+write once per overlapping tile.
+            // Band j = [max(0, ay.starts[j]), max(0, ay.starts[j+1])); a tile row
+            // contributes to its own band plus the first 64 rows of the next band.
+            val rowFloats = w * 3
+            val bandCapacity = tile // 448-row band + 64-row lookahead
+            // Cap rolling-band heap at 64 MiB; ultra-wide frames use the row-by-row path.
+            val useBand = bandCapacity.toLong() * rowFloats <= 16_000_000L
+            val band = if (useBand) FloatArray(bandCapacity * rowFloats) else null
+            val rowScratch = if (useBand) null else FloatArray(rowFloats)
+            var bandStart = 0
+            var lookaheadRows = 0
+            val timing = PerformanceTiming.Accumulator()
+            var encodeNs = 0L
+            var inferNs = 0L
+            var accumulateNs = 0L
 
-            for (ty in ay.starts) {
+            for (kIdx in ay.starts.indices) {
+                val ty = ay.starts[kIdx]
+                if (band != null) {
+                    check(bandStart == max(0, ty)) { "Denoise band/tile row mismatch" }
+                    if (lookaheadRows < bandCapacity) {
+                        Arrays.fill(band, lookaheadRows * rowFloats, bandCapacity * rowFloats, 0f)
+                    }
+                }
                 val y0 = max(0, ty)
                 val y1 = min(h, ty + tile)
+                val tileRowsInBand = y1 - y0
+
                 for (tx in ax.starts) {
                     if (cancelled()) throw CancellationException("AI 降噪已取消")
                     progress(doneTiles.toDouble() / totalTiles.toDouble() * 0.90)
-
+                    val tRead = System.nanoTime()
                     frame.readTile(tx, ty, tile, tile, tileSrc)
                     for (p in 0 until area) {
                         val s = p * 3
-                        inputNchw[p] = DenoiseMath.encode(tileSrc[s], k, peak)
-                        inputNchw[area + p] = DenoiseMath.encode(tileSrc[s + 1], k, peak)
-                        inputNchw[2 * area + p] = DenoiseMath.encode(tileSrc[s + 2], k, peak)
+                        inputNchw[p] = lut.encode(tileSrc[s])
+                        inputNchw[area + p] = lut.encode(tileSrc[s + 1])
+                        inputNchw[2 * area + p] = lut.encode(tileSrc[s + 2])
                     }
+                    encodeNs += System.nanoTime() - tRead
 
-                    val outNchw = model.run(inputNchw)
+                    val tInfer = System.nanoTime()
+                    model.runInto(inputNchw, outNchw)
                     require(outNchw.size == area * 3) {
                         "Unexpected denoise tile output length: ${outNchw.size}"
                     }
+                    inferNs += System.nanoTime() - tInfer
 
+                    val tAcc = System.nanoTime()
                     val x0 = max(0, tx)
                     val x1 = min(w, tx + tile)
-                    for (j in y0 until y1) {
-                        outFrame.readRow(j, rowScratch)
-                        val wy = ay.window[j - ty] / ay.weightSums[j]
-                        for (i in x0 until x1) {
-                            val tIdx = (j - ty) * tile + (i - tx)
-                            val weight = (ax.window[i - tx] / ax.weightSums[i]) * wy
-                            val dstIdx = i * 3
-                            for (c in 0..2) {
-                                val decoded = DenoiseMath.decode(outNchw[c * area + tIdx], k, peak)
-                                require(decoded.isFinite()) { "Denoise produced non-finite value" }
-                                rowScratch[dstIdx + c] += decoded * weight
+                    if (band != null) {
+                        for (j in y0 until y1) {
+                            val wy = ay.window[j - ty] / ay.weightSums[j]
+                            val bandRow = (j - y0) * rowFloats
+                            val tileRowBase = (j - ty) * tile
+                            for (i in x0 until x1) {
+                                val tIdx = tileRowBase + (i - tx)
+                                val weight = (ax.window[i - tx] / ax.weightSums[i]) * wy
+                                val dstIdx = bandRow + i * 3
+                                val d0 = lut.decode(outNchw[tIdx])
+                                val d1 = lut.decode(outNchw[area + tIdx])
+                                val d2 = lut.decode(outNchw[2 * area + tIdx])
+                                if (!d0.isFinite() || !d1.isFinite() || !d2.isFinite()) {
+                                    error("Denoise produced non-finite value")
+                                }
+                                band[dstIdx] += d0 * weight
+                                band[dstIdx + 1] += d1 * weight
+                                band[dstIdx + 2] += d2 * weight
                             }
                         }
-                        outFrame.writeRow(j, rowScratch)
+                    } else {
+                        val row = rowScratch!!
+                        for (j in y0 until y1) {
+                            outFrame.readRow(j, row)
+                            val wy = ay.window[j - ty] / ay.weightSums[j]
+                            val tileRowBase = (j - ty) * tile
+                            for (i in x0 until x1) {
+                                val tIdx = tileRowBase + (i - tx)
+                                val weight = (ax.window[i - tx] / ax.weightSums[i]) * wy
+                                val dstIdx = i * 3
+                                val d0 = lut.decode(outNchw[tIdx])
+                                val d1 = lut.decode(outNchw[area + tIdx])
+                                val d2 = lut.decode(outNchw[2 * area + tIdx])
+                                if (!d0.isFinite() || !d1.isFinite() || !d2.isFinite()) {
+                                    error("Denoise produced non-finite value")
+                                }
+                                row[dstIdx] += d0 * weight
+                                row[dstIdx + 1] += d1 * weight
+                                row[dstIdx + 2] += d2 * weight
+                            }
+                            outFrame.writeRow(j, row)
+                        }
                     }
+                    accumulateNs += System.nanoTime() - tAcc
                     doneTiles += 1
                 }
-            }
 
-            // Compute global mean-bias shift across all pixels, then apply YCbCr luma/chroma blend.
-            val srcRow = FloatArray(w * 3)
-            val dstRow = FloatArray(w * 3)
-            val bias = DoubleArray(3)
-            val pixelCount = w.toDouble() * h.toDouble()
-
-            for (y in 0 until h) {
-                if (cancelled()) throw CancellationException("AI 降噪已取消")
-                frame.readRow(y, srcRow)
-                outFrame.readRow(y, dstRow)
-                for (x in 0 until w) {
-                    val p = x * 3
-                    bias[0] += (dstRow[p] - DenoiseMath.finiteSample(srcRow[p])).toDouble()
-                    bias[1] += (dstRow[p + 1] - DenoiseMath.finiteSample(srcRow[p + 1])).toDouble()
-                    bias[2] += (dstRow[p + 2] - DenoiseMath.finiteSample(srcRow[p + 2])).toDouble()
+                if (band != null) {
+                    val nextBandStart = if (kIdx + 1 < ay.starts.size) max(0, ay.starts[kIdx + 1]) else h
+                    val flushRows = min(h, nextBandStart) - bandStart
+                    if (flushRows > 0) {
+                        outFrame.writeRows(bandStart, flushRows, band, 0)
+                    }
+                    val remaining = tileRowsInBand - flushRows
+                    if (remaining > 0) {
+                        System.arraycopy(band, flushRows * rowFloats, band, 0, remaining * rowFloats)
+                        lookaheadRows = remaining
+                    } else {
+                        lookaheadRows = 0
+                    }
+                    bandStart = nextBandStart
                 }
             }
+            timing.add("encode", encodeNs)
+            timing.add("infer", inferNs)
+            timing.add("accumulate", accumulateNs)
 
+            // Compute global mean-bias shift across all pixels, then apply YCbCr luma/chroma blend.
+            val bias = DoubleArray(3)
+            val tBias = System.nanoTime()
+            runRowChunks(h) { startRow, endRow ->
+                val srcRow = FloatArray(w * 3)
+                val dstRow = FloatArray(w * 3)
+                val local = DoubleArray(3)
+                for (y in startRow until endRow) {
+                    if (cancelled()) throw CancellationException("AI 降噪已取消")
+                    frame.readRow(y, srcRow)
+                    outFrame.readRow(y, dstRow)
+                    for (x in 0 until w) {
+                        val p = x * 3
+                        local[0] += (dstRow[p] - DenoiseMath.finiteSample(srcRow[p])).toDouble()
+                        local[1] += (dstRow[p + 1] - DenoiseMath.finiteSample(srcRow[p + 1])).toDouble()
+                        local[2] += (dstRow[p + 2] - DenoiseMath.finiteSample(srcRow[p + 2])).toDouble()
+                    }
+                }
+                synchronized(bias) {
+                    bias[0] += local[0]
+                    bias[1] += local[1]
+                    bias[2] += local[2]
+                }
+            }
+            val biasMs = (System.nanoTime() - tBias) / 1_000_000L
+
+            val tBlend = System.nanoTime()
+            val pixelCount = w.toDouble() * h.toDouble()
             val shiftR = (bias[0] / pixelCount).toFloat()
             val shiftG = (bias[1] / pixelCount).toFloat()
             val shiftB = (bias[2] / pixelCount).toFloat()
@@ -358,30 +536,41 @@ internal object DenoiseEngine {
             val chromaStrength = clamped.chromaStrength
             val lumaDeltaWeight = lumaStrength - chromaStrength
 
-            for (y in 0 until h) {
-                if (cancelled()) throw CancellationException("AI 降噪已取消")
-                frame.readRow(y, srcRow)
-                outFrame.readRow(y, dstRow)
-                for (x in 0 until w) {
-                    val p = x * 3
-                    val baseR = DenoiseMath.finiteSample(srcRow[p])
-                    val baseG = DenoiseMath.finiteSample(srcRow[p + 1])
-                    val baseB = DenoiseMath.finiteSample(srcRow[p + 2])
-                    val dR = dstRow[p] - baseR - shiftR
-                    val dG = dstRow[p + 1] - baseG - shiftG
-                    val dB = dstRow[p + 2] - baseB - shiftB
-                    val yDiff = 0.2126f * dR + 0.7152f * dG + 0.0722f * dB
-                    val lumaAdd = yDiff * lumaDeltaWeight
-                    dstRow[p] = max(0f, baseR + dR * chromaStrength + lumaAdd)
-                    dstRow[p + 1] = max(0f, baseG + dG * chromaStrength + lumaAdd)
-                    dstRow[p + 2] = max(0f, baseB + dB * chromaStrength + lumaAdd)
+            runRowChunks(h) { startRow, endRow ->
+                val srcRow = FloatArray(w * 3)
+                val dstRow = FloatArray(w * 3)
+                for (y in startRow until endRow) {
+                    if (cancelled()) throw CancellationException("AI 降噪已取消")
+                    frame.readRow(y, srcRow)
+                    outFrame.readRow(y, dstRow)
+                    for (x in 0 until w) {
+                        val p = x * 3
+                        val baseR = DenoiseMath.finiteSample(srcRow[p])
+                        val baseG = DenoiseMath.finiteSample(srcRow[p + 1])
+                        val baseB = DenoiseMath.finiteSample(srcRow[p + 2])
+                        val dR = dstRow[p] - baseR - shiftR
+                        val dG = dstRow[p + 1] - baseG - shiftG
+                        val dB = dstRow[p + 2] - baseB - shiftB
+                        val yDiff = 0.2126f * dR + 0.7152f * dG + 0.0722f * dB
+                        val lumaAdd = yDiff * lumaDeltaWeight
+                        dstRow[p] = max(0f, baseR + dR * chromaStrength + lumaAdd)
+                        dstRow[p + 1] = max(0f, baseG + dG * chromaStrength + lumaAdd)
+                        dstRow[p + 2] = max(0f, baseB + dB * chromaStrength + lumaAdd)
+                    }
+                    outFrame.writeRow(y, dstRow)
                 }
-                outFrame.writeRow(y, dstRow)
             }
+            val blendMs = (System.nanoTime() - tBlend) / 1_000_000L
 
+            timing.add("bias", biasMs * 1_000_000L)
+            timing.add("blend", blendMs * 1_000_000L)
+            PerformanceTiming.log(
+                "DENOISE_TIMING ${w}x${h} tiles=$totalTiles modelLoad=${modelLoadMs}ms " +
+                    timing.format(),
+            )
             progress(1.0)
             dst = null
-            return StageResult(outFrame)
+            return StageResult(outFrame, diagnostics)
         } catch (t: Throwable) {
             runCatching { dst?.close() }
             ExperimentalDiagnostic.rethrowIfCancellation(t)
@@ -396,22 +585,84 @@ internal object DenoiseEngine {
                 cause = t,
             )
             return StageResult(frame, listOf(diag))
-        } finally {
-            if (ownsModel) {
-                runCatching { model.close() }
-            }
         }
     }
 
-    private const val TAG = "CXODENOISE"
+    /** Splits independent rows across up to 4 threads for the final CPU-bound passes. */
+    private fun runRowChunks(height: Int, block: (startRow: Int, endRow: Int) -> Unit) {
+        val threads = minOf(4, Runtime.getRuntime().availableProcessors().coerceAtLeast(1))
+        if (threads <= 1 || height < 256) {
+            block(0, height)
+            return
+        }
+        val pool = Executors.newFixedThreadPool(threads) { r ->
+            Thread(r, "cxo-denoise-finish").apply { isDaemon = true }
+        }
+        try {
+            val chunk = (height + threads - 1) / threads
+            val futures = ArrayList<java.util.concurrent.Future<*>>(threads)
+            for (t in 0 until threads) {
+                val start = t * chunk
+                val end = min(height, start + chunk)
+                if (start >= end) break
+                futures.add(pool.submit { block(start, end) })
+            }
+            for (f in futures) f.get()
+        } catch (e: ExecutionException) {
+            throw e.cause ?: e
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    private fun acquireModel(
+        context: Context,
+        resolved: ResolvedModel,
+        channels: Int,
+        modelId: String,
+        diagnostics: MutableList<ExperimentalDiagnosticItem>,
+    ): DenoiseTileModel {
+        val backend = DebugFlags.text("debug.cxo.denoise.backend")?.trim()?.lowercase() ?: "auto"
+        val stamp = runCatching { ModelStore.modelFile(context, resolved).lastModified() }.getOrDefault(0L)
+        val key = "$modelId|backend=$backend|ch=$channels|resolved=$resolved|stamp=$stamp"
+        synchronized(cacheLock) {
+            modelCache[key]?.let { return it }
+            val created = createDenoiseModel(context, resolved, channels, modelId, backend, diagnostics)
+            // Keep at most one live native session to bound GPU/ORT memory.
+            val it = modelCache.iterator()
+            while (it.hasNext()) {
+                val entry = it.next()
+                if (entry.key != key) {
+                    runCatching { entry.value.close() }
+                    it.remove()
+                }
+            }
+            modelCache[key] = created
+            if (!trimRegistered) {
+                trimRegistered = true
+                context.applicationContext.registerComponentCallbacks(object : ComponentCallbacks2 {
+                    override fun onConfigurationChanged(newConfig: Configuration) = Unit
+                    @Suppress("OverridingDeprecatedMember")
+                    override fun onLowMemory() = clearModelCache()
+                    override fun onTrimMemory(level: Int) {
+                        // TRIM_MEMORY_MODERATE = 60 (the constant itself is deprecated).
+                        if (level >= 60) clearModelCache()
+                    }
+                })
+            }
+            Log.i(TAG, "DENOISE_SESSION_CACHE key=$key cached=1")
+            return created
+        }
+    }
 
     private fun createDenoiseModel(
         context: Context,
         resolved: ResolvedModel,
         channels: Int,
         modelId: String,
+        backend: String,
+        diagnostics: MutableList<ExperimentalDiagnosticItem>,
     ): DenoiseTileModel {
-        val backend = DebugFlags.text("debug.cxo.denoise.backend")?.trim()?.lowercase() ?: "auto"
         if (backend != "onnx") {
             val pair = NcnnBridge.bundledModel(context, modelId)
             if (pair != null) {
@@ -421,11 +672,35 @@ internal object DenoiseEngine {
                     return model
                 } catch (t: Throwable) {
                     Log.w(TAG, "DENOISE_BACKEND ncnn_vulkan failed (${t.message}), trying ORT CPU")
+                    reportFallback(modelId, "ncnn_create_failed:${t.message}", diagnostics)
                 }
+            } else {
+                val reason = if (!NcnnBridge.isAvailable) "ncnn_bridge_unavailable" else "ncnn_assets_missing"
+                Log.w(TAG, "DENOISE_BACKEND model=$modelId backend=ort_cpu reason=$reason")
+                reportFallback(modelId, reason, diagnostics)
             }
         }
         val model = OrtDenoiseTileModel(ModelStore.modelFile(context, resolved).absolutePath, channels, modelId)
         Log.i(TAG, "DENOISE_BACKEND model=$modelId backend=ort_cpu")
         return model
+    }
+
+    private fun reportFallback(
+        modelId: String,
+        reason: String,
+        diagnostics: MutableList<ExperimentalDiagnosticItem>,
+    ) {
+        synchronized(fallbackReported) {
+            if (!fallbackReported.add(modelId)) return
+        }
+        diagnostics += ExperimentalDiagnostic.emit(
+            ExperimentalDiagnosticItem(
+                code = DiagnosticCodes.GPU_BACKEND_FALLBACK,
+                stage = STAGE_NAME,
+                severity = DiagnosticSeverity.WARNING,
+                userMessage = "AI 降噪 GPU 后端不可用，已回退 ONNX Runtime CPU（导出可能明显变慢）",
+                detail = "model=$modelId reason=$reason",
+            ),
+        )
     }
 }

@@ -3,12 +3,19 @@ package dev.cxo.filmpack.app.superres
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
+import android.content.ComponentCallbacks2
 import android.content.Context
+import android.content.res.Configuration
 import android.util.Log
 import dev.cxo.filmpack.app.DebugFlags
+import dev.cxo.filmpack.app.DiagnosticCodes
+import dev.cxo.filmpack.app.DiagnosticSeverity
+import dev.cxo.filmpack.app.ExperimentalDiagnostic
+import dev.cxo.filmpack.app.ExperimentalDiagnosticItem
 import dev.cxo.filmpack.app.ExperimentalLinearFrame
 import dev.cxo.filmpack.app.NcnnBridge
 import dev.cxo.filmpack.app.OrtProviders
+import dev.cxo.filmpack.app.PerformanceTiming
 import dev.cxo.filmpack.app.StageResult
 import dev.cxo.filmpack.app.SuperResConfig
 import dev.cxo.filmpack.app.models.ModelStore
@@ -126,6 +133,11 @@ internal object PurePhotoSpanEngine {
     private const val TAG = "CXOSR"
     private const val DIRECT_LIMIT_BYTES = 64L * 1024L * 1024L
 
+    private val cacheLock = Any()
+    private val modelCache = HashMap<String, SpanTileModel>()
+    private val fallbackReported = HashSet<String>()
+    private var trimRegistered = false
+
     /** sRGB transfer tables indexed by 16-bit code (65536 entries, ~0.5 MB). */
     private object SrgbLut {
         const val SIZE = 65536
@@ -144,15 +156,11 @@ internal object PurePhotoSpanEngine {
             else Math.pow((v.toDouble() + 0.055) / 1.055, 2.4).toFloat()
         }
 
-        fun linearToSrgbFast(v: Float): Float {
-            val idx = (v.coerceIn(0f, 1f) * 65535f + 0.5f).toInt()
-            return linearToSrgb[idx.coerceIn(0, SIZE - 1)]
-        }
+        fun quantize(v: Float): Int = (v.coerceIn(0f, 1f) * 65535f + 0.5f).toInt().coerceIn(0, SIZE - 1)
 
-        fun srgbToLinearFast(v: Float): Float {
-            val idx = (v.coerceIn(0f, 1f) * 65535f + 0.5f).toInt()
-            return srgbToLinear[idx.coerceIn(0, SIZE - 1)]
-        }
+        fun linearToSrgbFast(v: Float): Float = linearToSrgb[quantize(v)]
+
+        fun srgbToLinearFast(v: Float): Float = srgbToLinear[quantize(v)]
     }
 
     /**
@@ -212,7 +220,18 @@ internal object PurePhotoSpanEngine {
         }
     }
 
-    fun openModel(context: Context, resolved: ResolvedModel): SpanTileModel {
+    fun clearModelCache() {
+        synchronized(cacheLock) {
+            for (model in modelCache.values) runCatching { model.close() }
+            modelCache.clear()
+        }
+    }
+
+    fun openModel(
+        context: Context,
+        resolved: ResolvedModel,
+        diagnostics: MutableList<ExperimentalDiagnosticItem>? = null,
+    ): SpanTileModel {
         val mode = DebugFlags.text("debug.cxo.sr.backend")?.trim()?.lowercase() ?: "auto"
         if (mode != "onnx") {
             val pair = NcnnBridge.bundledModel(context, MODEL_ID)
@@ -223,15 +242,78 @@ internal object PurePhotoSpanEngine {
                     return model
                 } catch (t: Throwable) {
                     Log.w(TAG, "SR_BACKEND ncnn_vulkan failed (${t.message}), trying ORT CPU")
+                    reportFallback("ncnn_create_failed:${t.message}", diagnostics)
                 }
-            } else if (mode == "ncnn") {
-                Log.w(TAG, "SR_BACKEND ncnn requested but bridge/assets unavailable (loadError=${NcnnBridge.loadError?.message})")
+            } else {
+                val reason = if (!NcnnBridge.isAvailable) "ncnn_bridge_unavailable" else "ncnn_assets_missing"
+                Log.w(TAG, "SR_BACKEND model=$MODEL_ID backend=ort_cpu reason=$reason")
+                if (mode == "ncnn") {
+                    Log.w(TAG, "SR_BACKEND ncnn requested but bridge/assets unavailable (loadError=${NcnnBridge.loadError?.message})")
+                }
+                reportFallback(reason, diagnostics)
             }
         }
         val modelFile = ModelStore.modelFile(context, resolved)
         val model = OrtSpanTileModel(modelFile.absolutePath)
         Log.i(TAG, "SR_BACKEND model=$MODEL_ID backend=ort_cpu")
         return model
+    }
+
+    /** Cached session across exports; keyed by backend override and model file timestamp. */
+    fun acquireModel(
+        context: Context,
+        resolved: ResolvedModel,
+        diagnostics: MutableList<ExperimentalDiagnosticItem>,
+    ): SpanTileModel {
+        val mode = DebugFlags.text("debug.cxo.sr.backend")?.trim()?.lowercase() ?: "auto"
+        val stamp = runCatching { ModelStore.modelFile(context, resolved).lastModified() }.getOrDefault(0L)
+        val key = "$MODEL_ID|backend=$mode|resolved=$resolved|stamp=$stamp"
+        synchronized(cacheLock) {
+            modelCache[key]?.let { return it }
+            val created = openModel(context, resolved, diagnostics)
+            val it = modelCache.iterator()
+            while (it.hasNext()) {
+                val entry = it.next()
+                if (entry.key != key) {
+                    runCatching { entry.value.close() }
+                    it.remove()
+                }
+            }
+            modelCache[key] = created
+            if (!trimRegistered) {
+                trimRegistered = true
+                context.applicationContext.registerComponentCallbacks(object : ComponentCallbacks2 {
+                    override fun onConfigurationChanged(newConfig: Configuration) = Unit
+                    @Suppress("OverridingDeprecatedMember")
+                    override fun onLowMemory() = clearModelCache()
+                    override fun onTrimMemory(level: Int) {
+                        // TRIM_MEMORY_MODERATE = 60 (the constant itself is deprecated).
+                        if (level >= 60) clearModelCache()
+                    }
+                })
+            }
+            Log.i(TAG, "SR_SESSION_CACHE key=$key cached=1")
+            return created
+        }
+    }
+
+    private fun reportFallback(
+        reason: String,
+        diagnostics: MutableList<ExperimentalDiagnosticItem>?,
+    ) {
+        synchronized(fallbackReported) {
+            if (!fallbackReported.add(MODEL_ID)) return
+        }
+        val item = ExperimentalDiagnostic.emit(
+            ExperimentalDiagnosticItem(
+                code = DiagnosticCodes.GPU_BACKEND_FALLBACK,
+                stage = SuperResEngine.STAGE_NAME,
+                severity = DiagnosticSeverity.WARNING,
+                userMessage = "AI 超分 GPU 后端不可用，已回退 ONNX Runtime CPU（导出可能明显变慢）",
+                detail = "model=$MODEL_ID reason=$reason",
+            ),
+        )
+        diagnostics?.add(item)
     }
 
     /**
@@ -246,6 +328,7 @@ internal object PurePhotoSpanEngine {
         cacheDir: File?,
         cancelled: () -> Boolean,
         progress: (Double) -> Unit,
+        baseFrame: ExperimentalLinearFrame = frame,
     ): StageResult<ExperimentalLinearFrame> {
         val srcW = frame.width
         val srcH = frame.height
@@ -270,16 +353,19 @@ internal object PurePhotoSpanEngine {
         val outBuf: FloatBuffer = ByteBuffer.allocateDirect(3 * outArea * 4)
             .order(ByteOrder.nativeOrder()).asFloatBuffer()
         val tileRgb = FloatArray(area * 3)
-        val maxCore = step * 4 + 2
-        val lumaScratch = ShortArray(maxCore * maxCore)
         val directScale = outW == fullW && outH == fullH
         val scaleX = outW.toDouble() / fullW.toDouble()
         val scaleY = outH.toDouble() / fullH.toDouble()
+        val originLocalX = pad * 4 - 1
+        val originLocalY = pad * 4 - 1
 
+        val timing = PerformanceTiming.Accumulator()
         var luma: Luma16Buffer? = null
         try {
+            val tLumaAlloc = System.nanoTime()
             val lumaBuf = Luma16Buffer(outW, outH, cacheDir)
             luma = lumaBuf
+            timing.add("alloc", System.nanoTime() - tLumaAlloc)
             var done = 0
             for (ty in 0 until rows) {
                 val coreY0 = ty * step
@@ -292,6 +378,7 @@ internal object PurePhotoSpanEngine {
                     val inX0 = coreX0 - pad
 
                     // 1. Edge-clamped tile -> sRGB NCHW input.
+                    val tIn = System.nanoTime()
                     frame.readTile(inX0, inY0, tile, tile, tileRgb)
                     inBuf.position(0)
                     for (p in 0 until area) {
@@ -300,65 +387,55 @@ internal object PurePhotoSpanEngine {
                         inBuf.put(area + p, SrgbLut.linearToSrgbFast(tileRgb[s + 1]))
                         inBuf.put(2 * area + p, SrgbLut.linearToSrgbFast(tileRgb[s + 2]))
                     }
+                    timing.add("prep", System.nanoTime() - tIn)
 
                     // 2. 4x inference.
+                    val tInfer = System.nanoTime()
                     model.inferX4(inBuf, outBuf)
+                    timing.add("infer", System.nanoTime() - tInfer)
 
-                    // 3. Perceptual luminance of the core region plus a 1px margin
-                    //    (the tile output carries a pad*4 pixel halo on each side).
+                    // 3+4. Target-driven fused luminance extraction + bilinear downsample.
+                    // Only the source samples actually referenced by target pixels are
+                    // converted (vs. building a full (coreOut+2)^2 plane per tile).
+                    val tLuma = System.nanoTime()
                     val coreOutW = (coreX1 - coreX0) * 4
                     val coreOutH = (coreY1 - coreY0) * 4
-                    val planeW = coreOutW + 2
-                    val planeH = coreOutH + 2
-                    val originLocalX = pad * 4 - 1
-                    val originLocalY = pad * 4 - 1
-                    for (py in 0 until planeH) {
-                        val ly = (originLocalY + py).coerceIn(0, outTile - 1)
-                        val rowBase = ly * outTile
-                        val dstBase = py * planeW
-                        for (px in 0 until planeW) {
-                            val lx = (originLocalX + px).coerceIn(0, outTile - 1)
-                            val p = rowBase + lx
-                            val r = SrgbLut.srgbToLinearFast(outBuf.get(p))
-                            val g = SrgbLut.srgbToLinearFast(outBuf.get(outArea + p))
-                            val b = SrgbLut.srgbToLinearFast(outBuf.get(2 * outArea + p))
-                            val linY = 0.2126f * r + 0.7152f * g + 0.0722f * b
-                            val encY = SrgbLut.linearToSrgbFast(linY)
-                            lumaScratch[dstBase + px] = (encY * 65535f + 0.5f).toInt()
-                                .coerceIn(0, 65535).toShort()
-                        }
-                    }
-
-                    // 4. Write into the target-size L16 buffer.
                     val gx0 = coreX0 * 4
                     val gy0 = coreY0 * 4
                     if (directScale) {
-                        for (py in 0 until coreOutH) {
-                            lumaBuf.putRow(gx0, gy0 + py, lumaScratch, (py + 1) * planeW + 1, coreOutW)
+                        for (yy in gy0 until gy0 + coreOutH) {
+                            val ly = originLocalY + (yy - gy0 + 1)
+                            val rowBase = ly * outTile
+                            for (xx in gx0 until gx0 + coreOutW) {
+                                val lx = originLocalX + (xx - gx0 + 1)
+                                lumaBuf.putShort(xx, yy, luma16At(outBuf, rowBase + lx, outArea))
+                            }
                         }
                     } else {
                         val txStart = if (gx0 == 0) 0 else max(0, ceil((gx0 + 0.5) * scaleX - 0.5).toInt())
                         val txEnd = min(outW, ceil((gx0 + coreOutW + 0.5) * scaleX - 0.5).toInt())
                         val tyStart = if (gy0 == 0) 0 else max(0, ceil((gy0 + 0.5) * scaleY - 0.5).toInt())
                         val tyEnd = min(outH, ceil((gy0 + coreOutH + 0.5) * scaleY - 0.5).toInt())
-                        val maxY = (planeH - 1).toFloat()
-                        val maxX = (planeW - 1).toFloat()
+                        val maxY = (coreOutH + 1).toFloat()
+                        val maxX = (coreOutW + 1).toFloat()
                         for (yy in tyStart until tyEnd) {
                             val sy = ((yy + 0.5) / scaleY - 0.5 - gy0 + 1.0).toFloat().coerceIn(0f, maxY)
-                            val y0 = floor(sy.toDouble()).toInt().coerceIn(0, planeH - 1)
-                            val y1 = min(planeH - 1, y0 + 1)
+                            val y0 = floor(sy.toDouble()).toInt().coerceIn(0, coreOutH + 1)
+                            val y1 = min(coreOutH + 1, y0 + 1)
                             val fy = sy - y0
-                            val row0 = y0 * planeW
-                            val row1 = y1 * planeW
+                            val ly0 = originLocalY + y0
+                            val ly1 = originLocalY + y1
                             for (xx in txStart until txEnd) {
                                 val sx = ((xx + 0.5) / scaleX - 0.5 - gx0 + 1.0).toFloat().coerceIn(0f, maxX)
-                                val x0 = floor(sx.toDouble()).toInt().coerceIn(0, planeW - 1)
-                                val x1 = min(planeW - 1, x0 + 1)
+                                val x0 = floor(sx.toDouble()).toInt().coerceIn(0, coreOutW + 1)
+                                val x1 = min(coreOutW + 1, x0 + 1)
                                 val fx = sx - x0
-                                val v00 = (lumaScratch[row0 + x0].toInt() and 0xFFFF).toFloat()
-                                val v10 = (lumaScratch[row0 + x1].toInt() and 0xFFFF).toFloat()
-                                val v01 = (lumaScratch[row1 + x0].toInt() and 0xFFFF).toFloat()
-                                val v11 = (lumaScratch[row1 + x1].toInt() and 0xFFFF).toFloat()
+                                val lx0 = originLocalX + x0
+                                val lx1 = originLocalX + x1
+                                val v00 = luma16At(outBuf, ly0 * outTile + lx0, outArea)
+                                val v10 = luma16At(outBuf, ly0 * outTile + lx1, outArea)
+                                val v01 = luma16At(outBuf, ly1 * outTile + lx0, outArea)
+                                val v11 = luma16At(outBuf, ly1 * outTile + lx1, outArea)
                                 val top = v00 + (v10 - v00) * fx
                                 val bot = v01 + (v11 - v01) * fx
                                 val v = (top + (bot - top) * fy + 0.5f).toInt().coerceIn(0, 65535)
@@ -366,6 +443,7 @@ internal object PurePhotoSpanEngine {
                             }
                         }
                     }
+                    timing.add("luma", System.nanoTime() - tLuma)
                     done++
                     progress(done.toDouble() / totalTiles * 0.78)
                 }
@@ -373,9 +451,12 @@ internal object PurePhotoSpanEngine {
 
             // 5. Linear base upscale, then luminance detail transfer.
             progress(0.80)
-            val base = Lanczos3Resampler.resize(frame, outW, outH, cacheDir, cancelled)
+            val tBase = System.nanoTime()
+            val base = Lanczos3Resampler.resize(baseFrame, outW, outH, cacheDir, cancelled)
+            timing.add("lanczos", System.nanoTime() - tBase)
             try {
                 progress(0.88)
+                val tBlend = System.nanoTime()
                 val row = FloatArray(outW * 3)
                 val lumaShorts = lumaBuf.shorts
                 val k = detail.coerceIn(0f, 1f)
@@ -409,6 +490,11 @@ internal object PurePhotoSpanEngine {
                     base.writeRow(y, row)
                     if ((y and 63) == 0) progress(0.88 + 0.12 * y / outH)
                 }
+                timing.add("blend", System.nanoTime() - tBlend)
+                PerformanceTiming.log(
+                    "SR_TIMING in=${srcW}x${srcH} baseIn=${baseFrame.width}x${baseFrame.height} " +
+                        "out=${outW}x${outH} tiles=$totalTiles directScale=$directScale ${timing.format()}",
+                )
                 progress(1.0)
                 return StageResult(base)
             } catch (t: Throwable) {
@@ -418,6 +504,16 @@ internal object PurePhotoSpanEngine {
         } finally {
             runCatching { luma?.close() }
         }
+    }
+
+    /** Perceptual sRGB-encoded L16 luminance of one 4x tile pixel. */
+    private fun luma16At(buf: FloatBuffer, p: Int, outArea: Int): Int {
+        val r = SrgbLut.srgbToLinear[SrgbLut.quantize(buf.get(p))]
+        val g = SrgbLut.srgbToLinear[SrgbLut.quantize(buf.get(outArea + p))]
+        val b = SrgbLut.srgbToLinear[SrgbLut.quantize(buf.get(2 * outArea + p))]
+        val linY = 0.2126f * r + 0.7152f * g + 0.0722f * b
+        val encY = SrgbLut.linearToSrgbFast(linY)
+        return (encY * 65535f + 0.5f).toInt().coerceIn(0, 65535)
     }
 
     private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {

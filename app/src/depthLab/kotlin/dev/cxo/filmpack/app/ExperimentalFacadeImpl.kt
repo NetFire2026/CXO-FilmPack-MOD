@@ -636,7 +636,7 @@ internal object ExperimentalPipeline {
             filmCategory = filmCategory,
             frameNumber = frameNumber,
             includeSuperRes = true,
-            maxExportEdge = Int.MAX_VALUE,
+            maxExportEdge = if (settings.maxLongEdge > 0) settings.maxLongEdge else Int.MAX_VALUE,
             metadataUri = metadataUri,
         )
         val bitmap = rendered.value.bitmap
@@ -805,6 +805,9 @@ internal object ExperimentalPipeline {
         metadataUri: Uri = sourceUri,
     ): StageResult<RenderedBitmapResult> {
         checkExperimentalCancellation(cancelled)
+        val exportStartNs = System.nanoTime()
+        var checkpointNs = exportStartNs
+        val stageTimes = PerformanceTiming.Accumulator()
         val exp = post.experimental
         val lens = post.lens?.takeIf { it.enabled }
         val cacheDir = context.cacheDir
@@ -946,6 +949,8 @@ internal object ExperimentalPipeline {
             depthInput = null
 
             var frame = requireNotNull(workingFrame)
+            stageTimes.add("decode_film", System.nanoTime() - checkpointNs)
+            checkpointNs = System.nanoTime()
             progress(45)
 
             var effectivePerspective = exp.perspective
@@ -975,6 +980,8 @@ internal object ExperimentalPipeline {
                 workingFrame = frame
                 effectivePerspective = perspRes.value.effectivePerspective
             }
+            stageTimes.add("perspective", System.nanoTime() - checkpointNs)
+            checkpointNs = System.nanoTime()
             progress(60)
 
             if (exp.portrait.isActive) {
@@ -991,6 +998,8 @@ internal object ExperimentalPipeline {
                 frame = portraitRes.value
                 workingFrame = frame
             }
+            stageTimes.add("portrait", System.nanoTime() - checkpointNs)
+            checkpointNs = System.nanoTime()
             progress(72)
 
             if (includeSuperRes && exp.superRes.enabled) {
@@ -1002,12 +1011,15 @@ internal object ExperimentalPipeline {
                     cacheDir = cacheDir,
                     cancelled = frameCancelled,
                     progress = { p -> progress(72 + (p * 12.0).roundToInt().coerceIn(0, 12)) },
+                    exportMaxEdge = maxExportEdge,
                 )
                 diagnostics += srRes.diagnostics
                 if (srRes.value !== frame) frame.close()
                 frame = srRes.value
                 workingFrame = frame
             }
+            stageTimes.add("super_res", System.nanoTime() - checkpointNs)
+            checkpointNs = System.nanoTime()
             progress(85)
 
             val outputBitmap = frameToDisplayBitmap(
@@ -1018,6 +1030,8 @@ internal object ExperimentalPipeline {
                 rawWorkingDomain = rawWorkingDomain,
                 cancelled = frameCancelled,
             )
+            stageTimes.add("output_bitmap", System.nanoTime() - checkpointNs)
+            checkpointNs = System.nanoTime()
             frame.close()
             workingFrame = null
             var finalBitmap = applyPostEditing(context, outputBitmap, post, frameCancelled)
@@ -1029,6 +1043,11 @@ internal object ExperimentalPipeline {
                 if (wmRes.value !== finalBitmap) finalBitmap.recycle()
                 finalBitmap = wmRes.value
             }
+            stageTimes.add("watermark_encode", System.nanoTime() - checkpointNs)
+            PerformanceTiming.log(
+                "EXPORT_TIMING ${finalBitmap.width}x${finalBitmap.height} " +
+                    "sizeLimited=${maxExportEdge != Int.MAX_VALUE} ${stageTimes.format()}",
+            )
             progress(100)
             return StageResult(RenderedBitmapResult(finalBitmap, resized), diagnostics.distinct())
         } catch (t: Throwable) {
@@ -1063,22 +1082,28 @@ internal object ExperimentalPipeline {
         // Exports (including size-limited exports) keep full sensor-space bokeh.
         val proxyLens = preview && lens != null && depthSource != null &&
             (sensorW != raw.width || sensorH != raw.height)
-        // Preview denoise runs on the preview's sensor grid (~1 MP) instead of the full
-        // sensor frame: a 24 MP DRUNet pass takes ~15 minutes on CPU while the screen
-        // grid needs only a handful of tiles. Exports keep full sensor resolution.
+        // Scaled-grid denoise runs on the target sensor grid instead of the full sensor
+        // frame: preview (~1 MP) needs only a handful of tiles, and size-limited exports
+        // likewise avoid denoising pixels that will be discarded. Full-size exports keep
+        // full sensor resolution.
         val previewDenoiseGrid = preview &&
             post.experimental.denoise.isActive(isCameraBayerRaw = true, interactive = interactive) &&
             (sensorW != raw.width || sensorH != raw.height)
-        val rowWidth = if (proxyLens || previewDenoiseGrid) sensorW else raw.width
-        val rowHeight = if (proxyLens || previewDenoiseGrid) sensorH else raw.height
+        val scaledExportDenoiseGrid = !preview &&
+            DebugFlags.flag("debug.cxo.denoise.scaled_export_grid", true) &&
+            post.experimental.denoise.isActive(isCameraBayerRaw = true, interactive = interactive) &&
+            (sensorW != raw.width || sensorH != raw.height)
+        val scaledDenoiseGrid = previewDenoiseGrid || scaledExportDenoiseGrid
+        val rowWidth = if (proxyLens || scaledDenoiseGrid) sensorW else raw.width
+        val rowHeight = if (proxyLens || scaledDenoiseGrid) sensorH else raw.height
         val directRows = sensorW == rowWidth && sensorH == rowHeight
 
         var sensorLinear: ExperimentalLinearFrame? = null
         var lensRows: LensRows? = null
         try {
             val denoisedSourceFrame = if (post.experimental.denoise.isActive(isCameraBayerRaw = true, interactive = interactive)) {
-                val dW = if (previewDenoiseGrid) sensorW else raw.width
-                val dH = if (previewDenoiseGrid) sensorH else raw.height
+                val dW = if (scaledDenoiseGrid) sensorW else raw.width
+                val dH = if (scaledDenoiseGrid) sensorH else raw.height
                 val rawLinear = ExperimentalLinearFrame(dW, dH, 3, cacheDir = cacheDir)
                 if (dW == raw.width && dH == raw.height) {
                     val sRow = ShortArray(raw.width * 3)
@@ -1123,7 +1148,7 @@ internal object ExperimentalPipeline {
             sensorLinear = denoisedSourceFrame
 
             val baseRowReader: (Int, Int, ShortArray) -> Unit = if (denoisedSourceFrame != null) {
-                buildLinearToShortReader(denoisedSourceFrame, if (previewDenoiseGrid) sensorW else raw.width, 65535f)
+                buildLinearToShortReader(denoisedSourceFrame, if (scaledDenoiseGrid) sensorW else raw.width, 65535f)
             } else {
                 raw::readRows
             }
@@ -1144,7 +1169,7 @@ internal object ExperimentalPipeline {
                         height = rowHeight,
                         orientation = raw.orientation,
                         rgb = false,
-                        baseReader = if (proxyLens && !previewDenoiseGrid) previewSensorRows(
+                        baseReader = if (proxyLens && !scaledDenoiseGrid) previewSensorRows(
                             raw.width, raw.height, sensorW, sensorH, baseRowReader, cancelled,
                         ) else baseRowReader,
                         cancelled = cancelled,
