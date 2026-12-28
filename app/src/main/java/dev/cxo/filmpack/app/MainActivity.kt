@@ -160,6 +160,7 @@ class MainActivity : ComponentActivity() {
     private var refreshCompositionUi: (() -> Unit)? = null
     private var refreshAiUi: (() -> Unit)? = null
     private var diagnosticBanner: TextView? = null
+    private var diagnosticBannerHide: Runnable? = null
     private var canvasOverlayView: View? = null
     private var focusLoupeContainer: FrameLayout? = null
     private var focusLoupeImage: ImageView? = null
@@ -2310,6 +2311,8 @@ class MainActivity : ComponentActivity() {
         cancelDebouncedPreview()
         if (ExperimentalLab.isAvailable) {
             cachedPerspectivePose = null
+            diagnosticBannerHide?.let { diagnosticBanner?.removeCallbacks(it) }
+            diagnosticBannerHide = null
             diagnosticBanner?.text = ""
             diagnosticBanner?.visibility = View.GONE
             if (inCompositionMode) exitCompositionMode(commit = false)
@@ -3943,11 +3946,17 @@ class MainActivity : ComponentActivity() {
                         val pending = selected.filter { it.toString() !in existingUris }
                         val names = libraryStore.displayNames(pending) { destroyed }
                         for (uri in selected) {
-                            if (uri.scheme == "content") {
-                                runCatching {
-                                    contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                if (uri !in heldGrants) temporaryAccess++
+                            if (uri.scheme == "content" && uri !in heldGrants) {
+                                // Count only a grant that actually failed. Counting every
+                                // URI missing from the pre-take snapshot flagged every
+                                // fresh import as temporary even when persistence succeeded.
+                                val persisted = runCatching {
+                                    contentResolver.takePersistableUriPermission(
+                                        uri,
+                                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                                    )
+                                }.isSuccess
+                                if (!persisted) temporaryAccess++
                             }
                             if (uri.toString() !in existingUris) {
                                 added += libraryStore.createEntry(uri, baseRecipe, names[uri])
@@ -4712,6 +4721,8 @@ class MainActivity : ComponentActivity() {
          * Camera previews are typically ~1616 px; 1600 keeps the canvas sharp
          * on a 1080-wide screen and costs ~7 MB as ARGB_8888. */
         private const val EMBEDDED_PLACEHOLDER_MAX_EDGE = 1600
+        /** How long an informational/warning diagnostic banner stays on the preview. */
+        private const val DIAGNOSTIC_BANNER_AUTO_HIDE_MS = 6_000L
     }
 
     // ==================== EXPERIMENTAL 1.2.0 WORKBENCH MODULES ====================
@@ -4847,7 +4858,11 @@ class MainActivity : ComponentActivity() {
             background = EditorPalette.rounded(0xE6302218.toInt(), dp(12).toFloat(), 0x88E89E54.toInt())
             setPadding(dp(12), dp(8), dp(12), dp(8))
             visibility = View.GONE
-            setOnClickListener { visibility = View.GONE }
+            setOnClickListener {
+                visibility = View.GONE
+                diagnosticBannerHide?.let(::removeCallbacks)
+                diagnosticBannerHide = null
+            }
         }
         diagnosticBanner = banner
         preview.addView(banner, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply {
@@ -4876,6 +4891,19 @@ class MainActivity : ComponentActivity() {
         if (items.isEmpty()) return
         banner.text = items.distinctBy { it.code }.joinToString(" · ") { it.userMessage }
         banner.visibility = View.VISIBLE
+        diagnosticBannerHide?.let(banner::removeCallbacks)
+        diagnosticBannerHide = null
+        // Informational notes (e.g. the 50MP super-res clamp) used to stay on top of
+        // the preview until tapped; auto-dismiss them so the photo is unobstructed.
+        // Errors keep sticky until the user dismisses them.
+        if (items.none { it.severity == DiagnosticSeverity.ERROR }) {
+            val hide = Runnable {
+                diagnosticBannerHide = null
+                banner.visibility = View.GONE
+            }
+            diagnosticBannerHide = hide
+            banner.postDelayed(hide, DIAGNOSTIC_BANNER_AUTO_HIDE_MS)
+        }
     }
 
     private fun showFocusLoupe(nx: Float, ny: Float, touchX: Float) {
@@ -5523,7 +5551,8 @@ class MainActivity : ComponentActivity() {
 
         val denoiseModelRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(8), 0, dp(8), dp(4)) }
         val denoiseChips = linkedMapOf<DenoiseModel, TextView>()
-        for (m in DenoiseModel.entries) {
+        // NAFNet (fast default) sits first; DRUNet stays available as the quality option.
+        for (m in listOf(DenoiseModel.NAFNET, DenoiseModel.DRUNET)) {
             val chip = label(m.displayName, 12f, EditorPalette.text).apply {
                 tag = "denoise_model_${m.name}"
                 setPadding(dp(10), dp(6), dp(10), dp(6))

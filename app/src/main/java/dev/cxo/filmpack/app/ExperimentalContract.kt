@@ -389,7 +389,7 @@ enum class DenoiseModel(val id: String, val displayName: String) {
 /** Stage 1 AI RAW Denoise configuration (Camera Bayer RAW only, matching `Noise.swift`). */
 data class DenoiseConfig(
     val enabled: Boolean = false,
-    val model: DenoiseModel = DenoiseModel.DRUNET,
+    val model: DenoiseModel = DenoiseModel.NAFNET,
     val lumaStrength: Float = 0.35f,
     val chromaStrength: Float = 0.85f,
     val k: Float = 10f,
@@ -951,7 +951,7 @@ internal object ExperimentalRecipeCodec {
         } else null
         return DenoiseConfig(
             enabled = obj.optBoolean("enabled", false),
-            model = DenoiseModel.entries.firstOrNull { it.name == obj.optString("model", "") } ?: DenoiseModel.DRUNET,
+            model = DenoiseModel.entries.firstOrNull { it.name == obj.optString("model", "") } ?: DenoiseModel.NAFNET,
             lumaStrength = obj.optDouble("lumaStrength", 0.35).toFloat().takeIf { it.isFinite() } ?: 0.35f,
             chromaStrength = obj.optDouble("chromaStrength", 0.85).toFloat().takeIf { it.isFinite() } ?: 0.85f,
             k = obj.optDouble("k", 10.0).toFloat().takeIf { it.isFinite() } ?: 10f,
