@@ -8,6 +8,7 @@ import dev.cxo.filmpack.app.denoise.DenoiseTileModel
 import dev.cxo.filmpack.app.superres.PurePhotoSpanEngine
 import dev.cxo.filmpack.app.superres.SpanTileModel
 import dev.cxo.filmpack.app.superres.SuperResPlan
+import java.io.Closeable
 import java.nio.FloatBuffer
 import kotlin.math.abs
 
@@ -141,5 +142,48 @@ class DenoiseAndSpanPerfTest : InstrumentationTestCase() {
                 }
             }
         }
+    }
+
+    fun testDenoiseTileAxisOverlapVariantsAndPositiveWeights() {
+        for ((stride, offset) in listOf(448 to -32, 480 to 0)) {
+            for (n in listOf(1443, 2667, 3000, 4000, 4672, 7008)) {
+                val axis = DenoiseMath.axis(n, stride, offset)
+                check(axis.weightSums.all { it > 0f }) {
+                    "Zero blend weight sum at n=$n stride=$stride offset=$offset"
+                }
+            }
+            check(DenoiseMath.axis(4000, stride, offset).starts.size *
+                DenoiseMath.axis(2667, stride, offset).starts.size == 54)
+        }
+        check(DenoiseMath.axis(7008, 448, -32).starts.size *
+            DenoiseMath.axis(4672, 448, -32).starts.size == 176)
+        check(DenoiseMath.axis(7008, 480, 0).starts.size *
+            DenoiseMath.axis(4672, 480, 0).starts.size == 150)
+    }
+
+    fun testModelSessionCacheLeaseDefersCloseUntilAllReleases() {
+        val cache = ModelSessionCache<Closeable>("CXOTEST")
+        var created = 0
+        var closed = 0
+        val make = {
+            created += 1
+            Closeable { closed += 1 }
+        }
+        val first = cache.acquire("keyA", make)
+        val second = cache.acquire("keyA", make)
+        check(created == 1) { "Same key should reuse cached session" }
+        cache.clear()
+        check(closed == 0) { "Live leases must not be closed by cache clear" }
+        val differentKey = cache.acquire("keyB", make)
+        check(created == 2) { "Different key should create a new session" }
+        check(closed == 0) { "Retired session must stay alive while leased" }
+        first.close()
+        first.close() // idempotent
+        check(closed == 0) { "Second lease still holds the session" }
+        second.close()
+        check(closed == 1) { "Session should close after last lease releases" }
+        differentKey.close()
+        cache.clear()
+        check(closed == 2) { "Unleased session should close immediately on clear" }
     }
 }

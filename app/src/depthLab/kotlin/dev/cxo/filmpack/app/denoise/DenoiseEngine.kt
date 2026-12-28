@@ -4,9 +4,7 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
-import android.content.ComponentCallbacks2
 import android.content.Context
-import android.content.res.Configuration
 import android.util.Log
 import dev.cxo.filmpack.app.DebugFlags
 import dev.cxo.filmpack.app.DenoiseConfig
@@ -15,6 +13,8 @@ import dev.cxo.filmpack.app.DiagnosticSeverity
 import dev.cxo.filmpack.app.ExperimentalDiagnostic
 import dev.cxo.filmpack.app.ExperimentalDiagnosticItem
 import dev.cxo.filmpack.app.ExperimentalLinearFrame
+import dev.cxo.filmpack.app.ModelLease
+import dev.cxo.filmpack.app.ModelSessionCache
 import dev.cxo.filmpack.app.NcnnBridge
 import dev.cxo.filmpack.app.OrtProviders
 import dev.cxo.filmpack.app.PerformanceTiming
@@ -44,10 +44,18 @@ internal data class DenoiseAxis(
 
 internal object DenoiseMath {
     const val TILE_SIZE = 512
-    const val TILE_STRIDE = 448
-    const val TILE_START_OFFSET = -32
-    const val OVERLAP = 64
+    private const val DEFAULT_TILE_STRIDE = 448
+    private const val DEFAULT_TILE_START_OFFSET = -32
     const val LUT_SIZE = 65536
+
+    /** Override via `debug.cxo.denoise.stride` / `debug.cxo.denoise.offset` for A/B. */
+    val tileStride: Int
+        get() = DebugFlags.integer("debug.cxo.denoise.stride", DEFAULT_TILE_STRIDE, 416..496)
+
+    val tileStartOffset: Int
+        get() = DebugFlags.integer("debug.cxo.denoise.offset", DEFAULT_TILE_START_OFFSET, -64..0)
+
+    val overlap: Int get() = TILE_SIZE - tileStride
 
     fun finiteSample(value: Float): Float = if (value.isFinite()) value else 0f
 
@@ -69,17 +77,20 @@ internal object DenoiseMath {
         return min(1f, 0.01f * sqrt(clampedIso / 100f))
     }
 
-    fun axis(n: Int): DenoiseAxis {
+    fun axis(n: Int): DenoiseAxis = axis(n, tileStride, tileStartOffset)
+
+    fun axis(n: Int, stride: Int, offset: Int): DenoiseAxis {
         require(n > 0) { "Axis length must be > 0, got $n" }
-        val limit = max(0, n - OVERLAP)
+        require(stride in 1..TILE_SIZE) { "Invalid tile stride: $stride" }
+        val limit = max(0, n - (TILE_SIZE - stride))
         val startsList = ArrayList<Int>()
-        var s = TILE_START_OFFSET
+        var s = offset
         while (s < limit) {
             startsList.add(s)
-            s += TILE_STRIDE
+            s += stride
         }
         if (startsList.isEmpty()) {
-            startsList.add(TILE_START_OFFSET)
+            startsList.add(offset)
         }
         val win = FloatArray(TILE_SIZE) { i ->
             val t = sin(PI * (i + 0.5) / TILE_SIZE.toDouble()).toFloat()
@@ -273,18 +284,11 @@ internal object DenoiseEngine {
     const val STAGE_NAME = "denoise"
     private const val TAG = "CXODENOISE"
 
-    private val cacheLock = Any()
-    private val modelCache = HashMap<String, DenoiseTileModel>()
+    private val sessionCache = ModelSessionCache<DenoiseTileModel>("CXODENOISE")
     private val fallbackReported = HashSet<String>()
-    private var trimRegistered = false
 
-    /** Closes cached native/ORT sessions; call on memory trim or process teardown. */
-    fun clearModelCache() {
-        synchronized(cacheLock) {
-            for (model in modelCache.values) runCatching { model.close() }
-            modelCache.clear()
-        }
-    }
+    /** Retires cached native/ORT sessions; live leases close on release. */
+    fun clearModelCache() = sessionCache.clear()
 
     fun apply(
         context: Context,
@@ -320,6 +324,7 @@ internal object DenoiseEngine {
         val modelStartNs = System.nanoTime()
         val sigma = clamped.sigma ?: DenoiseMath.autoSigma(iso)
         val diagnostics = ArrayList<ExperimentalDiagnosticItem>()
+        var lease: ModelLease<DenoiseTileModel>? = null
         val model: DenoiseTileModel = if (tileModelOverride != null) {
             tileModelOverride
         } else {
@@ -339,6 +344,7 @@ internal object DenoiseEngine {
             }
             try {
                 acquireModel(context, resolved, spec.channels, clamped.model.id, diagnostics)
+                    .also { lease = it }.value
             } catch (t: Throwable) {
                 ExperimentalDiagnostic.rethrowIfCancellation(t)
                 val diag = ExperimentalDiagnostic.emit(
@@ -585,6 +591,8 @@ internal object DenoiseEngine {
                 cause = t,
             )
             return StageResult(frame, listOf(diag))
+        } finally {
+            lease?.close()
         }
     }
 
@@ -621,37 +629,16 @@ internal object DenoiseEngine {
         channels: Int,
         modelId: String,
         diagnostics: MutableList<ExperimentalDiagnosticItem>,
-    ): DenoiseTileModel {
+    ): ModelLease<DenoiseTileModel> {
         val backend = DebugFlags.text("debug.cxo.denoise.backend")?.trim()?.lowercase() ?: "auto"
-        val stamp = runCatching { ModelStore.modelFile(context, resolved).lastModified() }.getOrDefault(0L)
-        val key = "$modelId|backend=$backend|ch=$channels|resolved=$resolved|stamp=$stamp"
-        synchronized(cacheLock) {
-            modelCache[key]?.let { return it }
-            val created = createDenoiseModel(context, resolved, channels, modelId, backend, diagnostics)
-            // Keep at most one live native session to bound GPU/ORT memory.
-            val it = modelCache.iterator()
-            while (it.hasNext()) {
-                val entry = it.next()
-                if (entry.key != key) {
-                    runCatching { entry.value.close() }
-                    it.remove()
-                }
-            }
-            modelCache[key] = created
-            if (!trimRegistered) {
-                trimRegistered = true
-                context.applicationContext.registerComponentCallbacks(object : ComponentCallbacks2 {
-                    override fun onConfigurationChanged(newConfig: Configuration) = Unit
-                    @Suppress("OverridingDeprecatedMember")
-                    override fun onLowMemory() = clearModelCache()
-                    override fun onTrimMemory(level: Int) {
-                        // TRIM_MEMORY_MODERATE = 60 (the constant itself is deprecated).
-                        if (level >= 60) clearModelCache()
-                    }
-                })
-            }
-            Log.i(TAG, "DENOISE_SESSION_CACHE key=$key cached=1")
-            return created
+        val onnxStamp = runCatching { ModelStore.modelFile(context, resolved).lastModified() }.getOrDefault(0L)
+        val ncnnStamp = NcnnBridge.bundledModel(context, modelId)?.let { (param, bin) ->
+            "${param.lastModified()}:${param.length()}:${bin.lastModified()}:${bin.length()}"
+        } ?: "none"
+        val key = "$modelId|backend=$backend|ch=$channels|resolved=$resolved|onnx=$onnxStamp|ncnn=$ncnnStamp"
+        sessionCache.registerTrim(context)
+        return sessionCache.acquire(key) {
+            createDenoiseModel(context, resolved, channels, modelId, backend, diagnostics)
         }
     }
 

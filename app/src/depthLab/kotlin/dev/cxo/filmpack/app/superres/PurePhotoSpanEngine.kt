@@ -3,9 +3,7 @@ package dev.cxo.filmpack.app.superres
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
-import android.content.ComponentCallbacks2
 import android.content.Context
-import android.content.res.Configuration
 import android.util.Log
 import dev.cxo.filmpack.app.DebugFlags
 import dev.cxo.filmpack.app.DiagnosticCodes
@@ -13,6 +11,8 @@ import dev.cxo.filmpack.app.DiagnosticSeverity
 import dev.cxo.filmpack.app.ExperimentalDiagnostic
 import dev.cxo.filmpack.app.ExperimentalDiagnosticItem
 import dev.cxo.filmpack.app.ExperimentalLinearFrame
+import dev.cxo.filmpack.app.ModelLease
+import dev.cxo.filmpack.app.ModelSessionCache
 import dev.cxo.filmpack.app.NcnnBridge
 import dev.cxo.filmpack.app.OrtProviders
 import dev.cxo.filmpack.app.PerformanceTiming
@@ -133,10 +133,8 @@ internal object PurePhotoSpanEngine {
     private const val TAG = "CXOSR"
     private const val DIRECT_LIMIT_BYTES = 64L * 1024L * 1024L
 
-    private val cacheLock = Any()
-    private val modelCache = HashMap<String, SpanTileModel>()
+    private val sessionCache = ModelSessionCache<SpanTileModel>("CXOSR")
     private val fallbackReported = HashSet<String>()
-    private var trimRegistered = false
 
     /** sRGB transfer tables indexed by 16-bit code (65536 entries, ~0.5 MB). */
     private object SrgbLut {
@@ -220,12 +218,8 @@ internal object PurePhotoSpanEngine {
         }
     }
 
-    fun clearModelCache() {
-        synchronized(cacheLock) {
-            for (model in modelCache.values) runCatching { model.close() }
-            modelCache.clear()
-        }
-    }
+    /** Retires cached sessions; live leases close on release. */
+    fun clearModelCache() = sessionCache.clear()
 
     fun openModel(
         context: Context,
@@ -259,42 +253,23 @@ internal object PurePhotoSpanEngine {
         return model
     }
 
-    /** Cached session across exports; keyed by backend override and model file timestamp. */
+    /**
+     * Leases a cached session across exports; keyed by backend override, ORT file
+     * timestamp and ncnn asset version. Caller closes the returned lease.
+     */
     fun acquireModel(
         context: Context,
         resolved: ResolvedModel,
         diagnostics: MutableList<ExperimentalDiagnosticItem>,
-    ): SpanTileModel {
+    ): ModelLease<SpanTileModel> {
         val mode = DebugFlags.text("debug.cxo.sr.backend")?.trim()?.lowercase() ?: "auto"
-        val stamp = runCatching { ModelStore.modelFile(context, resolved).lastModified() }.getOrDefault(0L)
-        val key = "$MODEL_ID|backend=$mode|resolved=$resolved|stamp=$stamp"
-        synchronized(cacheLock) {
-            modelCache[key]?.let { return it }
-            val created = openModel(context, resolved, diagnostics)
-            val it = modelCache.iterator()
-            while (it.hasNext()) {
-                val entry = it.next()
-                if (entry.key != key) {
-                    runCatching { entry.value.close() }
-                    it.remove()
-                }
-            }
-            modelCache[key] = created
-            if (!trimRegistered) {
-                trimRegistered = true
-                context.applicationContext.registerComponentCallbacks(object : ComponentCallbacks2 {
-                    override fun onConfigurationChanged(newConfig: Configuration) = Unit
-                    @Suppress("OverridingDeprecatedMember")
-                    override fun onLowMemory() = clearModelCache()
-                    override fun onTrimMemory(level: Int) {
-                        // TRIM_MEMORY_MODERATE = 60 (the constant itself is deprecated).
-                        if (level >= 60) clearModelCache()
-                    }
-                })
-            }
-            Log.i(TAG, "SR_SESSION_CACHE key=$key cached=1")
-            return created
-        }
+        val onnxStamp = runCatching { ModelStore.modelFile(context, resolved).lastModified() }.getOrDefault(0L)
+        val ncnnStamp = NcnnBridge.bundledModel(context, MODEL_ID)?.let { (param, bin) ->
+            "${param.lastModified()}:${param.length()}:${bin.lastModified()}:${bin.length()}"
+        } ?: "none"
+        val key = "$MODEL_ID|backend=$mode|resolved=$resolved|onnx=$onnxStamp|ncnn=$ncnnStamp"
+        sessionCache.registerTrim(context)
+        return sessionCache.acquire(key) { openModel(context, resolved, diagnostics) }
     }
 
     private fun reportFallback(
@@ -353,6 +328,11 @@ internal object PurePhotoSpanEngine {
         val outBuf: FloatBuffer = ByteBuffer.allocateDirect(3 * outArea * 4)
             .order(ByteOrder.nativeOrder()).asFloatBuffer()
         val tileRgb = FloatArray(area * 3)
+        // Converted L16 luminance for the padded 4x tile, reused across tiles so
+        // every source sample is converted exactly once instead of up to 4 times
+        // by bilinear interpolation (scale~1: ~4x fewer LUT+sRGB conversions).
+        val lumaStride = outTile + 2
+        val lumaTileCache = ShortArray(lumaStride * lumaStride)
         val directScale = outW == fullW && outH == fullH
         val scaleX = outW.toDouble() / fullW.toDouble()
         val scaleY = outH.toDouble() / fullH.toDouble()
@@ -394,21 +374,30 @@ internal object PurePhotoSpanEngine {
                     model.inferX4(inBuf, outBuf)
                     timing.add("infer", System.nanoTime() - tInfer)
 
-                    // 3+4. Target-driven fused luminance extraction + bilinear downsample.
-                    // Only the source samples actually referenced by target pixels are
-                    // converted (vs. building a full (coreOut+2)^2 plane per tile).
+                    // 3+4. Convert the padded 4x tile's L16 luminance once, then
+                    // target-driven bilinear downsample from that plane (identical
+                    // samples, no repeated sRGB->linear->L16 conversion).
                     val tLuma = System.nanoTime()
                     val coreOutW = (coreX1 - coreX0) * 4
                     val coreOutH = (coreY1 - coreY0) * 4
                     val gx0 = coreX0 * 4
                     val gy0 = coreY0 * 4
+                    val lumaH = coreOutH + 2
+                    val lumaW = coreOutW + 2
+                    for (ly in 0 until lumaH) {
+                        val rowBase = (originLocalY + ly) * outTile
+                        val dstRow = ly * lumaStride
+                        for (lx in 0 until lumaW) {
+                            lumaTileCache[dstRow + lx] = luma16At(
+                                outBuf, rowBase + originLocalX + lx, outArea,
+                            ).toShort()
+                        }
+                    }
                     if (directScale) {
                         for (yy in gy0 until gy0 + coreOutH) {
-                            val ly = originLocalY + (yy - gy0 + 1)
-                            val rowBase = ly * outTile
+                            val srcRow = (yy - gy0 + 1) * lumaStride
                             for (xx in gx0 until gx0 + coreOutW) {
-                                val lx = originLocalX + (xx - gx0 + 1)
-                                lumaBuf.putShort(xx, yy, luma16At(outBuf, rowBase + lx, outArea))
+                                lumaBuf.putShort(xx, yy, lumaTileCache[srcRow + (xx - gx0 + 1)].toInt() and 0xFFFF)
                             }
                         }
                     } else {
@@ -423,19 +412,17 @@ internal object PurePhotoSpanEngine {
                             val y0 = floor(sy.toDouble()).toInt().coerceIn(0, coreOutH + 1)
                             val y1 = min(coreOutH + 1, y0 + 1)
                             val fy = sy - y0
-                            val ly0 = originLocalY + y0
-                            val ly1 = originLocalY + y1
+                            val ly0 = y0 * lumaStride
+                            val ly1 = y1 * lumaStride
                             for (xx in txStart until txEnd) {
                                 val sx = ((xx + 0.5) / scaleX - 0.5 - gx0 + 1.0).toFloat().coerceIn(0f, maxX)
                                 val x0 = floor(sx.toDouble()).toInt().coerceIn(0, coreOutW + 1)
                                 val x1 = min(coreOutW + 1, x0 + 1)
                                 val fx = sx - x0
-                                val lx0 = originLocalX + x0
-                                val lx1 = originLocalX + x1
-                                val v00 = luma16At(outBuf, ly0 * outTile + lx0, outArea)
-                                val v10 = luma16At(outBuf, ly0 * outTile + lx1, outArea)
-                                val v01 = luma16At(outBuf, ly1 * outTile + lx0, outArea)
-                                val v11 = luma16At(outBuf, ly1 * outTile + lx1, outArea)
+                                val v00 = lumaTileCache[ly0 + x0].toInt() and 0xFFFF
+                                val v10 = lumaTileCache[ly0 + x1].toInt() and 0xFFFF
+                                val v01 = lumaTileCache[ly1 + x0].toInt() and 0xFFFF
+                                val v11 = lumaTileCache[ly1 + x1].toInt() and 0xFFFF
                                 val top = v00 + (v10 - v00) * fx
                                 val bot = v01 + (v11 - v01) * fx
                                 val v = (top + (bot - top) * fy + 0.5f).toInt().coerceIn(0, 65535)

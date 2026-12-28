@@ -316,7 +316,7 @@ internal object SuperResEngine {
             val spanSpec = ModelStore.specForId(PurePhotoSpanEngine.MODEL_ID)
             val spanResolved = spanSpec?.let { resolveModel(context, it) }
             if (spanResolved != null) {
-                val spanModel = try {
+                val spanLease = try {
                     PurePhotoSpanEngine.acquireModel(context, spanResolved, diagnostics)
                 } catch (t: Throwable) {
                     ExperimentalDiagnostic.rethrowIfCancellation(t)
@@ -332,7 +332,7 @@ internal object SuperResEngine {
                     )
                     null
                 }
-                if (spanModel != null) {
+                if (spanLease != null) {
                     var modelInput = frame
                     var ownsModelInput = false
                     try {
@@ -363,7 +363,7 @@ internal object SuperResEngine {
                             frame = modelInput,
                             config = clamped,
                             plan = plan,
-                            model = spanModel,
+                            model = spanLease.value,
                             cacheDir = cacheDir,
                             cancelled = cancelled,
                             progress = progress,
@@ -389,7 +389,7 @@ internal object SuperResEngine {
                         return StageResult(frame, diagnostics)
                     } finally {
                         if (ownsModelInput) runCatching { modelInput.close() }
-                        // Cached session stays alive across exports.
+                        spanLease.close()
                     }
                 }
             }
