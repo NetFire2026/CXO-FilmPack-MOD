@@ -5551,8 +5551,8 @@ class MainActivity : ComponentActivity() {
 
         val denoiseModelRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(8), 0, dp(8), dp(4)) }
         val denoiseChips = linkedMapOf<DenoiseModel, TextView>()
-        // NAFNet (fast default) sits first; DRUNet stays available as the quality option.
-        for (m in listOf(DenoiseModel.NAFNET, DenoiseModel.DRUNET)) {
+        // DRUNet is the stable default; NAFNet stays selectable as the faster experimental option.
+        for (m in listOf(DenoiseModel.DRUNET, DenoiseModel.NAFNET)) {
             val chip = label(m.displayName, 12f, EditorPalette.text).apply {
                 tag = "denoise_model_${m.name}"
                 setPadding(dp(10), dp(6), dp(10), dp(6))
@@ -5565,6 +5565,16 @@ class MainActivity : ComponentActivity() {
             denoiseModelRow.addView(chip, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) })
         }
         container.addView(denoiseModelRow)
+
+        val safetyGateSwitch = CatalogGlassToggle(this, glassEnvironment).apply {
+            text = "NAFNet 安全回退（瓦片校验 + DRUNet 兜底 + 暗部保护）"
+            tag = "denoise_safety_gate"
+            onCheckedChange = { checked ->
+                if (!binding) updateExp(false) { it.copy(denoise = it.denoise.copy(safetyGate = checked)) }
+                refreshAiUi?.invoke()
+            }
+        }
+        container.addView(safetyGateSwitch, LinearLayout.LayoutParams(-1, dp(56)))
 
         val (lumaRow, setLuma) = expSliderRow("亮度降噪", "denoise_luma", 0, 100, 35, { "$it%" }) { v, drag ->
             updateExp(drag) { it.copy(denoise = it.denoise.copy(lumaStrength = v / 100f)) }
@@ -5634,6 +5644,8 @@ class MainActivity : ComponentActivity() {
                 chip.setTextColor(if (sel) EditorPalette.background else EditorPalette.text)
                 chip.background = EditorPalette.rounded(if (sel) EditorPalette.accent else EditorPalette.surface, dp(12).toFloat(), 0x33D9B780)
             }
+            safetyGateSwitch.isChecked = exp.denoise.safetyGate
+            safetyGateSwitch.visibility = if (exp.denoise.model == DenoiseModel.NAFNET) View.VISIBLE else View.GONE
             setLuma((exp.denoise.lumaStrength * 100f).roundToInt())
             setChroma((exp.denoise.chromaStrength * 100f).roundToInt())
             srSwitch.isChecked = exp.superRes.enabled

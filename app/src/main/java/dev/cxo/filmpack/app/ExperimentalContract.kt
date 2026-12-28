@@ -389,11 +389,18 @@ enum class DenoiseModel(val id: String, val displayName: String) {
 /** Stage 1 AI RAW Denoise configuration (Camera Bayer RAW only, matching `Noise.swift`). */
 data class DenoiseConfig(
     val enabled: Boolean = false,
-    val model: DenoiseModel = DenoiseModel.NAFNET,
+    val model: DenoiseModel = DenoiseModel.DRUNET,
     val lumaStrength: Float = 0.35f,
     val chromaStrength: Float = 0.85f,
     val k: Float = 10f,
     val sigma: Float? = null,
+    /**
+     * NAFNet-only safety layer (off by default): tile sanity gate, DRUNet retry for
+     * rejected tiles and the shadow correction fade. NAFNet diverges on dark tiles
+     * without it (blank white full-size exports / mosaic previews), so turn it back
+     * on whenever NAFNet is used for real output.
+     */
+    val safetyGate: Boolean = false,
 ) {
     fun isActive(isCameraBayerRaw: Boolean, interactive: Boolean): Boolean =
         enabled && isCameraBayerRaw && !interactive && (lumaStrength != 0f || chromaStrength != 0f)
@@ -942,6 +949,7 @@ internal object ExperimentalRecipeCodec {
         put("chromaStrength", d.chromaStrength.toDouble())
         put("k", d.k.toDouble())
         d.sigma?.let { put("sigma", it.toDouble()) }
+        put("safetyGate", d.safetyGate)
     }
 
     private fun decodeDenoise(obj: JSONObject?): DenoiseConfig {
@@ -951,11 +959,12 @@ internal object ExperimentalRecipeCodec {
         } else null
         return DenoiseConfig(
             enabled = obj.optBoolean("enabled", false),
-            model = DenoiseModel.entries.firstOrNull { it.name == obj.optString("model", "") } ?: DenoiseModel.NAFNET,
+            model = DenoiseModel.entries.firstOrNull { it.name == obj.optString("model", "") } ?: DenoiseModel.DRUNET,
             lumaStrength = obj.optDouble("lumaStrength", 0.35).toFloat().takeIf { it.isFinite() } ?: 0.35f,
             chromaStrength = obj.optDouble("chromaStrength", 0.85).toFloat().takeIf { it.isFinite() } ?: 0.85f,
             k = obj.optDouble("k", 10.0).toFloat().takeIf { it.isFinite() } ?: 10f,
             sigma = sigma,
+            safetyGate = obj.optBoolean("safetyGate", false),
         ).clamped()
     }
 

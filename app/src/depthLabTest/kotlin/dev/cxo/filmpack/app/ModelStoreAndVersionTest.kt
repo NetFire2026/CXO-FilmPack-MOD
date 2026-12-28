@@ -48,7 +48,7 @@ class ModelStoreAndVersionTest : InstrumentationTestCase() {
 
         val denoise = DenoiseConfig()
         check(!denoise.enabled)
-        check(denoise.model == DenoiseModel.NAFNET)
+        check(denoise.model == DenoiseModel.DRUNET)
         check(denoise.lumaStrength == 0.35f)
         check(denoise.chromaStrength == 0.85f)
         check(!denoise.isActive(isCameraBayerRaw = false, interactive = false))

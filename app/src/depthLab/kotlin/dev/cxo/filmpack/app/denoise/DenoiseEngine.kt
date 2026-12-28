@@ -405,15 +405,19 @@ internal object DenoiseEngine {
             val tileSrc = FloatArray(area * 3)
             val inputNchw = FloatArray(area * model.channels)
             val outNchw = FloatArray(area * 3)
-            val tileGain = if (model.shadowGuard) FloatArray(area) else null
+            // NAFNet's instability guards (tile gate, DRUNet retry, shadow fade) are
+            // opt-in via DenoiseConfig.safetyGate; without them NAFNet tiles are used
+            // as-is (only the decode clamp still applies).
+            val guarded = model.shadowGuard && clamped.safetyGate
+            val tileGain = if (guarded) FloatArray(area) else null
             if (model.channels == 4) {
                 inputNchw.fill(sigma, fromIndex = 3 * area, toIndex = 4 * area)
             }
 
-            // Tiles the fragile model fails the sanity gate on are retried with the
-            // bundled DRUNet, which is numerically stable in shadows, so rejected
+            // With the safety gate on, tiles the fragile model fails are retried with
+            // the bundled DRUNet, which is numerically stable in shadows, so rejected
             // tiles do not show up as un-denoised rectangles. Loaded on first use only.
-            val allowFallback = clamped.model.id != FALLBACK_MODEL_ID
+            val allowFallback = guarded && clamped.model.id != FALLBACK_MODEL_ID
             var fallbackChecked = false
             var fallbackInput: FloatArray? = null
             var fallbackOut: FloatArray? = null
@@ -473,12 +477,20 @@ internal object DenoiseEngine {
                     }
                     inferNs += System.nanoTime() - tInfer
 
-                    // NAFNet diverges on some dark tiles (outputs far outside the
-                    // log-normalized [0,1] image domain). Retry such tiles with DRUNet;
-                    // if that is unavailable or also implausible, keep the source tile.
+                    // A guarded NAFNet diverges on some dark tiles (outputs far outside
+                    // the log-normalized [0,1] image domain). Retry such tiles with
+                    // DRUNet; if that is unavailable or also implausible, keep the
+                    // source tile. Without the gate the tile output is trusted as-is.
                     var modelOut: FloatArray? = null
                     var modelGain: FloatArray? = null
-                    if (tileOutputTrustworthy(inputNchw, outNchw, area, model.shadowGuard)) {
+                    val trusted = when {
+                        // Stable models (DRUNet) always get the loose sanity check.
+                        !model.shadowGuard -> tileOutputTrustworthy(inputNchw, outNchw, area, strict = false)
+                        guarded -> tileOutputTrustworthy(inputNchw, outNchw, area, strict = true)
+                        // NAFNet with the safety gate switched off: no gate at all.
+                        else -> true
+                    }
+                    if (trusted) {
                         modelOut = outNchw
                         if (tileGain != null) {
                             for (p in 0 until area) {
@@ -675,8 +687,8 @@ internal object DenoiseEngine {
             timing.add("bias", biasMs * 1_000_000L)
             timing.add("blend", blendMs * 1_000_000L)
             PerformanceTiming.log(
-                "DENOISE_TIMING ${w}x${h} tiles=$totalTiles fallback=$rejectedTiles " +
-                    "fallbackModel=$fallbackTiles modelLoad=${modelLoadMs}ms " +
+                "DENOISE_TIMING ${w}x${h} tiles=$totalTiles gate=${if (guarded) "on" else "off"} " +
+                    "fallback=$rejectedTiles fallbackModel=$fallbackTiles modelLoad=${modelLoadMs}ms " +
                     timing.format(),
             )
             progress(1.0)

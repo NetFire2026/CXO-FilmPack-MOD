@@ -895,7 +895,7 @@ class Gate2BoundaryAndStressTest : InstrumentationTestCase() {
             assertEquals(45f, exp.perspective.pitch, 1e-5f)
             assertEquals(1f, exp.perspective.zoom, 1e-5f)
             assertEquals(1f, exp.perspective.panX, 1e-5f)
-            assertEquals(DenoiseModel.NAFNET, exp.denoise.model)
+            assertEquals(DenoiseModel.DRUNET, exp.denoise.model)
             assertEquals(1f, exp.denoise.lumaStrength, 1e-5f)
             assertEquals(0f, exp.denoise.chromaStrength, 1e-5f)
             assertEquals(10f, exp.denoise.k, 1e-5f)
