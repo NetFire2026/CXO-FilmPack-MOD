@@ -20,12 +20,15 @@ class BundledModelsTest : InstrumentationTestCase() {
             val name = spec.bundledAssetName ?: return@filter false
             runCatching { context.assets.open(name).close() }.isSuccess
         }
-        // Both AI denoise models are deliberately not bundled anymore: DRUNet is the
-        // recommended default and NAFNet is the faster experimental option; each ships
-        // as an optional offline package (drunet_rgb_512.zip / nafnet_rgb_512.zip)
-        // imported through AI 模型管理. A build without them keeps the APK smaller.
+        // NAFNet is never bundled (offline package nafnet_rgb_512.zip). DRUNet is
+        // bundled by default (-PcxoBundleDenoise=drunet) and omitted by
+        // -PcxoBundleDenoise=none, where it also ships as drunet_rgb_512.zip.
+        val expectedMissing = buildList {
+            if (!BuildConfig.BUNDLED_DENOISE_MODELS.contains("drunet")) add("drunet_rgb_512")
+            add("nafnet_rgb_512")
+        }
         assertEquals(
-            listOf("drunet_rgb_512", "nafnet_rgb_512"),
+            expectedMissing,
             ModelStore.catalog.map { it.id } - bundled.map { it.id }.toSet(),
         )
         for (spec in bundled) {

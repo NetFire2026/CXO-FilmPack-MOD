@@ -48,7 +48,26 @@ internal class ModelManagerDialog(
     private val bannerText = TextView(context).apply {
         textSize = 13f
         setTextColor(Palette.muted)
-        text = "AI 降噪模型 DRUNet / NAFNet 不再内置：请在对应条目点「导入」，选择 drunet_rgb_512.zip 或 nafnet_rgb_512.zip（离线包需含 onnx 与 ncnn GPU 文件，512 MB 上限，自动校验）"
+        text = denoiseBanner()
+    }
+
+    /** Banner reflects which denoise models are bundled in this build (DRUNet may be). */
+    private fun denoiseBanner(): String {
+        val denoise = ModelStore.inventory(host.applicationContext).filter { it.spec.isDenoiseModel }
+        val bundled = denoise.filter { it.source == ModelSource.BUNDLED }.map { it.spec.displayName }
+        val missingZips = denoise.filter { it.source == ModelSource.MISSING }
+            .map { it.spec.file.removeSuffix(".onnx") + ".zip" }
+        val importHint = "离线包需含 onnx 与 ncnn GPU 文件，512 MB 上限，自动校验"
+        return when {
+            missingZips.isEmpty() && bundled.isEmpty() ->
+                "AI 降噪模型已就绪；可在对应条目点「导入」替换为离线包（$importHint）"
+            missingZips.isEmpty() ->
+                "AI 降噪模型已内置（${bundled.joinToString(" / ")}）；也可在对应条目点「导入」替换为离线包（$importHint）"
+            bundled.isEmpty() ->
+                "AI 降噪模型未内置：请在对应条目点「导入」，选择 ${missingZips.joinToString(" 或 ")}（$importHint）"
+            else ->
+                "AI 降噪模型 ${bundled.joinToString(" / ")} 已内置；${missingZips.joinToString(" / ")} 未内置，请在对应条目点「导入」（$importHint）"
+        }
     }
     private val progressBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
         max = 100

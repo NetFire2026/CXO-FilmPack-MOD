@@ -163,6 +163,17 @@ val publicSigningReady = publicSigningStore != null && publicSigningStorePasswor
 
 val depthLab = providers.gradleProperty("cxoDepthLab").orNull?.let { file(it) }
 val stableDepth = depthLab ?: gradle.gradleUserHomeDir.resolve("cxo-depth")
+// Which AI denoise model ships inside the APK. `drunet` (default) bundles DRUNet RGB 512
+// so AI 降噪 works out of the box; `none` keeps both denoise models out of the APK
+// (drunet_rgb_512.zip / nafnet_rgb_512.zip import through AI 模型管理). NAFNet is never
+// bundled: it is slower with the safety gate on and always ships as an offline package.
+val bundledDenoiseModels: List<String> = when (
+    val value = providers.gradleProperty("cxoBundleDenoise").orElse("drunet").get().lowercase()
+) {
+    "drunet" -> listOf("drunet_rgb_512")
+    "none" -> emptyList()
+    else -> error("Unsupported cxoBundleDenoise=$value (expected 'drunet' or 'none')")
+}
 
 android {
     namespace = "dev.cxo.filmpack.app"
@@ -186,6 +197,11 @@ android {
         applicationId = if (providers.gradleProperty("cxo.debugId").orElse("false").get() == "true")
             "dev.cxo.filmpack.dbg" else "dev.cxo.filmpack.mod"
         buildConfigField("boolean", "EXPERIMENTAL_GPU_OUTPUT", "false")
+        buildConfigField(
+            "String",
+            "BUNDLED_DENOISE_MODELS",
+            "\"${bundledDenoiseModels.joinToString(",")}\"",
+        )
         minSdk = 26
         targetSdk = 37
         versionCode = 41
@@ -281,16 +297,18 @@ for (type in listOf("debug", "stable", "perf")) {
         continue
     }
     source.kotlin.srcDirs("src/depthLab/kotlin", "src/depthCommon/kotlin")
-    // Both AI denoise models (DRUNet RGB 512 and NAFNet RGB 512) are no longer bundled;
-    // each ships as an optional offline package (drunet_rgb_512.zip / nafnet_rgb_512.zip,
-    // onnx + ncnn param/bin) imported through AI 模型管理; `packageOfflineModels` builds
-    // them. NAFNet also diverges on dark tiles and, with the safety gate enabled, runs
-    // slower than DRUNet. The 7 remaining models cover depth/face/segmentation/super-res.
-    val models = listOf(
-        "proxy", "body_pose", "person_seg", "face_landmarks", "face_parsing_512",
-        "skin_retouch_512", "purephoto_span_x4",
+    // AI denoise packaging is controlled by -PcxoBundleDenoise: `drunet` (default) bundles
+    // DRUNet RGB 512 (onnx + ncnn param/bin), `none` bundles neither denoise model. NAFNet
+    // is never bundled and always ships as nafnet_rgb_512.zip (import via AI 模型管理);
+    // `packageOfflineModels` builds both offline zips. The 7 base models cover
+    // depth/face/segmentation/super-res.
+    val models = (
+        listOf(
+            "proxy", "body_pose", "person_seg", "face_landmarks", "face_parsing_512",
+            "skin_retouch_512", "purephoto_span_x4",
+        ) + bundledDenoiseModels
     ).map { inputsDir.resolve("$it.onnx") }
-    val ncnnRequired = listOf("purephoto_span_x4")
+    val ncnnRequired = (listOf("purephoto_span_x4") + bundledDenoiseModels)
         .flatMap { base -> listOf("$base.ncnn.param", "$base.ncnn.bin") }
         .map { inputsDir.resolve(it) }
     // Do not let `exists()` silently drop GPU assets: without them both AI engines

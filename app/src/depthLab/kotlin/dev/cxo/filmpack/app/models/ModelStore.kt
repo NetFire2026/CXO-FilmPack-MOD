@@ -145,7 +145,7 @@ internal object ModelStore {
             channels = 4,
             kind = "denoise",
             displayName = "DRUNet RGB 512",
-            purpose = "相机 Bayer RAW AI 降噪（默认推荐，可选离线包导入）",
+            purpose = "相机 Bayer RAW AI 降噪（默认推荐；支持离线包导入）",
         ),
         ModelSpec(
             id = "nafnet_rgb_512",
