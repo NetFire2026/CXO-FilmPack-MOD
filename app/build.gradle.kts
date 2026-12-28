@@ -281,15 +281,16 @@ for (type in listOf("debug", "stable", "perf")) {
         continue
     }
     source.kotlin.srcDirs("src/depthLab/kotlin", "src/depthCommon/kotlin")
-    // NAFNet RGB 512 is no longer bundled: it diverges on dark tiles and, with the
-    // safety gate enabled, runs slower than DRUNet without a visible gain. It ships
-    // as an optional offline package (nafnet_rgb_512.zip, onnx + ncnn param/bin)
-    // that users import through AI 模型管理; `packageNafnetOffline` builds that zip.
+    // Both AI denoise models (DRUNet RGB 512 and NAFNet RGB 512) are no longer bundled;
+    // each ships as an optional offline package (drunet_rgb_512.zip / nafnet_rgb_512.zip,
+    // onnx + ncnn param/bin) imported through AI 模型管理; `packageOfflineModels` builds
+    // them. NAFNet also diverges on dark tiles and, with the safety gate enabled, runs
+    // slower than DRUNet. The 7 remaining models cover depth/face/segmentation/super-res.
     val models = listOf(
         "proxy", "body_pose", "person_seg", "face_landmarks", "face_parsing_512",
-        "skin_retouch_512", "purephoto_span_x4", "drunet_rgb_512",
+        "skin_retouch_512", "purephoto_span_x4",
     ).map { inputsDir.resolve("$it.onnx") }
-    val ncnnRequired = listOf("purephoto_span_x4", "drunet_rgb_512")
+    val ncnnRequired = listOf("purephoto_span_x4")
         .flatMap { base -> listOf("$base.ncnn.param", "$base.ncnn.bin") }
         .map { inputsDir.resolve(it) }
     // Do not let `exists()` silently drop GPU assets: without them both AI engines
@@ -315,20 +316,27 @@ for (type in listOf("debug", "stable", "perf")) {
     dependencies.add("${type}Implementation", files(inputsDir.resolve("ort.aar")))
 }
 
-// Offline package for NAFNet (no longer bundled): a single .zip holding the ONNX
-// (ORT fallback + import validation) and the ncnn Vulkan assets (fast path) under
-// the catalog file names, importable from AI 模型管理 → NAFNet RGB 512 → 导入.
-// Output: app/build/offline-models/nafnet_rgb_512.zip
-val packageNafnetOffline = tasks.register<Zip>("packageNafnetOffline") {
+// Offline packages for the AI denoise models (no longer bundled): one .zip per model
+// holding the ONNX (ORT fallback + import validation) and the ncnn Vulkan assets (fast
+// path) under the catalog file names, importable from AI 模型管理 → <模型> → 导入.
+// Output: app/build/offline-models/drunet_rgb_512.zip and nafnet_rgb_512.zip
+fun registerOfflineModelTask(taskName: String, base: String) = tasks.register<Zip>(taskName) {
     group = "distribution"
-    description = "Builds nafnet_rgb_512.zip for manual import via AI 模型管理."
+    description = "Builds $base.zip for manual import via AI 模型管理."
     from(stableDepth) {
-        include("nafnet_rgb_512.onnx", "nafnet_rgb_512.ncnn.param", "nafnet_rgb_512.ncnn.bin")
+        include("$base.onnx", "$base.ncnn.param", "$base.ncnn.bin")
     }
-    archiveFileName.set("nafnet_rgb_512.zip")
+    archiveFileName.set("$base.zip")
     destinationDirectory.set(layout.buildDirectory.dir("offline-models"))
     isPreserveFileTimestamps = false
     isReproducibleFileOrder = true
+}
+val packageDrunetOffline = registerOfflineModelTask("packageDrunetOffline", "drunet_rgb_512")
+val packageNafnetOffline = registerOfflineModelTask("packageNafnetOffline", "nafnet_rgb_512")
+tasks.register("packageOfflineModels") {
+    group = "distribution"
+    description = "Builds all optional denoise model packages into build/offline-models."
+    dependsOn(packageDrunetOffline, packageNafnetOffline)
 }
 
 val testAar = providers.gradleProperty("cxoDepthTestAar").orNull

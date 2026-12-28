@@ -48,7 +48,7 @@ internal class ModelManagerDialog(
     private val bannerText = TextView(context).apply {
         textSize = 13f
         setTextColor(Palette.muted)
-        text = "支持导入 .onnx 或 .zip 模型包（512 MB 上限，自动校验；zip 可附带 .ncnn.param/.ncnn.bin 启用 GPU 加速）"
+        text = "AI 降噪模型 DRUNet / NAFNet 不再内置：请在对应条目点「导入」，选择 drunet_rgb_512.zip 或 nafnet_rgb_512.zip（离线包需含 onnx 与 ncnn GPU 文件，512 MB 上限，自动校验）"
     }
     private val progressBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
         max = 100
@@ -231,6 +231,15 @@ internal class ModelManagerDialog(
             setPadding(0, dp(4), 0, dp(8))
         }
         card.addView(subtitle)
+        if (spec.isDenoiseModel && entry.source == ModelSource.MISSING) {
+            card.addView(TextView(context).apply {
+                text = "未内置：请点下方「导入」选择 ${spec.file.removeSuffix(".onnx")}.zip"
+                textSize = 12f
+                setTextColor(Palette.accent)
+                setPadding(0, 0, 0, dp(8))
+                tag = "model_hint_${spec.id}"
+            })
+        }
         if (spec.isFaceParsingModel) {
             card.addView(android.widget.CheckBox(context).apply {
                 text = "启用精细人脸分割（仅限研究或评估）"

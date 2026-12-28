@@ -145,7 +145,7 @@ internal object ModelStore {
             channels = 4,
             kind = "denoise",
             displayName = "DRUNet RGB 512",
-            purpose = "相机 Bayer RAW AI 降噪",
+            purpose = "相机 Bayer RAW AI 降噪（默认推荐，可选离线包导入）",
         ),
         ModelSpec(
             id = "nafnet_rgb_512",
@@ -153,7 +153,7 @@ internal object ModelStore {
             channels = 3,
             kind = "denoise",
             displayName = "NAFNet RGB 512",
-            purpose = "相机 Bayer RAW 轻量 AI 降噪",
+            purpose = "相机 Bayer RAW 轻量 AI 降噪（可选离线包导入）",
         ),
     )
 
@@ -326,8 +326,23 @@ internal object ModelStore {
             val sidecarGroups = extracted
                 .mapNotNull { file -> ncnnBaseOf(file.name)?.let { base -> base to file } }
                 .groupBy({ it.first }, { it.second })
-            if (onnxFiles.isEmpty() && sidecarGroups.isEmpty()) {
-                return invalidImport("压缩包内未找到有效的 .onnx 或 ncnn 模型文件", cleanName)
+            if (onnxFiles.isEmpty()) {
+                return invalidImport(
+                    "压缩包内未找到 .onnx 模型文件（ncnn 伴随文件需与 onnx 一起打包）",
+                    cleanName,
+                )
+            }
+            // Reject a package dropped on the wrong model row: selecting drunet_rgb_512.zip
+            // from NAFNet's 导入 button would otherwise commit DRUNet weights under the
+            // NAFNet name and leave mismatched ncnn sidecars behind.
+            if (targetSpec != null && onnxFiles.size == 1) {
+                val matched = specForFilename(onnxFiles[0].name)
+                if (matched != null && matched.id != targetSpec.id) {
+                    return invalidImport(
+                        "该离线包属于「${matched.displayName}」（${matched.file}），请在对应模型条目下导入",
+                        cleanName,
+                    )
+                }
             }
 
             // Phase 1: copy to staging temp files and validate everything before any
@@ -357,9 +372,10 @@ internal object ModelStore {
                 val bin = files.firstOrNull { it.name.lowercase().endsWith(".ncnn.bin") }
                     ?: return invalidImport("压缩包缺少 ${base}.ncnn.bin（需与 .ncnn.param 成对出现）", base)
                 val destBase = onnxDestBase[base]
-                    ?: specForFilename("$base.onnx")?.file?.removeSuffix(".onnx")
-                    ?: targetSpec?.file?.removeSuffix(".onnx")
-                    ?: return invalidImport("无法识别压缩包内的 ncnn 模型：$base", base)
+                    ?: return invalidImport(
+                        "压缩包内的 ncnn 文件（$base.ncnn.*）与 ONNX 文件名不匹配",
+                        base,
+                    )
                 validateNcnnPair(param, bin)
                 for ((source, suffix) in listOf(param to ".ncnn.param", bin to ".ncnn.bin")) {
                     val destName = destBase + suffix

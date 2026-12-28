@@ -20,11 +20,12 @@ class BundledModelsTest : InstrumentationTestCase() {
             val name = spec.bundledAssetName ?: return@filter false
             runCatching { context.assets.open(name).close() }.isSuccess
         }
-        // NAFNet RGB 512 is deliberately not bundled anymore: it diverges on dark tiles
-        // and with its safety gate on is slower than DRUNet. It ships as an optional
-        // offline package (nafnet_rgb_512.zip) imported through AI 模型管理.
+        // Both AI denoise models are deliberately not bundled anymore: DRUNet is the
+        // recommended default and NAFNet is the faster experimental option; each ships
+        // as an optional offline package (drunet_rgb_512.zip / nafnet_rgb_512.zip)
+        // imported through AI 模型管理. A build without them keeps the APK smaller.
         assertEquals(
-            listOf("nafnet_rgb_512"),
+            listOf("drunet_rgb_512", "nafnet_rgb_512"),
             ModelStore.catalog.map { it.id } - bundled.map { it.id }.toSet(),
         )
         for (spec in bundled) {

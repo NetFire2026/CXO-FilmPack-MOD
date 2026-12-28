@@ -304,6 +304,9 @@ class ModelStoreAndVersionTest : InstrumentationTestCase() {
             isolatedModelsDir.listFiles().orEmpty().forEach { it.delete() }
             val missingBinZip = ByteArrayOutputStream().apply {
                 ZipOutputStream(this).use { zos ->
+                    zos.putNextEntry(ZipEntry("nafnet_rgb_512.onnx"))
+                    zos.write("onnx-placeholder".toByteArray())
+                    zos.closeEntry()
                     zos.putNextEntry(ZipEntry("nafnet_rgb_512.ncnn.param"))
                     zos.write("7767517\n2 1\n".toByteArray())
                     zos.closeEntry()
@@ -325,6 +328,9 @@ class ModelStoreAndVersionTest : InstrumentationTestCase() {
             // 5c. Bad ncnn param magic must be rejected
             val badMagicZip = ByteArrayOutputStream().apply {
                 ZipOutputStream(this).use { zos ->
+                    zos.putNextEntry(ZipEntry("nafnet_rgb_512.onnx"))
+                    zos.write("onnx-placeholder".toByteArray())
+                    zos.closeEntry()
                     zos.putNextEntry(ZipEntry("nafnet_rgb_512.ncnn.param"))
                     zos.write("not-ncnn-param".toByteArray())
                     zos.closeEntry()
@@ -344,6 +350,48 @@ class ModelStoreAndVersionTest : InstrumentationTestCase() {
             check(badMagic.diagnostics.any { it.code == DiagnosticCodes.MODEL_IMPORT_INVALID })
             check(isolatedModelsDir.listFiles().orEmpty().isEmpty()) {
                 "Rejected package must not leave files behind, found: ${isolatedModelsDir.listFiles()?.map { it.name }}"
+            }
+
+            // 5d. A NAFNet package selected from the DRUNet row must be rejected instead of
+            //     being committed under the wrong catalog file name with mismatched sidecars.
+            val drunetSpec = requireNotNull(ModelStore.specForId("drunet_rgb_512"))
+            val wrongRow = ModelStore.importFromStream(
+                context = context,
+                inputStream = ByteArrayInputStream(nafnetZip),
+                sourceName = "nafnet_rgb_512.zip",
+                targetSpec = drunetSpec,
+                modelsDirOverride = isolatedModelsDir,
+                onnxValidator = acceptAll,
+            )
+            check(wrongRow.value.isEmpty()) { "NAFNet package must not import into the DRUNet row" }
+            check(wrongRow.diagnostics.any { it.code == DiagnosticCodes.MODEL_IMPORT_INVALID })
+            check(isolatedModelsDir.listFiles().orEmpty().isEmpty()) {
+                "Mismatched package must not leave files behind, found: ${isolatedModelsDir.listFiles()?.map { it.name }}"
+            }
+
+            // 5e. A zip carrying only ncnn sidecars (no ONNX) must be rejected: ModelStore
+            //     resolves availability through the ONNX file, so it would show as 未安装.
+            val sidecarOnlyZip = ByteArrayOutputStream().apply {
+                ZipOutputStream(this).use { zos ->
+                    zos.putNextEntry(ZipEntry("nafnet_rgb_512.ncnn.param"))
+                    zos.write("7767517\n2 1\n".toByteArray())
+                    zos.closeEntry()
+                    zos.putNextEntry(ZipEntry("nafnet_rgb_512.ncnn.bin"))
+                    zos.write(ByteArray(64))
+                    zos.closeEntry()
+                }
+            }.toByteArray()
+            val sidecarOnly = ModelStore.importFromStream(
+                context = context,
+                inputStream = ByteArrayInputStream(sidecarOnlyZip),
+                sourceName = "nafnet_rgb_512.zip",
+                modelsDirOverride = isolatedModelsDir,
+                onnxValidator = acceptAll,
+            )
+            check(sidecarOnly.value.isEmpty()) { "Zip with sidecars but no ONNX must be rejected" }
+            check(sidecarOnly.diagnostics.any { it.code == DiagnosticCodes.MODEL_IMPORT_INVALID })
+            check(isolatedModelsDir.listFiles().orEmpty().isEmpty()) {
+                "Sidecar-only package must not leave files behind, found: ${isolatedModelsDir.listFiles()?.map { it.name }}"
             }
         } finally {
             evilTarget.delete()
@@ -423,6 +471,84 @@ class ModelStoreAndVersionTest : InstrumentationTestCase() {
                 Log.i("CXOModels", "NAFNET_PKG denoised center=${px.contentToString()} diags=${res.diagnostics.map { it.code }}")
                 check(px.all { it.isFinite() }) { "Non-finite NAFNet output: ${px.contentToString()}" }
                 check(px.all { it in 0f..1.5f }) { "Unexpected NAFNet output level: ${px.contentToString()}" }
+            }
+        }
+        // Leave the device clean; the UI import path commits the same files.
+        ModelStore.deleteExternalModel(context, spec)
+    }
+
+    /**
+     * End-to-end check for the optional DRUNet offline package: the zip pushed to the
+     * app's external files dir is imported through the same ModelStore path as the UI
+     * (real ORT validation, atomic commit) and the engine must then pick the imported
+     * ncnn param/bin pair (ncnn Vulkan) instead of falling back to ORT CPU.
+     * Skipped (pass) when the package was not pushed.
+     */
+    fun testImportedDrunetOfflinePackageRunsOnExternalNcnn() {
+        val context = instrumentation.targetContext
+        val pkg = File(context.getExternalFilesDir(null), "drunet_rgb_512.zip")
+        if (!pkg.isFile) {
+            Log.i("CXOModels", "SKIP drunet offline package test: ${pkg.absolutePath} missing")
+            return
+        }
+        val spec = requireNotNull(ModelStore.specForId("drunet_rgb_512"))
+        // Start from a clean slate: remove any previously imported copy.
+        runCatching { ModelStore.deleteExternalModel(context, spec) }
+
+        val result = pkg.inputStream().use { input ->
+            ModelStore.importFromStream(
+                context = context,
+                inputStream = input,
+                sourceName = "drunet_rgb_512.zip",
+                targetSpec = spec,
+            )
+        }
+        check(result.value == listOf(
+            "drunet_rgb_512.onnx",
+            "drunet_rgb_512.ncnn.param",
+            "drunet_rgb_512.ncnn.bin",
+        )) { "Offline package import failed: ${result.diagnostics}" }
+        val resolved = ModelStore.resolve(context, spec)
+        check(resolved is ResolvedModel.ExternalFile) { "Expected external ONNX, got $resolved" }
+        val pair = NcnnBridge.modelPair(context, "drunet_rgb_512")
+        check(pair != null) { "Imported ncnn pair was not resolved" }
+        val modelsDir = ModelStore.primaryModelsDir(context).canonicalPath
+        check(pair.first.canonicalPath.startsWith(modelsDir)) {
+            "ncnn param must come from the imported Models dir, got ${pair.first}"
+        }
+        check(pair.second.canonicalPath.startsWith(modelsDir)) {
+            "ncnn bin must come from the imported Models dir, got ${pair.second}"
+        }
+        Log.i("CXOModels", "DRUNET_PKG imported onnx=${resolved.file.length()} param=${pair.first.length()} bin=${pair.second.length()}")
+
+        ExperimentalLinearFrame(512, 512, channels = 3, cacheDir = context.cacheDir).use { frame ->
+            frame.fill(0.3f)
+            val res = DenoiseEngine.apply(
+                context = context,
+                frame = frame,
+                config = DenoiseConfig(
+                    enabled = true,
+                    model = DenoiseModel.DRUNET,
+                    lumaStrength = 0.35f,
+                    chromaStrength = 0.85f,
+                ),
+                isCameraBayerRaw = true,
+                interactive = false,
+                iso = 800f,
+                cacheDir = context.cacheDir,
+            )
+            check(res.diagnostics.none { it.code == DiagnosticCodes.GPU_BACKEND_FALLBACK }) {
+                "DRUNet fell back to ORT CPU instead of ncnn Vulkan: ${res.diagnostics}"
+            }
+            check(res.diagnostics.none { it.code == DiagnosticCodes.DENOISE_MODEL_MISSING }) {
+                "DRUNet model not found: ${res.diagnostics}"
+            }
+            res.value.use { out ->
+                val px = FloatArray(3)
+                out.getPixel(256, 256, px)
+                Log.i("CXOModels", "DRUNET_PKG denoised center=${px.contentToString()} diags=${res.diagnostics.map { it.code }}")
+                check(px.all { it.isFinite() }) { "Non-finite DRUNet output: ${px.contentToString()}" }
+                check(px.all { it in 0f..1.5f }) { "Unexpected DRUNet output level: ${px.contentToString()}" }
             }
         }
         // Leave the device clean; the UI import path commits the same files.

@@ -5566,6 +5566,17 @@ class MainActivity : ComponentActivity() {
         }
         container.addView(denoiseModelRow)
 
+        // Denoise models are optional offline packages (not bundled); when the selected one
+        // is missing, point the user to AI 模型管理 to import its zip.
+        val denoiseMissingHint = label("", 11.5f, EditorPalette.accent).apply {
+            tag = "denoise_model_missing_hint"
+            setPadding(dp(8), 0, dp(8), dp(6))
+            setOnClickListener {
+                ExperimentalLab.facade.showModelManager(this@MainActivity) { refreshAiUi?.invoke() }
+            }
+        }
+        container.addView(denoiseMissingHint)
+
         val safetyGateSwitch = CatalogGlassToggle(this, glassEnvironment).apply {
             text = "NAFNet 安全回退（瓦片校验 + DRUNet 兜底 + 暗部保护）"
             tag = "denoise_safety_gate"
@@ -5643,6 +5654,11 @@ class MainActivity : ComponentActivity() {
                 chip.text = "${m.displayName}${if (installed) "" else " · 未安装"}"
                 chip.setTextColor(if (sel) EditorPalette.background else EditorPalette.text)
                 chip.background = EditorPalette.rounded(if (sel) EditorPalette.accent else EditorPalette.surface, dp(12).toFloat(), 0x33D9B780)
+            }
+            val selectedDenoiseReady = ExperimentalLab.facade.isDenoiseModelAvailable(this, exp.denoise.model)
+            denoiseMissingHint.visibility = if (selectedDenoiseReady) View.GONE else View.VISIBLE
+            if (!selectedDenoiseReady) {
+                denoiseMissingHint.text = "未安装 ${exp.denoise.model.displayName}：点此导入 ${exp.denoise.model.id}.zip"
             }
             safetyGateSwitch.isChecked = exp.denoise.safetyGate
             safetyGateSwitch.visibility = if (exp.denoise.model == DenoiseModel.NAFNET) View.VISIBLE else View.GONE
