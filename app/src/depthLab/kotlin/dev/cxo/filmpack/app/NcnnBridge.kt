@@ -41,6 +41,25 @@ internal object NcnnBridge {
         }
     }
 
+    /** Per-stage fp16 control: packed layout, storage, arithmetic (Vulkan only). */
+    fun createEx(
+        paramPath: String,
+        binPath: String,
+        threads: Int,
+        useVulkan: Boolean,
+        fp16Packed: Boolean,
+        fp16Storage: Boolean,
+        fp16Arithmetic: Boolean,
+    ): Long {
+        if (!isAvailable) return 0L
+        return try {
+            nativeCreateEx(paramPath, binPath, threads, useVulkan, fp16Packed, fp16Storage, fp16Arithmetic)
+        } catch (t: Throwable) {
+            Log.w(TAG, "createEx failed: ${t.message}")
+            0L
+        }
+    }
+
     /** Returns 0 on success, negative on failure. */
     fun run(
         handle: Long,
@@ -121,6 +140,16 @@ internal object NcnnBridge {
         threads: Int,
         useVulkan: Boolean,
         useFp16: Boolean,
+    ): Long
+
+    private external fun nativeCreateEx(
+        paramPath: String,
+        binPath: String,
+        threads: Int,
+        useVulkan: Boolean,
+        fp16Packed: Boolean,
+        fp16Storage: Boolean,
+        fp16Arithmetic: Boolean,
     ): Long
 
     private external fun nativeRun(

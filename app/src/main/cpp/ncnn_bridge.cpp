@@ -34,10 +34,11 @@ Java_dev_cxo_filmpack_app_NcnnBridge_nativeAvailable(JNIEnv*, jclass) {
     return ncnn::get_gpu_count() > 0 ? JNI_TRUE : JNI_FALSE;
 }
 
-extern "C" JNIEXPORT jlong JNICALL
-Java_dev_cxo_filmpack_app_NcnnBridge_nativeCreate(
-    JNIEnv* env, jclass, jstring param_path, jstring bin_path,
-    jint threads, jboolean use_vulkan, jboolean use_fp16) {
+namespace {
+
+jlong create_handle(JNIEnv* env, jstring param_path, jstring bin_path,
+                    jint threads, jboolean use_vulkan,
+                    jboolean fp16_packed, jboolean fp16_storage, jboolean fp16_arithmetic) {
     if (param_path == nullptr || bin_path == nullptr) return 0;
     const char* p = env->GetStringUTFChars(param_path, nullptr);
     const char* b = env->GetStringUTFChars(bin_path, nullptr);
@@ -61,11 +62,10 @@ Java_dev_cxo_filmpack_app_NcnnBridge_nativeCreate(
             delete h;
             return 0;
         }
-        const bool fp16 = use_fp16 != JNI_FALSE;
-        h->opt.use_fp16_packed = fp16;
-        h->opt.use_fp16_storage = fp16;
-        h->opt.use_fp16_arithmetic = fp16;
-        h->opt.use_fp16_uniform = fp16;
+        h->opt.use_fp16_packed = fp16_packed != JNI_FALSE;
+        h->opt.use_fp16_storage = fp16_storage != JNI_FALSE;
+        h->opt.use_fp16_arithmetic = fp16_arithmetic != JNI_FALSE;
+        h->opt.use_fp16_uniform = fp16_arithmetic != JNI_FALSE;
         h->opt.use_int8_inference = false;
     } else {
         h->opt.use_fp16_packed = false;
@@ -96,10 +96,30 @@ Java_dev_cxo_filmpack_app_NcnnBridge_nativeCreate(
     }
     h->in_name = ins[0];
     h->out_name = outs[0];
-    LOGI("nativeCreate vulkan=%d fp16=%d threads=%d gpu_count=%d in=%s out=%s",
-         (int)h->vulkan, (int)(use_fp16 != JNI_FALSE), h->opt.num_threads,
+    LOGI("nativeCreate vulkan=%d fp16=%d/%d/%d threads=%d gpu_count=%d in=%s out=%s",
+         (int)h->vulkan, (int)h->opt.use_fp16_packed, (int)h->opt.use_fp16_storage,
+         (int)h->opt.use_fp16_arithmetic, h->opt.num_threads,
          ncnn::get_gpu_count(), h->in_name.c_str(), h->out_name.c_str());
     return reinterpret_cast<jlong>(h);
+}
+
+} // namespace
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_dev_cxo_filmpack_app_NcnnBridge_nativeCreate(
+    JNIEnv* env, jclass, jstring param_path, jstring bin_path,
+    jint threads, jboolean use_vulkan, jboolean use_fp16) {
+    return create_handle(env, param_path, bin_path, threads, use_vulkan,
+                         use_fp16, use_fp16, use_fp16);
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_dev_cxo_filmpack_app_NcnnBridge_nativeCreateEx(
+    JNIEnv* env, jclass, jstring param_path, jstring bin_path,
+    jint threads, jboolean use_vulkan,
+    jboolean fp16_packed, jboolean fp16_storage, jboolean fp16_arithmetic) {
+    return create_handle(env, param_path, bin_path, threads, use_vulkan,
+                         fp16_packed, fp16_storage, fp16_arithmetic);
 }
 
 extern "C" JNIEXPORT jint JNICALL

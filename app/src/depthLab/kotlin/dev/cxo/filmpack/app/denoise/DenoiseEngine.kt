@@ -141,9 +141,11 @@ internal class DenoiseLut(private val k: Float, private val peak: Float) {
     }
 
     fun decode(y: Float): Float {
-        if (peak <= 0f || k <= 0f) return 0f
-        if (!y.isFinite() || y < 0f || y > 1f) return DenoiseMath.decode(y, k, peak)
-        val pos = (y * 65535f).coerceIn(0f, 65535f)
+        if (peak <= 0f || k <= 0f || !y.isFinite()) return 0f
+        // Model outputs live in the log-normalized [0,1] image domain; anything
+        // outside is extrapolation and expm1 would blow it up (huge positives
+        // turn full exports blank white), so clamp before the lookup.
+        val pos = y.coerceIn(0f, 1f) * 65535f
         val i0 = pos.toInt()
         val i1 = min(DenoiseMath.LUT_SIZE - 1, i0 + 1)
         val f = pos - i0
@@ -159,6 +161,14 @@ internal class DenoiseLut(private val k: Float, private val peak: Float) {
 
 internal interface DenoiseTileModel : Closeable {
     val channels: Int
+
+    /**
+     * NAFNet's log-domain input normalization is unstable when its inputs are near
+     * zero (deep shadows): it makes up periodic chroma patterns and wildly
+     * out-of-range values there. Models that need a shadow guard have their
+     * correction faded out at very dark pixels.
+     */
+    val shadowGuard: Boolean get() = false
     fun run(inputNchw: FloatArray): FloatArray
 
     /** Reusable-output variant; production engines override it to avoid 3 MiB garbage per tile. */
@@ -178,6 +188,7 @@ internal class OrtDenoiseTileModel(
     private val inputName: String
     private val outputName: String
     override val channels: Int
+    override val shadowGuard: Boolean = modelId.startsWith("nafnet")
 
     init {
         session = OrtProviders.createSession(env, modelId, modelPath, null, 4)
@@ -236,10 +247,22 @@ internal class NcnnDenoiseTileModel(
     paramPath: String,
     binPath: String,
     override val channels: Int,
+    useFp16: Boolean = false,
+    override val shadowGuard: Boolean = false,
 ) : DenoiseTileModel {
     private val tile = DenoiseMath.TILE_SIZE
     private val area = tile * tile
-    private val handle = NcnnBridge.create(paramPath, binPath, 8, true, true)
+    // NAFNet's 36 residual blocks amplify the rounding of ncnn's fp16 Vulkan path:
+    // tile outputs drift far outside [0,1], so the log-domain decode produces
+    // garbage (mosaic in the preview, blank white exports). Only models verified
+    // stable in fp16 (DRUNet) keep the fast fp16 path; the default is exact fp32.
+    private val handle = if (useFp16) {
+        NcnnBridge.create(paramPath, binPath, 8, true, true)
+    } else {
+        NcnnBridge.createEx(
+            paramPath, binPath, 8, true, fp16Packed = false, fp16Storage = false, fp16Arithmetic = false,
+        )
+    }
     private val inBuf = NcnnBridge.allocateFloats(area * channels)
     private val outBuf = NcnnBridge.allocateFloats(area * 3)
 
@@ -283,6 +306,7 @@ internal class NcnnDenoiseTileModel(
 internal object DenoiseEngine {
     const val STAGE_NAME = "denoise"
     private const val TAG = "CXODENOISE"
+    private const val FALLBACK_MODEL_ID = "drunet_rgb_512"
 
     private val sessionCache = ModelSessionCache<DenoiseTileModel>("CXODENOISE")
     private val fallbackReported = HashSet<String>()
@@ -325,6 +349,7 @@ internal object DenoiseEngine {
         val sigma = clamped.sigma ?: DenoiseMath.autoSigma(iso)
         val diagnostics = ArrayList<ExperimentalDiagnosticItem>()
         var lease: ModelLease<DenoiseTileModel>? = null
+        var fallbackLease: ModelLease<DenoiseTileModel>? = null
         val model: DenoiseTileModel = if (tileModelOverride != null) {
             tileModelOverride
         } else {
@@ -380,9 +405,19 @@ internal object DenoiseEngine {
             val tileSrc = FloatArray(area * 3)
             val inputNchw = FloatArray(area * model.channels)
             val outNchw = FloatArray(area * 3)
+            val tileGain = if (model.shadowGuard) FloatArray(area) else null
             if (model.channels == 4) {
                 inputNchw.fill(sigma, fromIndex = 3 * area, toIndex = 4 * area)
             }
+
+            // Tiles the fragile model fails the sanity gate on are retried with the
+            // bundled DRUNet, which is numerically stable in shadows, so rejected
+            // tiles do not show up as un-denoised rectangles. Loaded on first use only.
+            val allowFallback = clamped.model.id != FALLBACK_MODEL_ID
+            var fallbackChecked = false
+            var fallbackInput: FloatArray? = null
+            var fallbackOut: FloatArray? = null
+            var fallbackTiles = 0
 
             val lut = DenoiseLut(clamped.k, peak)
             val totalTiles = max(1, ax.starts.size * ay.starts.size)
@@ -404,6 +439,7 @@ internal object DenoiseEngine {
             var encodeNs = 0L
             var inferNs = 0L
             var accumulateNs = 0L
+            var rejectedTiles = 0
 
             for (kIdx in ay.starts.indices) {
                 val ty = ay.starts[kIdx]
@@ -437,6 +473,48 @@ internal object DenoiseEngine {
                     }
                     inferNs += System.nanoTime() - tInfer
 
+                    // NAFNet diverges on some dark tiles (outputs far outside the
+                    // log-normalized [0,1] image domain). Retry such tiles with DRUNet;
+                    // if that is unavailable or also implausible, keep the source tile.
+                    var modelOut: FloatArray? = null
+                    var modelGain: FloatArray? = null
+                    if (tileOutputTrustworthy(inputNchw, outNchw, area, model.shadowGuard)) {
+                        modelOut = outNchw
+                        if (tileGain != null) {
+                            for (p in 0 until area) {
+                                val level = max(
+                                    inputNchw[p],
+                                    max(inputNchw[area + p], inputNchw[2 * area + p]),
+                                )
+                                tileGain[p] = shadowGain(level)
+                            }
+                            modelGain = tileGain
+                        }
+                    } else {
+                        rejectedTiles++
+                        if (allowFallback && !fallbackChecked) {
+                            fallbackChecked = true
+                            fallbackLease = openFallbackModel(context, resolveModel)
+                            fallbackLease?.value?.let { fm ->
+                                fallbackInput = FloatArray(area * fm.channels)
+                                fallbackOut = FloatArray(area * 3)
+                            }
+                        }
+                        val fb = fallbackLease?.value
+                        val fbIn = fallbackInput
+                        val fbOut = fallbackOut
+                        if (fb != null && fbIn != null && fbOut != null) {
+                            System.arraycopy(inputNchw, 0, fbIn, 0, area * 3)
+                            if (fb.channels == 4) fbIn.fill(sigma, 3 * area, 4 * area)
+                            fb.runInto(fbIn, fbOut)
+                            if (tileOutputTrustworthy(fbIn, fbOut, area, strict = false)) {
+                                modelOut = fbOut
+                                fallbackTiles++
+                            }
+                        }
+                    }
+                    val mo = modelOut
+                    val mg = modelGain
                     val tAcc = System.nanoTime()
                     val x0 = max(0, tx)
                     val x1 = min(w, tx + tile)
@@ -449,9 +527,22 @@ internal object DenoiseEngine {
                                 val tIdx = tileRowBase + (i - tx)
                                 val weight = (ax.window[i - tx] / ax.weightSums[i]) * wy
                                 val dstIdx = bandRow + i * 3
-                                val d0 = lut.decode(outNchw[tIdx])
-                                val d1 = lut.decode(outNchw[area + tIdx])
-                                val d2 = lut.decode(outNchw[2 * area + tIdx])
+                                val s0 = DenoiseMath.finiteSample(tileSrc[tIdx * 3])
+                                val s1 = DenoiseMath.finiteSample(tileSrc[tIdx * 3 + 1])
+                                val s2 = DenoiseMath.finiteSample(tileSrc[tIdx * 3 + 2])
+                                val d0: Float
+                                val d1: Float
+                                val d2: Float
+                                if (mo != null) {
+                                    val g = if (mg != null) mg[tIdx] else 1f
+                                    d0 = s0 + (lut.decode(mo[tIdx]) - s0) * g
+                                    d1 = s1 + (lut.decode(mo[area + tIdx]) - s1) * g
+                                    d2 = s2 + (lut.decode(mo[2 * area + tIdx]) - s2) * g
+                                } else {
+                                    d0 = s0
+                                    d1 = s1
+                                    d2 = s2
+                                }
                                 if (!d0.isFinite() || !d1.isFinite() || !d2.isFinite()) {
                                     error("Denoise produced non-finite value")
                                 }
@@ -470,9 +561,22 @@ internal object DenoiseEngine {
                                 val tIdx = tileRowBase + (i - tx)
                                 val weight = (ax.window[i - tx] / ax.weightSums[i]) * wy
                                 val dstIdx = i * 3
-                                val d0 = lut.decode(outNchw[tIdx])
-                                val d1 = lut.decode(outNchw[area + tIdx])
-                                val d2 = lut.decode(outNchw[2 * area + tIdx])
+                                val s0 = DenoiseMath.finiteSample(tileSrc[tIdx * 3])
+                                val s1 = DenoiseMath.finiteSample(tileSrc[tIdx * 3 + 1])
+                                val s2 = DenoiseMath.finiteSample(tileSrc[tIdx * 3 + 2])
+                                val d0: Float
+                                val d1: Float
+                                val d2: Float
+                                if (mo != null) {
+                                    val g = if (mg != null) mg[tIdx] else 1f
+                                    d0 = s0 + (lut.decode(mo[tIdx]) - s0) * g
+                                    d1 = s1 + (lut.decode(mo[area + tIdx]) - s1) * g
+                                    d2 = s2 + (lut.decode(mo[2 * area + tIdx]) - s2) * g
+                                } else {
+                                    d0 = s0
+                                    d1 = s1
+                                    d2 = s2
+                                }
                                 if (!d0.isFinite() || !d1.isFinite() || !d2.isFinite()) {
                                     error("Denoise produced non-finite value")
                                 }
@@ -571,7 +675,8 @@ internal object DenoiseEngine {
             timing.add("bias", biasMs * 1_000_000L)
             timing.add("blend", blendMs * 1_000_000L)
             PerformanceTiming.log(
-                "DENOISE_TIMING ${w}x${h} tiles=$totalTiles modelLoad=${modelLoadMs}ms " +
+                "DENOISE_TIMING ${w}x${h} tiles=$totalTiles fallback=$rejectedTiles " +
+                    "fallbackModel=$fallbackTiles modelLoad=${modelLoadMs}ms " +
                     timing.format(),
             )
             progress(1.0)
@@ -592,6 +697,7 @@ internal object DenoiseEngine {
             )
             return StageResult(frame, listOf(diag))
         } finally {
+            runCatching { fallbackLease?.close() }
             lease?.close()
         }
     }
@@ -620,6 +726,78 @@ internal object DenoiseEngine {
             throw e.cause ?: e
         } finally {
             pool.shutdownNow()
+        }
+    }
+
+    /**
+     * Clamp for NAFNet's output in shadows. Measured on device, the model is
+     * stable for normal scene levels but produces a periodic (pixel-grid aligned)
+     * chroma/luma lattice and eventually wild out-of-range values when the
+     * log-domain input is low. Its correction is faded out below ~4% of the
+     * encoded range and fully trusted above ~16%.
+     */
+    private fun shadowGain(level: Float): Float = ((level - 0.04f) * (1f / 0.12f)).coerceIn(0f, 1f)
+
+    /**
+     * Sanity gate for one tile of model output in the log-normalized [0,1] domain,
+     * compared against the encoded input of the same tile. Healthy denoising
+     * perturbs pixels by a few percent at most (preview tiles: mean |dy| <= 0.025);
+     * a diverging tile drifts far outside the input range, changes levels by more
+     * than 5% of the encoded range on average or shifts the tile's tone/colour
+     * systematically. Such a tile keeps its source pixels instead.
+     */
+    private fun tileOutputTrustworthy(
+        inputNchw: FloatArray,
+        outNchw: FloatArray,
+        area: Int,
+        strict: Boolean,
+    ): Boolean {
+        for (c in 0 until 3) {
+            val off = c * area
+            var inMin = Float.MAX_VALUE
+            var inMax = -Float.MAX_VALUE
+            for (p in 0 until area) {
+                val iv = inputNchw[off + p]
+                if (iv < inMin) inMin = iv
+                if (iv > inMax) inMax = iv
+            }
+            val lo = inMin - 0.06f
+            val hi = inMax + 0.06f
+            var outOfRange = 0
+            var absSum = 0.0
+            var signedSum = 0.0
+            for (p in 0 until area) {
+                val v = outNchw[off + p]
+                if (!v.isFinite() || v < -0.35f || v > 1.35f) return false
+                if (v < lo || v > hi) outOfRange++
+                if (strict) {
+                    val d = v - inputNchw[off + p]
+                    absSum += kotlin.math.abs(d)
+                    signedSum += d
+                }
+            }
+            if (outOfRange > area / 50) return false
+            if (strict) {
+                if (absSum > 0.05 * area) return false
+                if (kotlin.math.abs(signedSum) > 0.02 * area) return false
+            }
+        }
+        return true
+    }
+
+    /** Lazily resolves the DRUNet fallback used for tiles the fragile primary model fails on. */
+    private fun openFallbackModel(
+        context: Context,
+        resolveModel: (Context, dev.cxo.filmpack.app.models.ModelSpec) -> ResolvedModel?,
+    ): ModelLease<DenoiseTileModel>? {
+        val spec = ModelStore.specForId(FALLBACK_MODEL_ID) ?: return null
+        val resolved = resolveModel(context, spec) ?: return null
+        return try {
+            acquireModel(context, resolved, spec.channels, FALLBACK_MODEL_ID, mutableListOf())
+        } catch (t: Throwable) {
+            ExperimentalDiagnostic.rethrowIfCancellation(t)
+            Log.w(TAG, "DENOISE_FALLBACK unavailable: ${t.message}")
+            null
         }
     }
 
@@ -654,7 +832,13 @@ internal object DenoiseEngine {
             val pair = NcnnBridge.bundledModel(context, modelId)
             if (pair != null) {
                 try {
-                    val model = NcnnDenoiseTileModel(pair.first.absolutePath, pair.second.absolutePath, channels)
+                    val model = NcnnDenoiseTileModel(
+                        pair.first.absolutePath,
+                        pair.second.absolutePath,
+                        channels,
+                        useFp16 = modelId.startsWith("drunet"),
+                        shadowGuard = modelId.startsWith("nafnet"),
+                    )
                     Log.i(TAG, "DENOISE_BACKEND model=$modelId backend=ncnn_vulkan")
                     return model
                 } catch (t: Throwable) {
