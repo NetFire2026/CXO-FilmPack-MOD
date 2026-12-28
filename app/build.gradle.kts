@@ -283,7 +283,7 @@ for (type in listOf("debug", "stable", "perf")) {
         "proxy", "body_pose", "person_seg", "face_landmarks", "face_parsing_512",
         "skin_retouch_512", "purephoto_span_x4", "drunet_rgb_512", "nafnet_rgb_512",
     ).map { inputsDir.resolve("$it.onnx") }
-    val ncnnRequired = listOf("purephoto_span_x4", "drunet_rgb_512")
+    val ncnnRequired = listOf("purephoto_span_x4", "drunet_rgb_512", "nafnet_rgb_512")
         .flatMap { base -> listOf("$base.ncnn.param", "$base.ncnn.bin") }
         .map { inputsDir.resolve(it) }
     // Do not let `exists()` silently drop GPU assets: without them both AI engines
