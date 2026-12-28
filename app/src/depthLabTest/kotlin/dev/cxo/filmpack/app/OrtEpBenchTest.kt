@@ -9,6 +9,7 @@ import android.os.SystemClock
 import android.test.AndroidTestCase
 import android.util.Log
 import dev.cxo.filmpack.app.denoise.DenoiseEngine
+import dev.cxo.filmpack.app.models.ModelStore
 import dev.cxo.filmpack.app.superres.SuperResEngine
 import java.io.File
 import java.nio.ByteBuffer
@@ -123,6 +124,9 @@ class OrtEpBenchTest : AndroidTestCase() {
         }
         return out
     }
+
+    private fun copyAssetIfPresent(asset: String): File? =
+        if (runCatching { context.assets.open(asset).close() }.isSuccess) copyAssetToFile(asset) else null
 
     /** Wall-clock throughput of N concurrent sessions × T threads vs 1 session × 8 threads. */
     fun testParallelTileThroughput() {
@@ -278,6 +282,12 @@ class OrtEpBenchTest : AndroidTestCase() {
             Case("purephoto_realplksr_x4.onnx", 384, "cpu", 8, 3),
         )
         for (c in cases) {
+            // Optional models (e.g. NAFNet, shipped as an offline package) are skipped
+            // when the asset is not bundled in this build.
+            if (runCatching { context.assets.open(c.asset).close() }.isFailure) {
+                Log.i(tag, "EXTRA_SKIP ${c.asset} (not bundled)")
+                continue
+            }
             val file = copyAssetToFile(c.asset)
             val t = c.tile
             val area = t * t
@@ -332,8 +342,12 @@ class OrtEpBenchTest : AndroidTestCase() {
             Case("nafnet_rgb_512", 3, 3, 1),
         )
         for (c in cases) {
-            val param = copyAssetToFile("${c.name}.ncnn.param")
-            val bin = copyAssetToFile("${c.name}.ncnn.bin")
+            val param = copyAssetIfPresent("${c.name}.ncnn.param")
+            val bin = copyAssetIfPresent("${c.name}.ncnn.bin")
+            if (param == null || bin == null) {
+                Log.i(tag, "NCNN_SKIP ${c.name} (not bundled)")
+                continue
+            }
             val inW = 512
             val inH = 512
             val outW = inW * c.voxelScale
@@ -484,6 +498,11 @@ class OrtEpBenchTest : AndroidTestCase() {
             }
         }
         for (denoiseModel in listOf(DenoiseModel.DRUNET, DenoiseModel.NAFNET)) {
+            // NAFNet is an optional import (offline package); skip when not installed.
+            if (ModelStore.resolve(ctx, requireNotNull(ModelStore.specForId(denoiseModel.id))) == null) {
+                Log.i(tag, "ENGINE_DENOISE_SKIP model=$denoiseModel (not installed)")
+                continue
+            }
             ExperimentalLinearFrame(1024, 1024, channels = 3, cacheDir = ctx.cacheDir).use { frame ->
                 frame.fill(0.2f)
                 val t0 = SystemClock.elapsedRealtime()

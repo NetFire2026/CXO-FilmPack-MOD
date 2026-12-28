@@ -2,6 +2,7 @@ package dev.cxo.filmpack.app
 
 import android.content.Context
 import android.util.Log
+import dev.cxo.filmpack.app.models.ModelStore
 import java.io.File
 import java.io.FileNotFoundException
 import java.nio.ByteBuffer
@@ -87,19 +88,34 @@ internal object NcnnBridge {
     }
 
     /**
-     * Extracts the bundled `<base>.ncnn.param` / `<base>.ncnn.bin` assets into the
-     * app code cache (same directory as ModelStore's bundled ONNX files) and returns
-     * the pair, or null when either asset is not packaged or the native bridge is
-     * unavailable on this ABI.
+     * Resolves the `<base>.ncnn.param` / `<base>.ncnn.bin` pair for [base].
+     *
+     * Imported packages win: a pair committed by Model Manager into `files/Models`
+     * (or `externalFilesDir/Models`) enables models excluded from the APK, e.g. the
+     * optional NAFNet package. When no external pair exists, both files are extracted
+     * from the bundled assets into the app code cache.
      */
-    fun bundledModel(context: Context, base: String): Pair<File, File>? {
+    fun modelPair(context: Context, base: String): Pair<File, File>? {
         if (!isAvailable) return null
         return try {
-            val param = extractAsset(context, "$base.ncnn.param") ?: return null
-            val bin = extractAsset(context, "$base.ncnn.bin") ?: return null
+            val paramName = "$base.ncnn.param"
+            val binName = "$base.ncnn.bin"
+            val dirs = listOfNotNull(
+                ModelStore.primaryModelsDir(context),
+                ModelStore.secondaryModelsDir(context),
+            )
+            for (dir in dirs) {
+                val param = File(dir, paramName)
+                val bin = File(dir, binName)
+                if (param.isFile && param.length() > 0L && bin.isFile && bin.length() > 0L) {
+                    return param to bin
+                }
+            }
+            val param = extractAsset(context, paramName) ?: return null
+            val bin = extractAsset(context, binName) ?: return null
             param to bin
         } catch (t: Throwable) {
-            Log.w(TAG, "bundledModel($base) failed: ${t.message}")
+            Log.w(TAG, "modelPair($base) failed: ${t.message}")
             null
         }
     }
@@ -107,7 +123,7 @@ internal object NcnnBridge {
     private fun extractAsset(context: Context, assetName: String): File? {
         val directory = File(context.codeCacheDir, "bundled-models").apply { mkdirs() }
         val target = File(directory, assetName)
-        if (target.isFile && target.length() > 0L) return target
+        if (target.isFile && target.length() > 0L && assetPresent(context, assetName)) return target
         return try {
             context.assets.open(assetName).use { input ->
                 val staging = File.createTempFile("ncnn-", ".tmp", directory)
@@ -128,9 +144,19 @@ internal object NcnnBridge {
                 }
             }
         } catch (t: FileNotFoundException) {
+            // The asset is no longer bundled in this build (e.g. NAFNet moved to an
+            // optional import): drop any stale extraction so it cannot be reused.
+            runCatching { if (target.exists()) target.delete() }
             null
         }
     }
+
+    private fun assetPresent(context: Context, assetName: String): Boolean =
+        try {
+            context.assets.open(assetName).use { true }
+        } catch (t: FileNotFoundException) {
+            false
+        }
 
     private external fun nativeAvailable(): Boolean
 

@@ -190,7 +190,9 @@ android {
         targetSdk = 37
         versionCode = 41
         versionName = "2.0.0"
-        ndk { abiFilters += listOf("arm64-v8a","armeabi-v7a","x86","x86_64") }
+        // Release packaging ships arm64-v8a only (the ncnn Vulkan runtime is already
+        // arm64-v8a only; dropping the other three ABIs saves ~86 MB of native libs).
+        ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild { cmake { arguments += "-DANDROID_STL=c++_static" } }
         testInstrumentationRunner = "android.test.InstrumentationTestRunner"
     }
@@ -279,11 +281,15 @@ for (type in listOf("debug", "stable", "perf")) {
         continue
     }
     source.kotlin.srcDirs("src/depthLab/kotlin", "src/depthCommon/kotlin")
+    // NAFNet RGB 512 is no longer bundled: it diverges on dark tiles and, with the
+    // safety gate enabled, runs slower than DRUNet without a visible gain. It ships
+    // as an optional offline package (nafnet_rgb_512.zip, onnx + ncnn param/bin)
+    // that users import through AI 模型管理; `packageNafnetOffline` builds that zip.
     val models = listOf(
         "proxy", "body_pose", "person_seg", "face_landmarks", "face_parsing_512",
-        "skin_retouch_512", "purephoto_span_x4", "drunet_rgb_512", "nafnet_rgb_512",
+        "skin_retouch_512", "purephoto_span_x4", "drunet_rgb_512",
     ).map { inputsDir.resolve("$it.onnx") }
-    val ncnnRequired = listOf("purephoto_span_x4", "drunet_rgb_512", "nafnet_rgb_512")
+    val ncnnRequired = listOf("purephoto_span_x4", "drunet_rgb_512")
         .flatMap { base -> listOf("$base.ncnn.param", "$base.ncnn.bin") }
         .map { inputsDir.resolve(it) }
     // Do not let `exists()` silently drop GPU assets: without them both AI engines
@@ -307,6 +313,22 @@ for (type in listOf("debug", "stable", "perf")) {
         variant.sources.assets?.addGeneratedSourceDirectory(stageDepth) { it.assetsDirectory }
     }
     dependencies.add("${type}Implementation", files(inputsDir.resolve("ort.aar")))
+}
+
+// Offline package for NAFNet (no longer bundled): a single .zip holding the ONNX
+// (ORT fallback + import validation) and the ncnn Vulkan assets (fast path) under
+// the catalog file names, importable from AI 模型管理 → NAFNet RGB 512 → 导入.
+// Output: app/build/offline-models/nafnet_rgb_512.zip
+val packageNafnetOffline = tasks.register<Zip>("packageNafnetOffline") {
+    group = "distribution"
+    description = "Builds nafnet_rgb_512.zip for manual import via AI 模型管理."
+    from(stableDepth) {
+        include("nafnet_rgb_512.onnx", "nafnet_rgb_512.ncnn.param", "nafnet_rgb_512.ncnn.bin")
+    }
+    archiveFileName.set("nafnet_rgb_512.zip")
+    destinationDirectory.set(layout.buildDirectory.dir("offline-models"))
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
 }
 
 val testAar = providers.gradleProperty("cxoDepthTestAar").orNull

@@ -1,8 +1,11 @@
 package dev.cxo.filmpack.app
 
 import android.test.InstrumentationTestCase
+import android.util.Log
+import dev.cxo.filmpack.app.denoise.DenoiseEngine
 import dev.cxo.filmpack.app.models.ModelSource
 import dev.cxo.filmpack.app.models.ModelStore
+import dev.cxo.filmpack.app.models.ResolvedModel
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -260,9 +263,169 @@ class ModelStoreAndVersionTest : InstrumentationTestCase() {
             check(deleted.value)
             val afterDelete = ModelStore.inventory(context).first { it.spec.id == "proxy_depth" }
             check(afterDelete.source == ModelSource.BUNDLED)
+
+            // 5. Offline package import: zip carrying an ONNX plus ncnn param/bin sidecars
+            //    (NAFNet is no longer bundled and ships this way). The onnxValidator is
+            //    injected so the test can use tiny placeholder payloads.
+            val nafnetSpec = requireNotNull(ModelStore.specForId("nafnet_rgb_512"))
+            val acceptAll: (File) -> Unit = {}
+            val nafnetZip = ByteArrayOutputStream().apply {
+                ZipOutputStream(this).use { zos ->
+                    zos.putNextEntry(ZipEntry("nafnet_rgb_512.onnx"))
+                    zos.write("onnx-placeholder".toByteArray())
+                    zos.closeEntry()
+                    zos.putNextEntry(ZipEntry("nafnet_rgb_512.ncnn.param"))
+                    zos.write("7767517\n2 1\nInput in 0 1 in 0=1\n".toByteArray())
+                    zos.closeEntry()
+                    zos.putNextEntry(ZipEntry("nafnet_rgb_512.ncnn.bin"))
+                    zos.write(ByteArray(64) { 7 })
+                    zos.closeEntry()
+                }
+            }.toByteArray()
+            val pkgResult = ModelStore.importFromStream(
+                context = context,
+                inputStream = ByteArrayInputStream(nafnetZip),
+                sourceName = "nafnet_rgb_512.zip",
+                targetSpec = nafnetSpec,
+                modelsDirOverride = isolatedModelsDir,
+                onnxValidator = acceptAll,
+            )
+            check(pkgResult.value == listOf(
+                "nafnet_rgb_512.onnx",
+                "nafnet_rgb_512.ncnn.param",
+                "nafnet_rgb_512.ncnn.bin",
+            )) { "Offline package import failed: ${pkgResult.diagnostics}" }
+            val sidecarParam = File(isolatedModelsDir, "nafnet_rgb_512.ncnn.param")
+            val sidecarBin = File(isolatedModelsDir, "nafnet_rgb_512.ncnn.bin")
+            check(sidecarParam.isFile && sidecarParam.length() > 0L) { "ncnn param not committed" }
+            check(sidecarBin.isFile && sidecarBin.length() == 64L) { "ncnn bin not committed" }
+
+            // 5b. Missing companion bin must be rejected without leaving any files behind
+            isolatedModelsDir.listFiles().orEmpty().forEach { it.delete() }
+            val missingBinZip = ByteArrayOutputStream().apply {
+                ZipOutputStream(this).use { zos ->
+                    zos.putNextEntry(ZipEntry("nafnet_rgb_512.ncnn.param"))
+                    zos.write("7767517\n2 1\n".toByteArray())
+                    zos.closeEntry()
+                }
+            }.toByteArray()
+            val missingBin = ModelStore.importFromStream(
+                context = context,
+                inputStream = ByteArrayInputStream(missingBinZip),
+                sourceName = "nafnet_rgb_512.zip",
+                modelsDirOverride = isolatedModelsDir,
+                onnxValidator = acceptAll,
+            )
+            check(missingBin.value.isEmpty()) { "Zip without .ncnn.bin must be rejected" }
+            check(missingBin.diagnostics.any { it.code == DiagnosticCodes.MODEL_IMPORT_INVALID })
+            check(isolatedModelsDir.listFiles().orEmpty().isEmpty()) {
+                "Rejected package must not leave files behind, found: ${isolatedModelsDir.listFiles()?.map { it.name }}"
+            }
+
+            // 5c. Bad ncnn param magic must be rejected
+            val badMagicZip = ByteArrayOutputStream().apply {
+                ZipOutputStream(this).use { zos ->
+                    zos.putNextEntry(ZipEntry("nafnet_rgb_512.ncnn.param"))
+                    zos.write("not-ncnn-param".toByteArray())
+                    zos.closeEntry()
+                    zos.putNextEntry(ZipEntry("nafnet_rgb_512.ncnn.bin"))
+                    zos.write(ByteArray(16))
+                    zos.closeEntry()
+                }
+            }.toByteArray()
+            val badMagic = ModelStore.importFromStream(
+                context = context,
+                inputStream = ByteArrayInputStream(badMagicZip),
+                sourceName = "nafnet_rgb_512.zip",
+                modelsDirOverride = isolatedModelsDir,
+                onnxValidator = acceptAll,
+            )
+            check(badMagic.value.isEmpty()) { "Bad ncnn param magic must be rejected" }
+            check(badMagic.diagnostics.any { it.code == DiagnosticCodes.MODEL_IMPORT_INVALID })
+            check(isolatedModelsDir.listFiles().orEmpty().isEmpty()) {
+                "Rejected package must not leave files behind, found: ${isolatedModelsDir.listFiles()?.map { it.name }}"
+            }
         } finally {
             evilTarget.delete()
             isolatedModelsDir.deleteRecursively()
         }
+    }
+
+    /**
+     * End-to-end check for the optional NAFNet offline package: the zip pushed to the
+     * app's external files dir is imported through the same ModelStore path as the UI
+     * (real ORT validation, atomic commit) and the engine must then pick the imported
+     * ncnn param/bin pair (ncnn Vulkan) instead of falling back to ORT CPU.
+     * Skipped (pass) when the package was not pushed.
+     */
+    fun testImportedNafnetOfflinePackageRunsOnExternalNcnn() {
+        val context = instrumentation.targetContext
+        val pkg = File(context.getExternalFilesDir(null), "nafnet_rgb_512.zip")
+        if (!pkg.isFile) {
+            Log.i("CXOModels", "SKIP nafnet offline package test: ${pkg.absolutePath} missing")
+            return
+        }
+        val spec = requireNotNull(ModelStore.specForId("nafnet_rgb_512"))
+        // Start from a clean slate: remove any previously imported copy.
+        runCatching { ModelStore.deleteExternalModel(context, spec) }
+
+        val result = pkg.inputStream().use { input ->
+            ModelStore.importFromStream(
+                context = context,
+                inputStream = input,
+                sourceName = "nafnet_rgb_512.zip",
+                targetSpec = spec,
+            )
+        }
+        check(result.value == listOf(
+            "nafnet_rgb_512.onnx",
+            "nafnet_rgb_512.ncnn.param",
+            "nafnet_rgb_512.ncnn.bin",
+        )) { "Offline package import failed: ${result.diagnostics}" }
+        val resolved = ModelStore.resolve(context, spec)
+        check(resolved is ResolvedModel.ExternalFile) { "Expected external ONNX, got $resolved" }
+        val pair = NcnnBridge.modelPair(context, "nafnet_rgb_512")
+        check(pair != null) { "Imported ncnn pair was not resolved" }
+        val modelsDir = ModelStore.primaryModelsDir(context).canonicalPath
+        check(pair.first.canonicalPath.startsWith(modelsDir)) {
+            "ncnn param must come from the imported Models dir, got ${pair.first}"
+        }
+        check(pair.second.canonicalPath.startsWith(modelsDir)) {
+            "ncnn bin must come from the imported Models dir, got ${pair.second}"
+        }
+        Log.i("CXOModels", "NAFNET_PKG imported onnx=${resolved.file.length()} param=${pair.first.length()} bin=${pair.second.length()}")
+
+        ExperimentalLinearFrame(512, 512, channels = 3, cacheDir = context.cacheDir).use { frame ->
+            frame.fill(0.3f)
+            val res = DenoiseEngine.apply(
+                context = context,
+                frame = frame,
+                config = DenoiseConfig(
+                    enabled = true,
+                    model = DenoiseModel.NAFNET,
+                    lumaStrength = 0.35f,
+                    chromaStrength = 0.85f,
+                ),
+                isCameraBayerRaw = true,
+                interactive = false,
+                iso = 800f,
+                cacheDir = context.cacheDir,
+            )
+            check(res.diagnostics.none { it.code == DiagnosticCodes.GPU_BACKEND_FALLBACK }) {
+                "NAFNet fell back to ORT CPU instead of ncnn Vulkan: ${res.diagnostics}"
+            }
+            check(res.diagnostics.none { it.code == DiagnosticCodes.DENOISE_MODEL_MISSING }) {
+                "NAFNet model not found: ${res.diagnostics}"
+            }
+            res.value.use { out ->
+                val px = FloatArray(3)
+                out.getPixel(256, 256, px)
+                Log.i("CXOModels", "NAFNET_PKG denoised center=${px.contentToString()} diags=${res.diagnostics.map { it.code }}")
+                check(px.all { it.isFinite() }) { "Non-finite NAFNet output: ${px.contentToString()}" }
+                check(px.all { it in 0f..1.5f }) { "Unexpected NAFNet output level: ${px.contentToString()}" }
+            }
+        }
+        // Leave the device clean; the UI import path commits the same files.
+        ModelStore.deleteExternalModel(context, spec)
     }
 }

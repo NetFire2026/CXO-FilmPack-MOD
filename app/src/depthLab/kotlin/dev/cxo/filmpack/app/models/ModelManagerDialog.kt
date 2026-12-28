@@ -48,7 +48,7 @@ internal class ModelManagerDialog(
     private val bannerText = TextView(context).apply {
         textSize = 13f
         setTextColor(Palette.muted)
-        text = "支持导入 .onnx 或 .zip 模型包（512 MB 上限，自动校验 ONNX 结构）"
+        text = "支持导入 .onnx 或 .zip 模型包（512 MB 上限，自动校验；zip 可附带 .ncnn.param/.ncnn.bin 启用 GPU 加速）"
     }
     private val progressBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
         max = 100

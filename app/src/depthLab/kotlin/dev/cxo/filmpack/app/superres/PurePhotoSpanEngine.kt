@@ -228,7 +228,7 @@ internal object PurePhotoSpanEngine {
     ): SpanTileModel {
         val mode = DebugFlags.text("debug.cxo.sr.backend")?.trim()?.lowercase() ?: "auto"
         if (mode != "onnx") {
-            val pair = NcnnBridge.bundledModel(context, MODEL_ID)
+            val pair = NcnnBridge.modelPair(context, MODEL_ID)
             if (pair != null) {
                 try {
                     val model = NcnnSpanTileModel(pair.first.absolutePath, pair.second.absolutePath)
@@ -264,7 +264,7 @@ internal object PurePhotoSpanEngine {
     ): ModelLease<SpanTileModel> {
         val mode = DebugFlags.text("debug.cxo.sr.backend")?.trim()?.lowercase() ?: "auto"
         val onnxStamp = runCatching { ModelStore.modelFile(context, resolved).lastModified() }.getOrDefault(0L)
-        val ncnnStamp = NcnnBridge.bundledModel(context, MODEL_ID)?.let { (param, bin) ->
+        val ncnnStamp = NcnnBridge.modelPair(context, MODEL_ID)?.let { (param, bin) ->
             "${param.lastModified()}:${param.length()}:${bin.lastModified()}:${bin.length()}"
         } ?: "none"
         val key = "$MODEL_ID|backend=$mode|resolved=$resolved|onnx=$onnxStamp|ncnn=$ncnnStamp"

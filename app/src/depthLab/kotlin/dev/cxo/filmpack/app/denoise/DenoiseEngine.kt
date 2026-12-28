@@ -822,7 +822,7 @@ internal object DenoiseEngine {
     ): ModelLease<DenoiseTileModel> {
         val backend = DebugFlags.text("debug.cxo.denoise.backend")?.trim()?.lowercase() ?: "auto"
         val onnxStamp = runCatching { ModelStore.modelFile(context, resolved).lastModified() }.getOrDefault(0L)
-        val ncnnStamp = NcnnBridge.bundledModel(context, modelId)?.let { (param, bin) ->
+        val ncnnStamp = NcnnBridge.modelPair(context, modelId)?.let { (param, bin) ->
             "${param.lastModified()}:${param.length()}:${bin.lastModified()}:${bin.length()}"
         } ?: "none"
         val key = "$modelId|backend=$backend|ch=$channels|resolved=$resolved|onnx=$onnxStamp|ncnn=$ncnnStamp"
@@ -841,7 +841,7 @@ internal object DenoiseEngine {
         diagnostics: MutableList<ExperimentalDiagnosticItem>,
     ): DenoiseTileModel {
         if (backend != "onnx") {
-            val pair = NcnnBridge.bundledModel(context, modelId)
+            val pair = NcnnBridge.modelPair(context, modelId)
             if (pair != null) {
                 try {
                     val model = NcnnDenoiseTileModel(

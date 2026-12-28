@@ -78,6 +78,7 @@ sealed interface ResolvedModel {
 internal object ModelStore {
     const val STAGE_NAME = "model_store"
     const val MAX_MODEL_BYTES: Long = 512L * 1024L * 1024L
+    private const val MAX_NCNN_PARAM_BYTES: Long = 8L * 1024L * 1024L
 
     val catalog: List<ModelSpec> = listOf(
         ModelSpec(
@@ -208,12 +209,21 @@ internal object ModelStore {
 
     fun inventory(context: Context): List<ModelInventoryEntry> = catalog.map { spec ->
         when (val resolved = resolve(context, spec)) {
-            is ResolvedModel.ExternalFile -> ModelInventoryEntry(
-                spec = spec,
-                source = ModelSource.EXTERNAL,
-                file = resolved.file,
-                sizeBytes = resolved.file.length(),
-            )
+            is ResolvedModel.ExternalFile -> {
+                // Imported packages may carry ncnn sidecars next to the ONNX; report the
+                // full on-disk footprint the user would free by deleting this model.
+                val base = spec.file.removeSuffix(".onnx")
+                val sidecarBytes = listOf("$base.ncnn.param", "$base.ncnn.bin")
+                    .map { File(resolved.file.parentFile, it) }
+                    .filter { it.isFile }
+                    .sumOf { it.length() }
+                ModelInventoryEntry(
+                    spec = spec,
+                    source = ModelSource.EXTERNAL,
+                    file = resolved.file,
+                    sizeBytes = resolved.file.length() + sidecarBytes,
+                )
+            }
             is ResolvedModel.BundledAsset -> ModelInventoryEntry(
                 spec = spec,
                 source = ModelSource.BUNDLED,
@@ -275,6 +285,12 @@ internal object ModelStore {
         val isZip = lower.endsWith(".zip")
         val isOnnx = lower.endsWith(".onnx")
         if (!isZip && !isOnnx) {
+            if (lower.endsWith(".ncnn.param") || lower.endsWith(".ncnn.bin")) {
+                return invalidImport(
+                    "ncnn 模型需与配套文件一起打包为 .zip 导入：$cleanName",
+                    cleanName,
+                )
+            }
             return invalidImport(
                 "不支持的模型文件：$cleanName（仅支持 .onnx 或 .zip）",
                 cleanName,
@@ -301,27 +317,66 @@ internal object ModelStore {
                 return StageResult(listOf(destName))
             }
 
-            // ZIP archive flow with Zip-Slip path sanitization + size cap + ORT check before committing.
-            val extractedOnnx = extractZipSafely(inputStream, stagingDir)
-            if (extractedOnnx.isEmpty()) {
-                return invalidImport("压缩包内未找到有效的 .onnx 模型文件", cleanName)
+            // ZIP archive flow with Zip-Slip path sanitization + size cap + validation
+            // before committing. Accepts ONNX payloads and optional ncnn sidecars
+            // (`<base>.ncnn.param` + `<base>.ncnn.bin`) so an imported model can run on
+            // the ncnn Vulkan fast path instead of degrading to ORT CPU.
+            val extracted = extractZipSafely(inputStream, stagingDir)
+            val onnxFiles = extracted.filter { it.name.lowercase().endsWith(".onnx") }
+            val sidecarGroups = extracted
+                .mapNotNull { file -> ncnnBaseOf(file.name)?.let { base -> base to file } }
+                .groupBy({ it.first }, { it.second })
+            if (onnxFiles.isEmpty() && sidecarGroups.isEmpty()) {
+                return invalidImport("压缩包内未找到有效的 .onnx 或 ncnn 模型文件", cleanName)
             }
 
-            val imported = mutableListOf<String>()
-            for (candidate in extractedOnnx) {
+            // Phase 1: copy to staging temp files and validate everything before any
+            // catalog file is touched, so a bad member cannot leave a half-imported model.
+            val pending = mutableListOf<Pair<File, String>>() // tmp -> destination name
+            val onnxDestBase = mutableMapOf<String, String>()
+            for (candidate in onnxFiles) {
                 val candidateName = candidate.name
-                val destName = if (targetSpec != null && extractedOnnx.size == 1) {
+                val destName = if (targetSpec != null && onnxFiles.size == 1) {
                     targetSpec.file
                 } else {
                     specForFilename(candidateName)?.file ?: candidateName
                 }
-                val destFile = resolveSafeChild(modelsDir, destName)
+                resolveSafeChild(modelsDir, destName)
                     ?: return invalidImport("压缩包内包含非法目标路径：$candidateName", candidateName)
-
                 val tmpFile = File(modelsDir, ".tmp-${UUID.randomUUID()}-$destName")
                 tempFiles += tmpFile
                 copyFileBounded(candidate, tmpFile, MAX_MODEL_BYTES)
                 validateOrReject(tmpFile, destName, onnxValidator)
+                pending += tmpFile to destName
+                onnxDestBase[candidateName.dropLast(".onnx".length)] = destName.removeSuffix(".onnx")
+            }
+
+            for ((base, files) in sidecarGroups) {
+                val param = files.firstOrNull { it.name.lowercase().endsWith(".ncnn.param") }
+                    ?: return invalidImport("压缩包缺少 ${base}.ncnn.param（需与 .ncnn.bin 成对出现）", base)
+                val bin = files.firstOrNull { it.name.lowercase().endsWith(".ncnn.bin") }
+                    ?: return invalidImport("压缩包缺少 ${base}.ncnn.bin（需与 .ncnn.param 成对出现）", base)
+                val destBase = onnxDestBase[base]
+                    ?: specForFilename("$base.onnx")?.file?.removeSuffix(".onnx")
+                    ?: targetSpec?.file?.removeSuffix(".onnx")
+                    ?: return invalidImport("无法识别压缩包内的 ncnn 模型：$base", base)
+                validateNcnnPair(param, bin)
+                for ((source, suffix) in listOf(param to ".ncnn.param", bin to ".ncnn.bin")) {
+                    val destName = destBase + suffix
+                    resolveSafeChild(modelsDir, destName)
+                        ?: return invalidImport("压缩包内包含非法目标路径：${source.name}", source.name)
+                    val tmpFile = File(modelsDir, ".tmp-${UUID.randomUUID()}-$destName")
+                    tempFiles += tmpFile
+                    copyFileBounded(source, tmpFile, MAX_MODEL_BYTES)
+                    pending += tmpFile to destName
+                }
+            }
+
+            // Phase 2: atomic commit of every validated member.
+            val imported = mutableListOf<String>()
+            for ((tmpFile, destName) in pending) {
+                val destFile = resolveSafeChild(modelsDir, destName)
+                    ?: return invalidImport("压缩包内包含非法目标路径：$destName", destName)
                 commitAtomic(tmpFile, destFile)
                 imported += destName
             }
@@ -427,15 +482,17 @@ internal object ModelStore {
     fun deleteExternalModel(context: Context, spec: ModelSpec): StageResult<Boolean> {
         return try {
             var deleted = false
-            val primary = File(primaryModelsDir(context), spec.file)
-            if (primary.exists()) {
-                if (!primary.delete()) throw IOException("无法删除 ${primary.name}")
-                deleted = true
-            }
-            val secondary = secondaryModelsDir(context)?.let { File(it, spec.file) }
-            if (secondary != null && secondary.exists()) {
-                if (!secondary.delete()) throw IOException("无法删除 ${secondary.name}")
-                deleted = true
+            val base = spec.file.removeSuffix(".onnx")
+            val names = listOf(spec.file, "$base.ncnn.param", "$base.ncnn.bin")
+            val dirs = listOfNotNull(primaryModelsDir(context), secondaryModelsDir(context))
+            for (name in names) {
+                for (dir in dirs) {
+                    val f = File(dir, name)
+                    if (f.exists()) {
+                        if (!f.delete()) throw IOException("无法删除 ${f.name}")
+                        deleted = true
+                    }
+                }
             }
             StageResult(deleted)
         } catch (t: Throwable) {
@@ -537,12 +594,35 @@ internal object ModelStore {
                 }
                 zip.closeEntry()
 
-                if (target.name.lowercase().endsWith(".onnx") && target.length() > 0L) {
+                if (target.length() > 0L) {
                     extracted += target
                 }
             }
         }
         return extracted
+    }
+
+    /** Base name of an ncnn sidecar (`<base>.ncnn.param` / `<base>.ncnn.bin`), or null. */
+    private fun ncnnBaseOf(fileName: String): String? {
+        val lower = fileName.lowercase()
+        return when {
+            lower.endsWith(".ncnn.param") -> fileName.dropLast(".ncnn.param".length)
+            lower.endsWith(".ncnn.bin") -> fileName.dropLast(".ncnn.bin".length)
+            else -> null
+        }
+    }
+
+    /** ncnn `.param` starts with the plain-text magic `7767517`; the `.bin` is raw weights. */
+    private fun validateNcnnPair(param: File, bin: File) {
+        if (param.length() <= 0L) throw ModelValidationException("ncnn 参数文件为空：${param.name}")
+        if (param.length() > MAX_NCNN_PARAM_BYTES) throw ModelValidationException("ncnn 参数文件异常过大：${param.name}")
+        if (bin.length() <= 0L) throw ModelValidationException("ncnn 权重文件为空：${bin.name}")
+        val header = ByteArray(16)
+        val read = FileInputStream(param).use { it.read(header) }
+        val magic = if (read > 0) String(header, 0, read, Charsets.US_ASCII).trim() else ""
+        if (!magic.startsWith("7767517")) {
+            throw ModelValidationException("ncnn 参数文件头部校验失败（缺少 7767517 魔数）：${param.name}")
+        }
     }
 
     private fun resolveSafeChild(rootDir: File, childName: String): File? {

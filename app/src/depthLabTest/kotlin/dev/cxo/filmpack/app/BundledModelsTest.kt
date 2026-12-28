@@ -16,7 +16,18 @@ class BundledModelsTest : InstrumentationTestCase() {
         val context = instrumentation.targetContext
         val env = OrtEnvironment.getEnvironment()
         assertEquals(9, ModelStore.catalog.size)
-        for (spec in ModelStore.catalog) {
+        val bundled = ModelStore.catalog.filter { spec ->
+            val name = spec.bundledAssetName ?: return@filter false
+            runCatching { context.assets.open(name).close() }.isSuccess
+        }
+        // NAFNet RGB 512 is deliberately not bundled anymore: it diverges on dark tiles
+        // and with its safety gate on is slower than DRUNet. It ships as an optional
+        // offline package (nafnet_rgb_512.zip) imported through AI 模型管理.
+        assertEquals(
+            listOf("nafnet_rgb_512"),
+            ModelStore.catalog.map { it.id } - bundled.map { it.id }.toSet(),
+        )
+        for (spec in bundled) {
             val asset = ResolvedModel.BundledAsset(requireNotNull(spec.bundledAssetName))
             val path = ModelStore.modelFile(context, asset)
             val start = android.os.SystemClock.elapsedRealtime()
