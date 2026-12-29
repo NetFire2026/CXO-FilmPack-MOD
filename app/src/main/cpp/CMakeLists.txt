@@ -193,7 +193,8 @@ if(NOT ANDROID_ABI STREQUAL "arm64-v8a")
     add_library(cxo_resample SHARED unsupported.cpp)
     add_library(cxo_scene SHARED unsupported.cpp)
     add_library(cxo_ncnn SHARED unsupported.cpp)
-    foreach(_cxo_target cxo_pack cxo_film cxo_entry cxo_jpeg cxo_rawhsv cxo_rawrgb cxo_grain cxo_cmm cxo_post cxo_resample cxo_scene cxo_ncnn)
+    add_library(cxo_depthkernels SHARED unsupported.cpp)
+    foreach(_cxo_target cxo_pack cxo_film cxo_entry cxo_jpeg cxo_rawhsv cxo_rawrgb cxo_grain cxo_cmm cxo_post cxo_resample cxo_scene cxo_ncnn cxo_depthkernels)
         cxo_hide_symbols(${_cxo_target})
         target_link_options(${_cxo_target} PRIVATE -Wl,-z,max-page-size=16384)
     endforeach()
@@ -326,4 +327,15 @@ target_link_libraries(cxo_ncnn PRIVATE
     "${NCNN_VENDOR}/lib/libGenericCodeGen.a"
     "${NCNN_VENDOR}/lib/libSPIRV.a"
     vulkan log android m)
+
+# depthLab pixel kernels (FastKernels): denoise tile encode + feathered band
+# accumulate, PurePhoto-SPAN L16 luminance conversion/blit. Bit-exact mirrors
+# of the Kotlin reference loops (same IEEE op order, no FMA, no fast-math);
+# the Kotlin loops remain as reference and fallback on other ABIs.
+add_library(cxo_depthkernels SHARED depth_kernels.cpp)
+target_compile_features(cxo_depthkernels PRIVATE cxx_std_17)
+target_compile_options(cxo_depthkernels PRIVATE -O3 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off)
+cxo_hide_symbols(cxo_depthkernels)
+target_link_options(cxo_depthkernels PRIVATE -Wl,-z,max-page-size=16384)
+target_link_libraries(cxo_depthkernels PRIVATE m)
 

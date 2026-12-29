@@ -40,10 +40,11 @@ import kotlin.math.sqrt
  * so their output stays bit-identical.
  */
 internal class RawPreview16Cache(context: Context) {
-    private val resolver = context.applicationContext.contentResolver
+    private val app = context.applicationContext
+    private val resolver = app.contentResolver
     // One directory per install: a grid is only a 1:1 render for the law that
     // built it, so another build's entries are never read.
-    private val root = File(context.applicationContext.cacheDir, "$DIRECTORY-${DecoderGeneration.read(context)}")
+    private val root = File(app.cacheDir, "$DIRECTORY-${DecoderGeneration.read(app)}")
     private val writer = Executors.newSingleThreadExecutor { task ->
         Thread(task, "cxo-raw-preview16").apply { isDaemon = true }
     }
@@ -59,12 +60,16 @@ internal class RawPreview16Cache(context: Context) {
 
     init {
         // A new install orphans the previous directory; drop it once in the
-        // background instead of letting up to MAX_BYTES of stale cache linger.
-        writer.execute { DecoderGeneration.retireOthers(context.applicationContext.cacheDir, DIRECTORY_PREFIX, root) }
+        // background instead of letting stale cache linger.
+        writer.execute { DecoderGeneration.retireOthers(app.cacheDir, DIRECTORY_PREFIX, root) }
     }
 
     /** Queued builds still land; the thread ends after the last of them. */
     fun close() = writer.shutdown()
+
+    fun sizeBytes(): Long = PreviewCacheBudget.sizeBytes(root)
+
+    fun entryCount(): Int = PreviewCacheBudget.entryCount(root)
 
     /** Null on a miss, or when this build is disabled for an A/B run. */
     fun open(uri: Uri): RawCameraLinear16Photo? {
@@ -239,8 +244,6 @@ internal class RawPreview16Cache(context: Context) {
      * only bounds what this app would otherwise grow without limit. */
     private fun trim() {
         val files = root.listFiles() ?: return
-        files.filter { it.name.endsWith(".tmp") }
-            .forEach { if (System.currentTimeMillis() - it.lastModified() > 600_000L) it.delete() }
         val entries = files.filterNot { it.name.endsWith(".tmp") }
             .groupBy { it.name.substringBeforeLast('.') }
         // L9: a raster whose sidecar never landed (crash between the two
@@ -251,13 +254,7 @@ internal class RawPreview16Cache(context: Context) {
                 group.forEach { it.delete() }
             }
         }
-        var total = entries.values.sumOf { group -> group.sumOf { it.length() } }
-        if (total <= MAX_BYTES) return
-        for ((_, group) in entries.entries.sortedBy { it.value.maxOf { file -> file.lastModified() } }) {
-            if (total <= KEEP_BYTES) break
-            val size = group.sumOf { it.length() }
-            if (group.all { it.delete() }) total -= size
-        }
+        PreviewCacheBudget.trimDir(root, PreviewCacheBudget.limitBytes(app))
     }
 
     private fun keyFor(uri: Uri): String? = try {
@@ -266,9 +263,10 @@ internal class RawPreview16Cache(context: Context) {
         Log.w(TAG, "rawPreview16=key-failed ${failure.message}"); null
     }
 
-    /** Read once: the flag exists so a device A/B is a `setprop` + force-stop,
-     * and the reflection behind it is not free enough to pay per render call. */
-    private val enabled: Boolean by lazy { DebugFlags.flag("debug.cxo.p16", true) }
+    /** Honours both the A/B `debug.cxo.p16` flag and the live shared cache
+     * budget, so selecting "关闭并清空" takes effect without a restart. */
+    private val enabled: Boolean get() =
+        DebugFlags.flag("debug.cxo.p16", true) && PreviewCacheBudget.limitBytes(app) > 0L
 
     internal companion object {
         const val TAG = "CXOPerf"
@@ -282,8 +280,20 @@ internal class RawPreview16Cache(context: Context) {
          * library thumbnails) from the same file. */
         internal const val PREVIEW_EDGE = 1280
         const val PREVIEW_PIXELS = 2_000_000L
-        const val MAX_BYTES = 128L * 1024 * 1024
-        const val KEEP_BYTES = 64L * 1024 * 1024
         val lock = Any()
+
+        /** Apply the shared budget from the settings dialog without holding an
+         * instance of the cache (it is owned by PhotoProcessor / GrainPackStore). */
+        fun applyBudget(context: Context) {
+            val app = context.applicationContext
+            val dir = File(app.cacheDir, "$DIRECTORY-${DecoderGeneration.read(app)}")
+            PreviewCacheBudget.trimDir(dir, PreviewCacheBudget.limitBytes(app))
+        }
+
+        fun clear(context: Context) {
+            val app = context.applicationContext
+            val dir = File(app.cacheDir, "$DIRECTORY-${DecoderGeneration.read(app)}")
+            PreviewCacheBudget.trimDir(dir, 0L)
+        }
     }
 }

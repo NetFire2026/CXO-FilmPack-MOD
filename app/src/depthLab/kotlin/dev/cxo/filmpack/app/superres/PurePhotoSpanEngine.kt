@@ -11,6 +11,7 @@ import dev.cxo.filmpack.app.DiagnosticSeverity
 import dev.cxo.filmpack.app.ExperimentalDiagnostic
 import dev.cxo.filmpack.app.ExperimentalDiagnosticItem
 import dev.cxo.filmpack.app.ExperimentalLinearFrame
+import dev.cxo.filmpack.app.FastKernels
 import dev.cxo.filmpack.app.ModelLease
 import dev.cxo.filmpack.app.ModelSessionCache
 import dev.cxo.filmpack.app.NcnnBridge
@@ -18,6 +19,7 @@ import dev.cxo.filmpack.app.OrtProviders
 import dev.cxo.filmpack.app.PerformanceTiming
 import dev.cxo.filmpack.app.StageResult
 import dev.cxo.filmpack.app.SuperResConfig
+import dev.cxo.filmpack.app.forEachRowChunk
 import dev.cxo.filmpack.app.models.ModelStore
 import dev.cxo.filmpack.app.models.ResolvedModel
 import java.io.Closeable
@@ -339,6 +341,7 @@ internal object PurePhotoSpanEngine {
         val originLocalX = pad * 4 - 1
         val originLocalY = pad * 4 - 1
 
+        val nativeKernels = FastKernels.available
         val timing = PerformanceTiming.Accumulator()
         var luma: Luma16Buffer? = null
         try {
@@ -360,12 +363,16 @@ internal object PurePhotoSpanEngine {
                     // 1. Edge-clamped tile -> sRGB NCHW input.
                     val tIn = System.nanoTime()
                     frame.readTile(inX0, inY0, tile, tile, tileRgb)
-                    inBuf.position(0)
-                    for (p in 0 until area) {
-                        val s = p * 3
-                        inBuf.put(p, SrgbLut.linearToSrgbFast(tileRgb[s]))
-                        inBuf.put(area + p, SrgbLut.linearToSrgbFast(tileRgb[s + 1]))
-                        inBuf.put(2 * area + p, SrgbLut.linearToSrgbFast(tileRgb[s + 2]))
+                    val preppedNatively = nativeKernels &&
+                        FastKernels.spanPrep(tileRgb, inBuf, SrgbLut.linearToSrgb, area)
+                    if (!preppedNatively) {
+                        inBuf.position(0)
+                        for (p in 0 until area) {
+                            val s = p * 3
+                            inBuf.put(p, SrgbLut.linearToSrgbFast(tileRgb[s]))
+                            inBuf.put(area + p, SrgbLut.linearToSrgbFast(tileRgb[s + 1]))
+                            inBuf.put(2 * area + p, SrgbLut.linearToSrgbFast(tileRgb[s + 2]))
+                        }
                     }
                     timing.add("prep", System.nanoTime() - tIn)
 
@@ -384,49 +391,76 @@ internal object PurePhotoSpanEngine {
                     val gy0 = coreY0 * 4
                     val lumaH = coreOutH + 2
                     val lumaW = coreOutW + 2
-                    for (ly in 0 until lumaH) {
-                        val rowBase = (originLocalY + ly) * outTile
-                        val dstRow = ly * lumaStride
-                        for (lx in 0 until lumaW) {
-                            lumaTileCache[dstRow + lx] = luma16At(
-                                outBuf, rowBase + originLocalX + lx, outArea,
-                            ).toShort()
-                        }
-                    }
-                    if (directScale) {
-                        for (yy in gy0 until gy0 + coreOutH) {
-                            val srcRow = (yy - gy0 + 1) * lumaStride
-                            for (xx in gx0 until gx0 + coreOutW) {
-                                lumaBuf.putShort(xx, yy, lumaTileCache[srcRow + (xx - gx0 + 1)].toInt() and 0xFFFF)
+                    var lumaNatively = false
+                    if (nativeKernels) {
+                        lumaNatively = FastKernels.spanLumaTile(
+                            outBuf, lumaTileCache, outArea, lumaStride, originLocalX, originLocalY,
+                            lumaW, lumaH, outTile, SrgbLut.srgbToLinear, SrgbLut.linearToSrgb,
+                        )
+                        if (lumaNatively) {
+                            lumaNatively = if (directScale) {
+                                FastKernels.spanLumaBlit(
+                                    lumaTileCache, lumaStride, lumaBuf.shorts, outW,
+                                    coreOutW, coreOutH, gx0, gy0, 1.0, 1.0, 0, 0, 0, 0, true,
+                                )
+                            } else {
+                                val txStart = if (gx0 == 0) 0 else max(0, ceil((gx0 + 0.5) * scaleX - 0.5).toInt())
+                                val txEnd = min(outW, ceil((gx0 + coreOutW + 0.5) * scaleX - 0.5).toInt())
+                                val tyStart = if (gy0 == 0) 0 else max(0, ceil((gy0 + 0.5) * scaleY - 0.5).toInt())
+                                val tyEnd = min(outH, ceil((gy0 + coreOutH + 0.5) * scaleY - 0.5).toInt())
+                                FastKernels.spanLumaBlit(
+                                    lumaTileCache, lumaStride, lumaBuf.shorts, outW,
+                                    coreOutW, coreOutH, gx0, gy0, scaleX, scaleY,
+                                    txStart, txEnd, tyStart, tyEnd, false,
+                                )
                             }
                         }
-                    } else {
-                        val txStart = if (gx0 == 0) 0 else max(0, ceil((gx0 + 0.5) * scaleX - 0.5).toInt())
-                        val txEnd = min(outW, ceil((gx0 + coreOutW + 0.5) * scaleX - 0.5).toInt())
-                        val tyStart = if (gy0 == 0) 0 else max(0, ceil((gy0 + 0.5) * scaleY - 0.5).toInt())
-                        val tyEnd = min(outH, ceil((gy0 + coreOutH + 0.5) * scaleY - 0.5).toInt())
-                        val maxY = (coreOutH + 1).toFloat()
-                        val maxX = (coreOutW + 1).toFloat()
-                        for (yy in tyStart until tyEnd) {
-                            val sy = ((yy + 0.5) / scaleY - 0.5 - gy0 + 1.0).toFloat().coerceIn(0f, maxY)
-                            val y0 = floor(sy.toDouble()).toInt().coerceIn(0, coreOutH + 1)
-                            val y1 = min(coreOutH + 1, y0 + 1)
-                            val fy = sy - y0
-                            val ly0 = y0 * lumaStride
-                            val ly1 = y1 * lumaStride
-                            for (xx in txStart until txEnd) {
-                                val sx = ((xx + 0.5) / scaleX - 0.5 - gx0 + 1.0).toFloat().coerceIn(0f, maxX)
-                                val x0 = floor(sx.toDouble()).toInt().coerceIn(0, coreOutW + 1)
-                                val x1 = min(coreOutW + 1, x0 + 1)
-                                val fx = sx - x0
-                                val v00 = lumaTileCache[ly0 + x0].toInt() and 0xFFFF
-                                val v10 = lumaTileCache[ly0 + x1].toInt() and 0xFFFF
-                                val v01 = lumaTileCache[ly1 + x0].toInt() and 0xFFFF
-                                val v11 = lumaTileCache[ly1 + x1].toInt() and 0xFFFF
-                                val top = v00 + (v10 - v00) * fx
-                                val bot = v01 + (v11 - v01) * fx
-                                val v = (top + (bot - top) * fy + 0.5f).toInt().coerceIn(0, 65535)
-                                lumaBuf.putShort(xx, yy, v)
+                    }
+                    if (!lumaNatively) {
+                        for (ly in 0 until lumaH) {
+                            val rowBase = (originLocalY + ly) * outTile
+                            val dstRow = ly * lumaStride
+                            for (lx in 0 until lumaW) {
+                                lumaTileCache[dstRow + lx] = luma16At(
+                                    outBuf, rowBase + originLocalX + lx, outArea,
+                                ).toShort()
+                            }
+                        }
+                        if (directScale) {
+                            for (yy in gy0 until gy0 + coreOutH) {
+                                val srcRow = (yy - gy0 + 1) * lumaStride
+                                for (xx in gx0 until gx0 + coreOutW) {
+                                    lumaBuf.putShort(xx, yy, lumaTileCache[srcRow + (xx - gx0 + 1)].toInt() and 0xFFFF)
+                                }
+                            }
+                        } else {
+                            val txStart = if (gx0 == 0) 0 else max(0, ceil((gx0 + 0.5) * scaleX - 0.5).toInt())
+                            val txEnd = min(outW, ceil((gx0 + coreOutW + 0.5) * scaleX - 0.5).toInt())
+                            val tyStart = if (gy0 == 0) 0 else max(0, ceil((gy0 + 0.5) * scaleY - 0.5).toInt())
+                            val tyEnd = min(outH, ceil((gy0 + coreOutH + 0.5) * scaleY - 0.5).toInt())
+                            val maxY = (coreOutH + 1).toFloat()
+                            val maxX = (coreOutW + 1).toFloat()
+                            for (yy in tyStart until tyEnd) {
+                                val sy = ((yy + 0.5) / scaleY - 0.5 - gy0 + 1.0).toFloat().coerceIn(0f, maxY)
+                                val y0 = floor(sy.toDouble()).toInt().coerceIn(0, coreOutH + 1)
+                                val y1 = min(coreOutH + 1, y0 + 1)
+                                val fy = sy - y0
+                                val ly0 = y0 * lumaStride
+                                val ly1 = y1 * lumaStride
+                                for (xx in txStart until txEnd) {
+                                    val sx = ((xx + 0.5) / scaleX - 0.5 - gx0 + 1.0).toFloat().coerceIn(0f, maxX)
+                                    val x0 = floor(sx.toDouble()).toInt().coerceIn(0, coreOutW + 1)
+                                    val x1 = min(coreOutW + 1, x0 + 1)
+                                    val fx = sx - x0
+                                    val v00 = lumaTileCache[ly0 + x0].toInt() and 0xFFFF
+                                    val v10 = lumaTileCache[ly0 + x1].toInt() and 0xFFFF
+                                    val v01 = lumaTileCache[ly1 + x0].toInt() and 0xFFFF
+                                    val v11 = lumaTileCache[ly1 + x1].toInt() and 0xFFFF
+                                    val top = v00 + (v10 - v00) * fx
+                                    val bot = v01 + (v11 - v01) * fx
+                                    val v = (top + (bot - top) * fy + 0.5f).toInt().coerceIn(0, 65535)
+                                    lumaBuf.putShort(xx, yy, v)
+                                }
                             }
                         }
                     }
@@ -444,38 +478,42 @@ internal object PurePhotoSpanEngine {
             try {
                 progress(0.88)
                 val tBlend = System.nanoTime()
-                val row = FloatArray(outW * 3)
                 val lumaShorts = lumaBuf.shorts
                 val k = detail.coerceIn(0f, 1f)
                 val srgbToLinear = SrgbLut.srgbToLinear
-                for (y in 0 until outH) {
-                    if (cancelled()) throw CancellationException("AI 超分已取消")
-                    base.readRow(y, row)
-                    val lumaBase = y * outW
-                    for (x in 0 until outW) {
-                        val p = x * 3
-                        val lr = row[p]
-                        val lg = row[p + 1]
-                        val lb = row[p + 2]
-                        val baseY = 0.2126f * lr + 0.7152f * lg + 0.0722f * lb
-                        if (!baseY.isFinite() || baseY <= 1e-4f) continue
-                        val code = lumaShorts.get(lumaBase + x).toInt() and 0xFFFF
-                        val srLinY = srgbToLinear[code]
-                        val blackGuard = smoothstep(0.0005f, 0.005f, baseY)
-                        val hdrGuard = 1f - smoothstep(0.88f, 1.12f, baseY)
-                        val eff = k * blackGuard * hdrGuard
-                        if (eff <= 1e-6f) continue
-                        val ratio = (srLinY / baseY).coerceIn(0.35f, 2.80f)
-                        val gain = 1f + (ratio - 1f) * eff
-                        // The Android display/output colour pipeline requires the
-                        // working frame to stay inside [0,1] (same contract as the
-                        // legacy engine's final clamp), so clamp the gained RGB.
-                        row[p] = (lr * gain).coerceIn(0f, 1f)
-                        row[p + 1] = (lg * gain).coerceIn(0f, 1f)
-                        row[p + 2] = (lb * gain).coerceIn(0f, 1f)
+                // Rows are pure functions of base row + luminance row, so the
+                // detail transfer is split across workers; each worker streams
+                // its own row buffer into disjoint frame rows.
+                forEachRowChunk(outH) { startRow, endRow ->
+                    val row = FloatArray(outW * 3)
+                    for (y in startRow until endRow) {
+                        if (cancelled()) throw CancellationException("AI 超分已取消")
+                        base.readRow(y, row)
+                        val lumaBase = y * outW
+                        for (x in 0 until outW) {
+                            val p = x * 3
+                            val lr = row[p]
+                            val lg = row[p + 1]
+                            val lb = row[p + 2]
+                            val baseY = 0.2126f * lr + 0.7152f * lg + 0.0722f * lb
+                            if (!baseY.isFinite() || baseY <= 1e-4f) continue
+                            val code = lumaShorts.get(lumaBase + x).toInt() and 0xFFFF
+                            val srLinY = srgbToLinear[code]
+                            val blackGuard = smoothstep(0.0005f, 0.005f, baseY)
+                            val hdrGuard = 1f - smoothstep(0.88f, 1.12f, baseY)
+                            val eff = k * blackGuard * hdrGuard
+                            if (eff <= 1e-6f) continue
+                            val ratio = (srLinY / baseY).coerceIn(0.35f, 2.80f)
+                            val gain = 1f + (ratio - 1f) * eff
+                            // The Android display/output colour pipeline requires the
+                            // working frame to stay inside [0,1] (same contract as the
+                            // legacy engine's final clamp), so clamp the gained RGB.
+                            row[p] = (lr * gain).coerceIn(0f, 1f)
+                            row[p + 1] = (lg * gain).coerceIn(0f, 1f)
+                            row[p + 2] = (lb * gain).coerceIn(0f, 1f)
+                        }
+                        base.writeRow(y, row)
                     }
-                    base.writeRow(y, row)
-                    if ((y and 63) == 0) progress(0.88 + 0.12 * y / outH)
                 }
                 timing.add("blend", System.nanoTime() - tBlend)
                 PerformanceTiming.log(

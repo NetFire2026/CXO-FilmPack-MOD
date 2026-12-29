@@ -51,10 +51,11 @@ internal class DecodedBase(
 )
 
 internal class PreviewDiskCache(context: Context) {
-    private val resolver = context.applicationContext.contentResolver
+    private val app = context.applicationContext
+    private val resolver = app.contentResolver
     // One directory per install: entries written by another build are never
     // read, and are deleted below instead of being aged out.
-    private val root = File(context.applicationContext.cacheDir, "$DIRECTORY-${DecoderGeneration.read(context)}")
+    private val root = File(app.cacheDir, "$DIRECTORY-${DecoderGeneration.read(app)}")
     private val lock = Any()
     private val writer = Executors.newSingleThreadExecutor { task ->
         Thread(task, "cxo-preview-cache").apply { isDaemon = true }
@@ -62,12 +63,22 @@ internal class PreviewDiskCache(context: Context) {
 
     init {
         // A new install orphans the previous directory; drop it once in the
-        // background instead of letting up to MAX_BYTES of stale cache linger.
-        writer.execute { DecoderGeneration.retireOthers(context.applicationContext.cacheDir, DIRECTORY_PREFIX, root) }
+        // background instead of letting stale cache linger.
+        writer.execute { DecoderGeneration.retireOthers(app.cacheDir, DIRECTORY_PREFIX, root) }
     }
 
     /** Queued writes still land; the thread ends after the last of them. */
     fun close() = writer.shutdown()
+
+    fun sizeBytes(): Long = PreviewCacheBudget.sizeBytes(root)
+
+    fun entryCount(): Int = PreviewCacheBudget.entryCount(root)
+
+    fun applyBudget() = trim()
+
+    fun clear() {
+        synchronized(lock) { PreviewCacheBudget.trimDir(root, 0L) }
+    }
 
     /** Returns the base for [uri], its grain metadata when [grain] is set, and
      * the pixel provenance recorded by the decode.
@@ -78,6 +89,7 @@ internal class PreviewDiskCache(context: Context) {
     fun load(uri: Uri, grain: Boolean,
              decode: () -> DecodedBase): DecodedBase {
         val started = SystemClock.elapsedRealtime()
+        if (PreviewCacheBudget.limitBytes(app) <= 0L) return decode()
         val key = keyFor(uri, grain)
         if (key != null) {
             read(key)?.let { entry ->
@@ -266,18 +278,7 @@ internal class PreviewDiskCache(context: Context) {
     /** Cache directory is a sandbox the system may clear at any time, so the cap
      * here only bounds what this app would otherwise grow without limit. */
     private fun trim() {
-        val files = root.listFiles() ?: return
-        val stale = files.filter { it.name.endsWith(".tmp") }
-        stale.forEach { if (System.currentTimeMillis() - it.lastModified() > 600_000L) it.delete() }
-        val entries = files.filterNot { it.name.endsWith(".tmp") }
-            .groupBy { it.name.substringBeforeLast('.') }
-        var total = entries.values.sumOf { group -> group.sumOf { it.length() } }
-        if (total <= MAX_BYTES) return
-        for ((_, group) in entries.entries.sortedBy { it.value.maxOf { file -> file.lastModified() } }) {
-            if (total <= KEEP_BYTES) break
-            val size = group.sumOf { it.length() }
-            if (group.all { it.delete() }) total -= size
-        }
+        PreviewCacheBudget.trimDir(root, PreviewCacheBudget.limitBytes(app))
     }
 
     /** Returns the preset name whose value matches [space]. Identity must come
@@ -339,7 +340,5 @@ internal class PreviewDiskCache(context: Context) {
         // old renderer carry the old brightness and would otherwise survive
         // this code change as stale hits.
         const val SCHEMA = "v7"
-        const val MAX_BYTES = 192L * 1024 * 1024
-        const val KEEP_BYTES = 128L * 1024 * 1024
     }
 }

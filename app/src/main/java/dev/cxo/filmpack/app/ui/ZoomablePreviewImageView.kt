@@ -103,31 +103,34 @@ class ZoomablePreviewImageView @JvmOverloads constructor(
         object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(event: MotionEvent): Boolean = true
             override fun onDoubleTap(event: MotionEvent): Boolean {
-                // Do not finish the pointer stream here: the second tap still
-                // has an UP to consume, but must not schedule a comparison.
-                cancelComparison()
-                moved = true
-                if (zoom > MIN_ZOOM + .01f) {
-                    restoreFit()
-                } else if (drawable != null && viewportWidth > 0f) {
-                    // From fit, jump into the detail level with the tapped
-                    // point kept under the finger — the same focus math a
-                    // pinch uses — then let the debounce fetch the tile.
-                    val focusX = event.x - paddingLeft
-                    val focusY = event.y - paddingTop
-                    val next = (DETAIL_DOUBLE_TAP_SCALE / fitScale).coerceIn(MIN_ZOOM, MAX_ZOOM)
-                    if (next > MIN_ZOOM + .01f) {
-                        val ratio = next / zoom
-                        imageLeft = focusX - (focusX - imageLeft) * ratio
-                        imageTop = focusY - (focusY - imageTop) * ratio
-                        zoom = next
-                        constrainAndApply()
-                        scheduleDetail()
-                    }
-                }
+                toggleDoubleTapZoom(event.x - paddingLeft, event.y - paddingTop)
                 return true
             }
         }).apply { setIsLongpressEnabled(false) }
+
+    /** Double-tap zoom that an overlay owning the tap gesture can call. */
+    fun toggleDoubleTapZoom(focusX: Float, focusY: Float) {
+        // Do not finish the pointer stream here: the second tap still
+        // has an UP to consume, but must not schedule a comparison.
+        cancelComparison()
+        moved = true
+        if (zoom > MIN_ZOOM + .01f) {
+            restoreFit()
+        } else if (drawable != null && viewportWidth > 0f) {
+            // From fit, jump into the detail level with the tapped
+            // point kept under the finger — the same focus math a
+            // pinch uses — then let the debounce fetch the tile.
+            val next = (DETAIL_DOUBLE_TAP_SCALE / fitScale).coerceIn(MIN_ZOOM, MAX_ZOOM)
+            if (next > MIN_ZOOM + .01f) {
+                val ratio = next / zoom
+                imageLeft = focusX - (focusX - imageLeft) * ratio
+                imageTop = focusY - (focusY - imageTop) * ratio
+                zoom = next
+                constrainAndApply()
+                scheduleDetail()
+            }
+        }
+    }
 
     /**
      * Measure the actual pointer span instead of ScaleGestureDetector's

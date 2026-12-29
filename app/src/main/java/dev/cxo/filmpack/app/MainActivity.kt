@@ -9,12 +9,16 @@ import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
+import android.media.ExifInterface
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Process
 import android.provider.DocumentsContract
+import android.provider.MediaStore
+import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -105,6 +109,9 @@ class MainActivity : ComponentActivity() {
     private var films: List<FilmChoice> = emptyList()
     private var selectedFilm: FilmChoice? = null
     private var sourceUri: Uri? = null
+    /** Orientation-corrected full-resolution dimensions of [sourceUri], read
+     * from the file header rather than the ≤1280px preview bitmap. */
+    private var sourceDimensions: Pair<Int, Int>? = null
     /** Why the last load produced no pixels, or null. The editor stays on this
      * photo instead of dropping back to an empty canvas: a format the decoder
      * cannot read is a property of one photo, not a reason to lose the
@@ -205,6 +212,7 @@ class MainActivity : ComponentActivity() {
     private var copyMaskDialog: AlertDialog? = null
     private var batchProgressDialog: AlertDialog? = null
     private var batchProgressThumb: ImageView? = null
+    private var batchThumbKey: String? = null
     private var batchProgressTitle: TextView? = null
     private var batchProgressDetail: TextView? = null
     private var batchProgressBar: ProgressBar? = null
@@ -229,7 +237,9 @@ class MainActivity : ComponentActivity() {
                     lastBatchPercent = percent
                     progress.progress = percent
                     batchProgressBar?.progress = percent
+                    setBatchProgressThumb(ForegroundExportManager.job(jobId)?.currentThumbUri ?: sourceUri)
                     detail?.let { batchProgressDetail?.text = it }
+                    ForegroundExportManager.job(jobId)?.progressStats?.let { batchProgressStats?.text = it }
                     val stats = batchProgressStats?.text
                     status.text = if (stats != null) "$stats\n$detail" else detail ?: "$percent%"
                 } else {
@@ -2321,6 +2331,7 @@ class MainActivity : ComponentActivity() {
         detailGeneration.incrementAndGet();photo.setDetail(null)
         photo.resetZoom()
         sourceUri = uri
+        sourceDimensions = null
         photoLoadFailure = null
         original = null
         rendered = null
@@ -2375,6 +2386,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 val token = PhotoIdentity.token(contentResolver, uri)
+                val fullDimensions = readSourceDimensions(uri)
                 if (!sameSource) engine.beginImport()
                 if (cancelled()) return@execute
                 val cached = diskPreviews.read(uri, recipe)
@@ -2427,6 +2439,7 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread {
                     if (!destroyed && generation == imageGeneration.get()) {
                         photoToken.set(token)
+                        sourceDimensions = fullDimensions
                         original = decoded
                         grainPreview = metadata
                         grainUnavailable = useGrain && metadata == null
@@ -3045,20 +3058,56 @@ class MainActivity : ComponentActivity() {
         val sizes = longArrayOf(0, 256, 512, 1024, 2048, 4096)
         val labels = arrayOf("关闭并清空", "256 MB", "512 MB", "1 GB", "2 GB", "4 GB")
         previewIO.execute {
-            val used = diskPreviews.sizeBytes()
-            val index = sizes.indexOf(diskPreviews.limitBytes shr 20)
+            val settledBytes = diskPreviews.sizeBytes()
+            val baseBytes = previewDiskCache.sizeBytes()
+            val raw16Dir = java.io.File(cacheDir, "raw-preview16-${DecoderGeneration.read(this)}")
+            val used = settledBytes + baseBytes + PreviewCacheBudget.sizeBytes(raw16Dir)
+            val retained = maxOf(diskPreviews.entryCount(), previewDiskCache.entryCount())
+            val index = sizes.indexOf(PreviewCacheBudget.limitBytes(this) shr 20)
             runOnUiThread {
                 if (destroyed || isFinishing) return@runOnUiThread
                 cacheDialog?.dismiss()
+                // A single-choice list inside the system AlertDialog is dropped
+                // as soon as setMessage() is present, so the rows are laid out
+                // explicitly here: stats + explanation + tappable options.
+                val body = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(20), dp(6), dp(20), dp(4))
+                }
+                body.addView(label("已用 ${used shr 20} MB · 约保留 $retained 张", 14f, EditorPalette.text))
+                body.addView(label(
+                    "按容量上限与最近使用顺序自动清理；不设固定张数，容量越大可保留的照片越多。",
+                    12f, EditorPalette.muted
+                ).apply { setPadding(0, dp(4), 0, dp(8)) })
+                sizes.forEachIndexed { i, sizeMb ->
+                    val selected = i == index
+                    body.addView(label(
+                        (if (selected) "✓  " else "     ") + labels[i],
+                        16f,
+                        if (selected) EditorPalette.accent else EditorPalette.text
+                    ).apply {
+                        setPadding(dp(4), dp(12), dp(4), dp(12))
+                        tag = "preview_cache_${sizeMb}mb"
+                        setOnClickListener {
+                            val limit = sizeMb shl 20
+                            previewIO.execute {
+                                PreviewCacheBudget.setLimitBytes(applicationContext, limit)
+                                diskPreviews.limitBytes = limit
+                                previewDiskCache.applyBudget()
+                                RawPreview16Cache.applyBudget(applicationContext)
+                            }
+                            cacheDialog?.dismiss()
+                        }
+                    }, LinearLayout.LayoutParams(-1, -2))
+                }
                 cacheDialog = AlertDialog.Builder(this)
-                    .setTitle("预览缓存 · 已用 ${used shr 20} MB")
-                    .setSingleChoiceItems(labels, index) { dialog, which ->
-                        previewIO.execute { diskPreviews.limitBytes = sizes[which] shl 20 }
-                        dialog.dismiss()
-                    }
+                    .setTitle("预览缓存")
+                    .setView(body)
                     .setNeutralButton("清空缓存") { _, _ ->
                         previewIO.execute {
                             diskPreviews.clear()
+                            previewDiskCache.clear()
+                            RawPreview16Cache.clear(applicationContext)
                             runOnUiThread { if (!destroyed) showPreviewCacheSettings() }
                         }
                     }
@@ -4227,6 +4276,34 @@ class MainActivity : ComponentActivity() {
         ForegroundExportManager.moveToBackground(jobId)
     }
 
+    /** Header-only dimensions of the original file, orientation-corrected.
+     * Falls back to MediaStore for RAW/DNG formats BitmapFactory cannot parse. */
+    private fun readSourceDimensions(uri: Uri): Pair<Int, Int>? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching { contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) } }
+        if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+            val orientation = runCatching {
+                contentResolver.openInputStream(uri)?.use {
+                    ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+                } ?: ExifInterface.ORIENTATION_NORMAL
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+            return if (orientation in 5..8) bounds.outHeight to bounds.outWidth
+            else bounds.outWidth to bounds.outHeight
+        }
+        return runCatching {
+            contentResolver.query(
+                uri, arrayOf(MediaStore.Images.Media.WIDTH, MediaStore.Images.Media.HEIGHT),
+                null, null, null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val w = cursor.getInt(0)
+                    val h = cursor.getInt(1)
+                    if (w > 0 && h > 0) w to h else null
+                } else null
+            }
+        }.getOrNull()
+    }
+
     private fun exportSnapshotFormat(result: ExportResult): String =
         foregroundExportFormat?.name ?: ExportFormat.JPEG.name
 
@@ -4268,9 +4345,33 @@ class MainActivity : ComponentActivity() {
         updateControls()
     }
 
+    /** The background export service owns the engine; the Activity supplies the
+     * current source's cached thumbnail so the progress sheet is never blank. */
+    private fun setBatchProgressThumb(uri: Uri?) {
+        val view = batchProgressThumb ?: return
+        val photoId = uri?.let { u -> libraryPhotos.firstOrNull { it.uriString == u.toString() }?.id }
+            ?: activePhotoId
+        val key = photoId ?: uri?.toString() ?: return
+        if (key == batchThumbKey) return
+        batchThumbKey = key
+        val source = photoId?.let { libraryThumbs[it] }
+            ?: if (uri == null || uri == sourceUri) original else null
+        if (source == null || source.isRecycled) return
+        val edge = dp(58)
+        val scaled = if (source.width <= edge && source.height <= edge) source
+        else Bitmap.createScaledBitmap(
+            source,
+            maxOf(1, edge * source.width / maxOf(1, source.height)),
+            maxOf(1, edge * source.height / maxOf(1, source.width)),
+            true,
+        )
+        view.setImageBitmap(scaled)
+    }
+
     private fun showBatchProgressDialog(total: Int, destinationLabel: String, allowBackground: Boolean = false) {
         batchProgressDialog?.dismiss()
         batchCancelArmed = false
+        batchThumbKey = null
         val env = CatalogGlassEnvironment().apply { bitmap = glassEnvironment.bitmap }
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -4366,8 +4467,10 @@ class MainActivity : ComponentActivity() {
             batchProgressStats = null; batchProgressBar = null; batchProgressCancel = null
             batchProgressBackground = null
             batchProgressFailureScroll = null; batchProgressFailureText = null
+            batchThumbKey = null
         }
         attachDialogOwners(dialog); dialog.show(); styleSheet(dialog)
+        setBatchProgressThumb(sourceUri)
     }
 
     private fun exportBatchItems(items: List<BatchPhotoItem>, destination: BatchPhotoDestination, destinationLabel: String) {
@@ -4739,6 +4842,53 @@ class MainActivity : ComponentActivity() {
                 strokeWidth = dp(1.5f.roundToInt()).toFloat()
                 color = 0xCCFFFFFF.toInt()
             }
+            // The overlay owns the tap gesture in blemish mode, so it also owns
+            // forwarding multi-touch pinch / zoomed pan / double-tap zoom to the
+            // underlying photo instead of swallowing every touch.
+            private var blemishGestureHandoff = false
+            private var blemishPanning = false
+            private var blemishTapSuppressed = false
+            private var blemishSpotJustAdded = false
+            private var blemishDownX = 0f
+            private var blemishDownY = 0f
+            private val blemishGestureDetector = GestureDetector(context,
+                object : GestureDetector.SimpleOnGestureListener() {
+                    override fun onDoubleTap(e: MotionEvent): Boolean {
+                        blemishTapSuppressed = true
+                        if (blemishSpotJustAdded) {
+                            val curP = postSettings.experimental.portrait
+                            postSettings = postSettings.copy(
+                                experimental = postSettings.experimental.copy(
+                                    portrait = curP.copy(blemishSpots = curP.blemishSpots.dropLast(1)),
+                                ),
+                            )
+                            invalidate()
+                            refreshPortraitUi?.invoke()
+                            persistActiveRecipe(true)
+                            renderPreview()
+                            blemishSpotJustAdded = false
+                        }
+                        photo.toggleDoubleTapZoom(e.x - photo.paddingLeft, e.y - photo.paddingTop)
+                        return true
+                    }
+                }).apply { setIsLongpressEnabled(false) }
+
+            private fun handoffToPhoto(event: MotionEvent) {
+                if (blemishGestureHandoff) {
+                    photo.onTouchEvent(event)
+                    return
+                }
+                blemishGestureHandoff = true
+                blemishTapSuppressed = true
+                blemishSpotJustAdded = false
+                val down = MotionEvent.obtain(
+                    event.downTime, event.downTime, MotionEvent.ACTION_DOWN,
+                    blemishDownX, blemishDownY, 0,
+                )
+                photo.onTouchEvent(down)
+                down.recycle()
+                photo.onTouchEvent(event)
+            }
             override fun onDraw(canvas: android.graphics.Canvas) {
                 super.onDraw(canvas)
                 val rect = photoDisplayRect() ?: return
@@ -4784,19 +4934,72 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 } else if (editorModule == 4 && portraitSection == PortraitSectionTab.BLEMISH && blemishBrushActive) {
-                    if (event.actionMasked == MotionEvent.ACTION_DOWN) return true
-                    if (event.actionMasked == MotionEvent.ACTION_UP) {
-                        val curP = postSettings.experimental.portrait
-                        val nextSpots = curP.blemishSpots + BlemishSpot(nx, ny, blemishBrushSize.normalizedRadius)
-                        val nextPortrait = curP.copy(enabled = true, blemishSpots = nextSpots).clamped()
-                        postSettings = postSettings.copy(
-                            experimental = postSettings.experimental.copy(portrait = nextPortrait),
-                        )
-                        invalidate()
-                        refreshPortraitUi?.invoke()
-                        persistActiveRecipe(true)
-                        renderPreview()
-                        return true
+                    blemishGestureDetector.onTouchEvent(event)
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            blemishGestureHandoff = false
+                            blemishPanning = false
+                            blemishTapSuppressed = false
+                            blemishDownX = event.x
+                            blemishDownY = event.y
+                            return true
+                        }
+                        MotionEvent.ACTION_POINTER_DOWN -> {
+                            handoffToPhoto(event)
+                            return true
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            if (blemishGestureHandoff) {
+                                photo.onTouchEvent(event)
+                                return true
+                            }
+                            if (!blemishPanning && photo.zoomScale > ZoomablePreviewImageView.MIN_ZOOM + .01f) {
+                                blemishPanning = true
+                                handoffToPhoto(event)
+                                return true
+                            }
+                            return false
+                        }
+                        MotionEvent.ACTION_POINTER_UP -> {
+                            if (blemishGestureHandoff) {
+                                photo.onTouchEvent(event)
+                                return true
+                            }
+                            return false
+                        }
+                        MotionEvent.ACTION_UP -> {
+                            if (blemishGestureHandoff) {
+                                photo.onTouchEvent(event)
+                                blemishGestureHandoff = false
+                                blemishPanning = false
+                                return true
+                            }
+                            if (!blemishTapSuppressed) {
+                                val curP = postSettings.experimental.portrait
+                                val nextSpots = curP.blemishSpots + BlemishSpot(nx, ny, blemishBrushSize.normalizedRadius)
+                                val nextPortrait = curP.copy(enabled = true, blemishSpots = nextSpots).clamped()
+                                postSettings = postSettings.copy(
+                                    experimental = postSettings.experimental.copy(portrait = nextPortrait),
+                                )
+                                invalidate()
+                                refreshPortraitUi?.invoke()
+                                persistActiveRecipe(true)
+                                renderPreview()
+                                blemishSpotJustAdded = true
+                            } else {
+                                blemishTapSuppressed = false
+                                blemishSpotJustAdded = false
+                            }
+                            return true
+                        }
+                        MotionEvent.ACTION_CANCEL -> {
+                            if (blemishGestureHandoff) {
+                                photo.onTouchEvent(event)
+                                blemishGestureHandoff = false
+                                blemishPanning = false
+                            }
+                            return true
+                        }
                     }
                 }
                 return false
@@ -5606,7 +5809,7 @@ class MainActivity : ComponentActivity() {
         }
         container.addView(srSwitch, LinearLayout.LayoutParams(-1, dp(56)))
 
-        val (srDetailRow, setSrDetail) = expSliderRow("超分细节保留", "superres_detail", 0, 100, 75, { "$it%" }) { v, drag ->
+        val (srDetailRow, setSrDetail) = expSliderRow("亮度细节强度", "superres_detail", 0, 100, 75, { "$it%" }) { v, drag ->
             if (!binding) {
                 postSettings = postSettings.copy(experimental = postSettings.experimental.copy(superRes = postSettings.experimental.superRes.copy(detail = v / 100f)))
                 if (!drag) persistActiveRecipe(true)
@@ -5666,8 +5869,7 @@ class MainActivity : ComponentActivity() {
             setChroma((exp.denoise.chromaStrength * 100f).roundToInt())
             srSwitch.isChecked = exp.superRes.enabled
             setSrDetail((exp.superRes.detail * 100f).roundToInt())
-            val w = original?.width ?: 4000
-            val h = original?.height ?: 3000
+            val (w, h) = sourceDimensions ?: (original?.width ?: 4000) to (original?.height ?: 3000)
             val srReady = ExperimentalLab.facade.isSuperResAvailable(this)
             srSummaryLabel.text = ExperimentalLab.facade.superResSummary(w, h) + if (srReady) " · 模型已就绪" else " · 未安装模型（将提示）"
             val isIndigo = sourceUri?.let { ExperimentalLab.facade.isIndigoLinearDng(this, it) } == true

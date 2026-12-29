@@ -1,5 +1,4 @@
 #include <jni.h>
-#include <libraw/libraw.h>
 #include "dng_abort_sniffer.h"
 #include "dng_auto_ptr.h"
 #include "dng_camera_profile.h"
@@ -79,10 +78,6 @@ public:
         if (cancelled()) ThrowUserCanceled();
     }
 };
-
-int librawProgress(void *context, enum LibRaw_progress, int, int) {
-    return static_cast<IndigoCancellation *>(context)->cancelled() ? 1 : 0;
-}
 
 void checkDimensions(uint32_t width, uint32_t height) {
     if (!width || !height || uint64_t(width) * height > 60'000'000ULL) {
@@ -174,43 +169,35 @@ Java_dev_cxo_filmpack_app_NativeRawBridge_decodeIndigoLinearDng(
         IndigoCancellation cancellation(env, probe);
         cancellation.Sniff();
 
-        // Metadata-only admission: reject Bayer RAW, Apple ProRAW, and non-DNG streams early.
-        std::string make;
-        std::string model;
-        std::string software;
-        {
-            LibRaw metadata;
-            metadata.set_progress_handler(librawProgress, &cancellation);
-            const int status = metadata.open_file(in.c_str());
-            cancellation.Sniff();
-            if (status != LIBRAW_SUCCESS) return nullptr;
-            const auto &id = metadata.imgdata.idata;
-            if (!id.dng_version || id.filters != 0 || id.colors != 3) {
-                return nullptr;
-            }
-            make = id.make;
-            model = id.model;
-            software = id.software;
-            if (make == "Apple") return nullptr;
-        }
-
+        // Admission gate: validate with the Adobe DNG SDK before touching any
+        // other raw decoder. LibRaw's makernote parsers (e.g. Sony ARW) can
+        // crash on unusual streams, and this path only ever handles Indigo
+        // Linear DNG, so non-DNG files must be rejected here without decoding.
         dng_host host(nullptr, &cancellation);
         dng_file_stream stream(in.c_str());
         stream.SetSniffer(&cancellation);
         dng_info info;
-        info.Parse(host, stream);
-        info.PostParse(host);
-        if (!info.IsValidDNG() || info.fMainIndex < 0) return nullptr;
+        try {
+            info.Parse(host, stream);
+            info.PostParse(host);
+        } catch (const dng_exception &) {
+            return nullptr;
+        }
+        if (!info.IsValidDNG() || info.fMainIndex < 0 ||
+            static_cast<size_t>(info.fMainIndex) >= info.fIFD.size()) {
+            return nullptr;
+        }
 
         const auto &ifd = *info.fIFD.at(static_cast<size_t>(info.fMainIndex));
         if (ifd.fPhotometricInterpretation != piLinearRaw || ifd.fSamplesPerPixel != 3) {
             return nullptr;
         }
 
-        const std::string exifMake = info.fExif.Get() ? std::string(info.fExif->fMake.Get()) : make;
+        const std::string exifMake = info.fExif.Get() ? std::string(info.fExif->fMake.Get()) : "";
         if (exifMake == "Apple") return nullptr;
 
-        const std::string exifSoftware = info.fExif.Get() ? std::string(info.fExif->fSoftware.Get()) : software;
+        const std::string exifSoftware = info.fExif.Get() ? std::string(info.fExif->fSoftware.Get()) : "";
+        const std::string model = info.fExif.Get() ? std::string(info.fExif->fModel.Get()) : "";
         const std::string uniqueModel = info.fShared.Get() ? std::string(info.fShared->fUniqueCameraModel.Get()) : "";
         const std::string profileName = info.fShared.Get() ? std::string(info.fShared->fCameraProfile.fProfileName.Get()) : "";
 

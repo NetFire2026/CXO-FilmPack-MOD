@@ -14,6 +14,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import dev.cxo.filmpack.app.post.PostEditingSettings
 import java.lang.ref.WeakReference
@@ -33,6 +34,11 @@ internal abstract class ExportJob {
      * lowers its worker priority so foreground preview/editing stays responsive. */
     internal val background = AtomicBoolean(false)
     internal var progressDetail: String? = null
+    internal var progressStats: String? = null
+    /** Source currently being exported, used by the UI to show its thumbnail. */
+    @Volatile internal var currentThumbUri: android.net.Uri? = null
+    /** Number of photographs this job represents, for the aggregated notification. */
+    internal open val itemCount: Int = 1
 
     abstract val title: String
     abstract fun execute(
@@ -72,13 +78,22 @@ internal class SingleExportJob(
         notify: (percent: Int, detail: String?) -> Unit,
     ): ExportJobOutcome {
         engine.beginImport()
+        currentThumbUri = sourceUri
         val layer = prepareGrain(engine, grainStore, grain, grainIdentifiers, sourceUri)
         return try {
             val result = engine.export(
                 sourceUri,
                 film,
                 destinationUri,
-                { value -> notify(value.coerceIn(0, 100), null) },
+                { value ->
+                    val percent = value.coerceIn(0, 100)
+                    val stage = when {
+                        percent < 5 -> "正在读取原片"
+                        percent < 94 -> "AI 降噪与效果处理"
+                        else -> "正在写入照片"
+                    }
+                    notify(percent, "$stage $percent%")
+                },
                 { isCancelled() },
                 intensity = intensity,
                 grain = layer,
@@ -132,6 +147,7 @@ internal class BatchExportJob(
     internal val label: String,
 ) : ExportJob() {
     override val title: String get() = label
+    override val itemCount: Int get() = items.size
 
     override fun execute(
         ctx: Context,
@@ -142,12 +158,17 @@ internal class BatchExportJob(
     ): ExportJobOutcome {
         val result = BatchPhotoExporter(ctx, engine, grainStore, grainIdentifiers)
             .runItems(items, destination, { state ->
+                currentThumbUri = state.uri
+                progressStats = "已保存 ${state.succeeded} · 失败 ${state.failed} · " +
+                    String.format(java.util.Locale.ROOT, "%.1f", state.elapsedMillis / 1000.0) + " 秒"
                 notify(
                     state.percent,
                     "${state.index}/${state.total} · ${state.name} · ${state.itemPercent}%"
                 )
             }, { isCancelled() })
         progressDetail = "${result.succeeded} 张已保存 · ${result.failures.size} 张失败"
+        progressStats = "已保存 ${result.succeeded} · 失败 ${result.failures.size} · 用时 " +
+            String.format(java.util.Locale.ROOT, "%.1f", result.elapsedMillis / 1000.0) + " 秒"
         return ExportJobOutcome.Batch(result)
     }
 
@@ -261,6 +282,7 @@ internal object ForegroundExportManager {
         val job = jobs[jobId] ?: return
         job.background.set(true)
         service?.applyDemandPriority()
+        service?.refreshNotification()
     }
 
     /** True while the foreground editor is interacting/rendering. When it goes
@@ -303,6 +325,13 @@ internal object ForegroundExportManager {
     internal fun hasUnfinishedJobs(): Boolean = jobs.isNotEmpty() || !queue.isEmpty()
 
     internal fun queuedCount(): Int = queue.size
+
+    /** Total photographs still to process (running + queued jobs). */
+    internal fun pendingItems(): Int = jobs.values.sumOf { it.itemCount }
+
+    internal fun queuedItems(): Int = queue.sumOf { it.itemCount }
+
+    internal fun nextQueuedJob(): ExportJob? = queue.peek()
 }
 
 internal class ForegroundExportService : Service() {
@@ -311,6 +340,9 @@ internal class ForegroundExportService : Service() {
         private const val NOTIFICATION_ID = 101_700
         private const val TAG = "CXOExport"
         private const val IDLE_BEFORE_STOP_MS = 1_000L
+        /** Android sheds notification updates above ~5/s; tile-level progress
+         * can fire far more often than that, so cap routine refreshes. */
+        private const val NOTIFICATION_THROTTLE_MS = 250L
     }
 
     private val executor = Executors.newSingleThreadExecutor { runnable ->
@@ -325,6 +357,7 @@ internal class ForegroundExportService : Service() {
     private val workerActive = AtomicBoolean(false)
     @Volatile private var workerThread: Thread? = null
     @Volatile private var currentPercent = 0
+    @Volatile private var lastNotificationMs = 0L
     private val mainHandler = Handler(Looper.getMainLooper())
     private val stopRunnable = Runnable {
         if (destroyed) return@Runnable
@@ -491,7 +524,10 @@ internal class ForegroundExportService : Service() {
                             if (detail != null) currentDetail = detail
                             currentPercent = percent
                             ForegroundExportManager.publishProgress(job.id, percent, currentDetail)
-                            updateNotification(job.id, currentDetail, percent)
+                            val now = SystemClock.elapsedRealtime()
+                            if (percent >= 100 || now - lastNotificationMs >= NOTIFICATION_THROTTLE_MS) {
+                                updateNotification(job.id, currentDetail, percent)
+                            }
                         }
                     )
                 }
@@ -514,6 +550,7 @@ internal class ForegroundExportService : Service() {
             updateNotification(job, error.message ?: "导出失败", 0, ongoing = true)
         } finally {
             job.progressDetail = null
+            job.progressStats = null
             runCatching { if (lock.isHeld) lock.release() }
             wakeLock.set(null)
         }
@@ -552,13 +589,16 @@ internal class ForegroundExportService : Service() {
     }
 
     internal fun refreshNotification() {
-        val job = ForegroundExportManager.activeJobEntry() ?: return
+        val job = ForegroundExportManager.activeJobEntry() ?: ForegroundExportManager.nextQueuedJob() ?: return
         updateNotification(job, job.progressDetail ?: job.title, currentPercent, ongoing = true)
     }
 
     private fun updateNotification(job: ExportJob, detail: String, percent: Int, ongoing: Boolean = true) {
-        val waiting = ForegroundExportManager.queuedCount()
-        val queueSuffix = if (waiting > 0) " · 另有 $waiting 个任务排队" else ""
+        lastNotificationMs = SystemClock.elapsedRealtime()
+        val pendingItems = ForegroundExportManager.pendingItems()
+        val queuedItems = ForegroundExportManager.queuedItems()
+        val title = if (pendingItems > 1) "正在导出 $pendingItems 张" else job.title
+        val queueSuffix = if (queuedItems > 0) " · 另有 $queuedItems 张排队" else ""
         val text = detail.ifBlank { job.title } + queueSuffix
         runCatching {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -567,7 +607,7 @@ internal class ForegroundExportService : Service() {
                     NOTIFICATION_ID,
                     Notification.Builder(this, CHANNEL_ID)
                         .setSmallIcon(R.drawable.ic_cxo_export)
-                        .setContentTitle(job.title)
+                        .setContentTitle(title)
                         .setContentText(text)
                         .setStyle(Notification.BigTextStyle().bigText(text))
                         .setContentIntent(contentIntent())

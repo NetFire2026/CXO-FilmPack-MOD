@@ -15,24 +15,74 @@ import java.util.zip.CRC32
 import java.util.zip.CheckedInputStream
 import java.util.zip.CheckedOutputStream
 
+/** Shared budget behind the "预览缓存设置" dialog (default 1 GB). All persistent
+ *  preview caches follow it: 0 disables and clears them, otherwise entries are
+ *  kept by LRU within the chosen byte budget — the retained photo count is
+ *  derived from the budget and each photo's cache size, not a fixed number. */
+internal object PreviewCacheBudget {
+    const val DEFAULT_LIMIT_BYTES = 1L shl 30
+    private const val PREFS_NAME = "settled-previews"
+    private const val KEY_LIMIT = "limit"
+
+    fun limitBytes(context: Context): Long =
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getLong(KEY_LIMIT, DEFAULT_LIMIT_BYTES).coerceAtLeast(0L)
+
+    fun setLimitBytes(context: Context, bytes: Long) {
+        val value = bytes.coerceAtLeast(0L)
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putLong(KEY_LIMIT, value).apply()
+    }
+
+    fun keepBytes(limit: Long): Long = limit * 3L / 4L
+
+    fun sizeBytes(dir: File): Long = dir.listFiles()?.sumOf { it.length() } ?: 0L
+
+    /** Distinct cache entries (one `.jpg`/`.json` or `.frame` group per photo). */
+    fun entryCount(dir: File): Int = dir.listFiles()?.filterNot { it.name.endsWith(".tmp") }
+        ?.map { it.name.substringBeforeLast('.') }?.distinct()?.size ?: 0
+
+    /** LRU trim by grouped entry; [limit] <= 0 removes everything. */
+    fun trimDir(dir: File, limit: Long, keep: Long = keepBytes(limit), staleTmpMs: Long = 600_000L) {
+        val files = dir.listFiles() ?: return
+        val now = System.currentTimeMillis()
+        files.filter { it.name.endsWith(".tmp") }
+            .forEach { if (now - it.lastModified() > staleTmpMs) it.delete() }
+        val entries = files.filterNot { it.name.endsWith(".tmp") }
+            .groupBy { it.name.substringBeforeLast('.') }
+        if (limit <= 0L) {
+            entries.values.flatten().forEach { it.delete() }
+            return
+        }
+        var total = entries.values.sumOf { group -> group.sumOf { it.length() } }
+        if (total <= limit) return
+        for ((_, group) in entries.entries.sortedBy { it.value.maxOf { file -> file.lastModified() } }) {
+            if (total <= keep) break
+            val size = group.sumOf { it.length() }
+            if (group.all { it.delete() }) total -= size
+        }
+    }
+}
+
 /** Worker-thread only. One replaceable, lossless, settled preview per source, never export input. */
 internal class DiskPreviewCache(context: Context, namespace: String = "settled-previews") {
     private val app = context.applicationContext
     private val root = File(app.cacheDir, namespace)
-    private val prefs = app.getSharedPreferences(namespace, Context.MODE_PRIVATE)
     private val catalog by lazy { PhotoLibraryStore(app) }
     private val build by lazy { app.packageManager.getPackageInfo(app.packageName, 0).lastUpdateTime }
 
     var limitBytes: Long
-        get() = prefs.getLong("limit", 1L shl 30)
+        get() = PreviewCacheBudget.limitBytes(app)
         set(value) {
             synchronized(lock) {
-                prefs.edit().putLong("limit", value.coerceAtLeast(0)).apply()
+                PreviewCacheBudget.setLimitBytes(app, value)
                 trim()
             }
         }
 
-    fun sizeBytes(): Long = synchronized(lock) { entries().sumOf { it.length() } }
+    fun sizeBytes(): Long = synchronized(lock) { PreviewCacheBudget.sizeBytes(root) }
+
+    fun entryCount(): Int = synchronized(lock) { PreviewCacheBudget.entryCount(root) }
 
     fun clear() {
         synchronized(lock) {
@@ -51,14 +101,7 @@ internal class DiskPreviewCache(context: Context, namespace: String = "settled-p
     private fun entries() = root.listFiles().orEmpty().filter { it.extension == "frame" || it.extension == "tmp" }
 
     private fun trim() {
-        val files = entries()
-        var total = files.sumOf { it.length() }
-        val limit = limitBytes
-        for (file in files.sortedBy { it.lastModified() }) {
-            if (total <= limit) break
-            val length = file.length()
-            if (file.delete()) total -= length
-        }
+        PreviewCacheBudget.trimDir(root, limitBytes, keep = limitBytes)
     }
 
     private fun entry(uri: Uri): File {

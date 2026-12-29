@@ -135,15 +135,16 @@ Java_dev_cxo_filmpack_app_NcnnBridge_nativeRun(
     if (in_w <= 0 || in_h <= 0 || in_ch <= 0 || out_w <= 0 || out_h <= 0 || out_ch <= 0) return -4;
     const jlong in_elems = static_cast<jlong>(in_w) * in_h * in_ch;
     const jlong out_elems = static_cast<jlong>(out_w) * out_h * out_ch;
-    const jlong in_bytes = in_elems * 4;
     const jlong out_bytes = out_elems * 4;
     // GetDirectBufferCapacity reports elements for typed buffers (FloatBuffer here).
     if (env->GetDirectBufferCapacity(in_buf) < in_elems) return -5;
     if (env->GetDirectBufferCapacity(out_buf) < out_elems) return -6;
 
-    ncnn::Mat in(in_w, in_h, in_ch);
+    // Wrap the direct FloatBuffer as a non-owning ncnn::Mat (external data,
+    // refcount 0). Extractor::input shares the data pointer, so the input tile
+    // is no longer memcpy'd into a fresh Mat and then copied again.
+    ncnn::Mat in(in_w, in_h, in_ch, in_ptr, 4u);
     if (in.empty()) return -7;
-    std::memcpy(in.data, in_ptr, static_cast<size_t>(in_bytes));
 
     ncnn::Extractor ex = h->net.create_extractor();
     ex.set_light_mode(true);

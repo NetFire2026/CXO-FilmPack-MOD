@@ -1,6 +1,7 @@
 package dev.cxo.filmpack.app.superres
 
 import dev.cxo.filmpack.app.ExperimentalLinearFrame
+import dev.cxo.filmpack.app.forEachRowChunk
 import java.io.File
 import java.util.concurrent.CancellationException
 import kotlin.math.PI
@@ -85,90 +86,97 @@ internal object Lanczos3Resampler {
 
             val hIndices = hIdxList.toIntArray()
             val hWeights = hWList.toFloatArray()
-            val srcRow = FloatArray(src.width * 3)
-            val tmpRow = FloatArray(targetW * 3)
+            val srcRowLen = src.width * 3
 
-            for (y in 0 until src.height) {
-                if (cancelled()) throw CancellationException("Lanczos-3 已取消")
-                src.readRow(y, srcRow)
-                for (x in 0 until targetW) {
-                    val off = hOffsets[x]
-                    val cnt = hCounts[x]
-                    var r = 0f
-                    var g = 0f
-                    var b = 0f
-                    for (k in 0 until cnt) {
-                        val s = hIndices[off + k] * 3
-                        val w = hWeights[off + k]
-                        r += srcRow[s] * w
-                        g += srcRow[s + 1] * w
-                        b += srcRow[s + 2] * w
+            // Rows are independent, so both passes are split across workers
+            // (each worker streams its own row buffers into disjoint frame rows).
+            forEachRowChunk(src.height) { startRow, endRow ->
+                val srcRow = FloatArray(srcRowLen)
+                val tmpRow = FloatArray(targetW * 3)
+                for (y in startRow until endRow) {
+                    if (cancelled()) throw CancellationException("Lanczos-3 已取消")
+                    src.readRow(y, srcRow)
+                    for (x in 0 until targetW) {
+                        val off = hOffsets[x]
+                        val cnt = hCounts[x]
+                        var r = 0f
+                        var g = 0f
+                        var b = 0f
+                        for (k in 0 until cnt) {
+                            val s = hIndices[off + k] * 3
+                            val w = hWeights[off + k]
+                            r += srcRow[s] * w
+                            g += srcRow[s + 1] * w
+                            b += srcRow[s + 2] * w
+                        }
+                        val d = x * 3
+                        tmpRow[d] = r.coerceIn(0f, 1f)
+                        tmpRow[d + 1] = g.coerceIn(0f, 1f)
+                        tmpRow[d + 2] = b.coerceIn(0f, 1f)
                     }
-                    val d = x * 3
-                    tmpRow[d] = r.coerceIn(0f, 1f)
-                    tmpRow[d + 1] = g.coerceIn(0f, 1f)
-                    tmpRow[d + 2] = b.coerceIn(0f, 1f)
+                    tmp.writeRow(y, tmpRow)
                 }
-                tmp.writeRow(y, tmpRow)
             }
 
-            // Vertical pass with sliding row cache: tmp(targetW x src.height) -> dst(targetW x targetH)
+            // Vertical pass with per-worker sliding row caches:
+            // tmp(targetW x src.height) -> dst(targetW x targetH)
             val scaleY = src.height.toFloat() / targetH.toFloat()
             val supportY = max(3.0f, 3.0f * scaleY)
             val filterScaleY = max(1.0f, scaleY)
-            val rowCache = LinkedHashMap<Int, FloatArray>(16, 0.75f, true)
             val maxCacheRows = max(12, ceil(supportY * 2f).toInt() + 4)
-            val dstRow = FloatArray(targetW * 3)
-            val vIndices = ArrayList<Int>(16)
-            val vWeights = ArrayList<Float>(16)
-
-            for (y in 0 until targetH) {
-                if (cancelled()) throw CancellationException("Lanczos-3 已取消")
-                val center = (y + 0.5f) * scaleY - 0.5f
-                val top = max(0, floor(center - supportY).toInt())
-                val bot = min(src.height - 1, ceil(center + supportY).toInt())
-                vIndices.clear()
-                vWeights.clear()
-                var sumW = 0f
-                for (sy in top..bot) {
-                    val w = kernel((sy - center) / filterScaleY)
-                    if (abs(w) > 1e-6f) {
-                        vIndices.add(sy)
-                        vWeights.add(w)
-                        sumW += w
-                    }
-                }
-                if (sumW > 1e-6f) {
-                    val inv = 1.0f / sumW
-                    for (k in vWeights.indices) {
-                        vWeights[k] = vWeights[k] * inv
-                    }
-                }
-
-                dstRow.fill(0f)
-                for (k in vIndices.indices) {
-                    val sy = vIndices[k]
-                    val w = vWeights[k]
-                    var cached = rowCache[sy]
-                    if (cached == null) {
-                        cached = if (rowCache.size >= maxCacheRows) {
-                            val eldestKey = rowCache.keys.first()
-                            val recycled = rowCache.remove(eldestKey)!!
-                            tmp.readRow(sy, recycled)
-                            recycled
-                        } else {
-                            FloatArray(targetW * 3).also { tmp.readRow(sy, it) }
+            forEachRowChunk(targetH) { startRow, endRow ->
+                val rowCache = LinkedHashMap<Int, FloatArray>(16, 0.75f, true)
+                val dstRow = FloatArray(targetW * 3)
+                val vIndices = ArrayList<Int>(16)
+                val vWeights = ArrayList<Float>(16)
+                for (y in startRow until endRow) {
+                    if (cancelled()) throw CancellationException("Lanczos-3 已取消")
+                    val center = (y + 0.5f) * scaleY - 0.5f
+                    val top = max(0, floor(center - supportY).toInt())
+                    val bot = min(src.height - 1, ceil(center + supportY).toInt())
+                    vIndices.clear()
+                    vWeights.clear()
+                    var sumW = 0f
+                    for (sy in top..bot) {
+                        val w = kernel((sy - center) / filterScaleY)
+                        if (abs(w) > 1e-6f) {
+                            vIndices.add(sy)
+                            vWeights.add(w)
+                            sumW += w
                         }
-                        rowCache[sy] = cached
+                    }
+                    if (sumW > 1e-6f) {
+                        val inv = 1.0f / sumW
+                        for (k in vWeights.indices) {
+                            vWeights[k] = vWeights[k] * inv
+                        }
+                    }
+
+                    dstRow.fill(0f)
+                    for (k in vIndices.indices) {
+                        val sy = vIndices[k]
+                        val w = vWeights[k]
+                        var cached = rowCache[sy]
+                        if (cached == null) {
+                            cached = if (rowCache.size >= maxCacheRows) {
+                                val eldestKey = rowCache.keys.first()
+                                val recycled = rowCache.remove(eldestKey)!!
+                                tmp.readRow(sy, recycled)
+                                recycled
+                            } else {
+                                FloatArray(targetW * 3).also { tmp.readRow(sy, it) }
+                            }
+                            rowCache[sy] = cached
+                        }
+                        for (i in dstRow.indices) {
+                            dstRow[i] += cached[i] * w
+                        }
                     }
                     for (i in dstRow.indices) {
-                        dstRow[i] += cached[i] * w
+                        dstRow[i] = dstRow[i].coerceIn(0f, 1f)
                     }
+                    dst.writeRow(y, dstRow)
                 }
-                for (i in dstRow.indices) {
-                    dstRow[i] = dstRow[i].coerceIn(0f, 1f)
-                }
-                dst.writeRow(y, dstRow)
             }
 
             return dst

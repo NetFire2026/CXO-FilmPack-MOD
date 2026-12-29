@@ -170,7 +170,7 @@ class ForegroundExportTest : ForegroundEditorTest() {
             field(a, "exporting") == false &&
                 ((field(a, "backgroundExportJobs") as? Set<*>)?.size == 1)
         }
-        awaitNotificationText("另有 1 个任务排队")
+        awaitNotificationText("另有 1 张排队")
         assertTrue("First export did not finish", firstLatch.await(180, TimeUnit.SECONDS))
         assertTrue(firstOutcome.get() is ExportJobOutcome.Single)
         waitFor("second output") { secondOutput.isFile && secondOutput.length() > 0 }

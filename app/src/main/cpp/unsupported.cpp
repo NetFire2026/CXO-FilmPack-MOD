@@ -102,3 +102,28 @@ Java_dev_cxo_filmpack_app_NcnnBridge_nativeRun(
     JNIEnv*, jclass, jlong, jobject, jobject, jint, jint, jint, jint, jint, jint) { return -100; }
 extern "C" JNIEXPORT void JNICALL
 Java_dev_cxo_filmpack_app_NcnnBridge_nativeClose(JNIEnv*, jclass, jlong) { }
+
+// depthLab pixel kernels (FastKernels) are arm64-v8a only; other ABIs keep the
+// Kotlin reference loops.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_cxo_filmpack_app_FastKernels_nativeAvailable(JNIEnv*, jobject) { return JNI_FALSE; }
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_cxo_filmpack_app_FastKernels_nativeEncodeTile(
+    JNIEnv*, jobject, jfloatArray, jfloatArray, jfloatArray, jfloat, jdouble, jfloat, jint, jint,
+    jfloat) { return JNI_FALSE; }
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_cxo_filmpack_app_FastKernels_nativeAccumulateBand(
+    JNIEnv*, jobject, jfloatArray, jint, jfloatArray, jfloatArray, jfloatArray, jfloatArray,
+    jfloatArray, jfloatArray, jfloatArray, jfloatArray, jint, jint, jint, jint, jint, jint, jint,
+    jint) { return -2; }
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_cxo_filmpack_app_FastKernels_nativeSpanPrep(
+    JNIEnv*, jobject, jfloatArray, jobject, jfloatArray, jint) { return JNI_FALSE; }
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_cxo_filmpack_app_FastKernels_nativeSpanLumaTile(
+    JNIEnv*, jobject, jobject, jshortArray, jint, jint, jint, jint, jint, jint, jint, jfloatArray,
+    jfloatArray) { return JNI_FALSE; }
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_cxo_filmpack_app_FastKernels_nativeSpanLumaBlit(
+    JNIEnv*, jobject, jshortArray, jint, jobject, jint, jint, jint, jint, jint, jdouble, jdouble,
+    jint, jint, jint, jint, jboolean) { return JNI_FALSE; }

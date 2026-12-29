@@ -13,6 +13,8 @@ import dev.cxo.filmpack.app.DiagnosticSeverity
 import dev.cxo.filmpack.app.ExperimentalDiagnostic
 import dev.cxo.filmpack.app.ExperimentalDiagnosticItem
 import dev.cxo.filmpack.app.ExperimentalLinearFrame
+import dev.cxo.filmpack.app.FastKernels
+import dev.cxo.filmpack.app.forEachRowChunk
 import dev.cxo.filmpack.app.ModelLease
 import dev.cxo.filmpack.app.ModelSessionCache
 import dev.cxo.filmpack.app.NcnnBridge
@@ -26,8 +28,6 @@ import java.io.File
 import java.nio.FloatBuffer
 import java.util.Arrays
 import java.util.concurrent.CancellationException
-import java.util.concurrent.ExecutionException
-import java.util.concurrent.Executors
 import kotlin.math.PI
 import kotlin.math.expm1
 import kotlin.math.ln1p
@@ -117,9 +117,9 @@ internal object DenoiseMath {
  * Linear interpolation of the 65536-entry decode table has < 2e-10 absolute error
  * for the working [0,1] range and removes ~72M redundant `ln1p` calls.
  */
-internal class DenoiseLut(private val k: Float, private val peak: Float) {
-    private val scale: Double = ln1p((k * peak).toDouble())
-    private val invDenom: Float = (1.0 / scale).toFloat()
+internal class DenoiseLut(val k: Float, val peak: Float) {
+    val scale: Double = ln1p((k * peak).toDouble())
+    val invDenom: Float = (1.0 / scale).toFloat()
     private val invK: Double = 1.0 / k.toDouble()
     val encodeLn = FloatArray(DenoiseMath.LUT_SIZE) { i ->
         ln1p((k * (i / 65535f)).toDouble()).toFloat()
@@ -276,6 +276,7 @@ internal class NcnnDenoiseTileModel(
         return out
     }
 
+    @Synchronized
     override fun runInto(inputNchw: FloatArray, output: FloatArray) {
         require(inputNchw.size == channels * area) {
             "Expected ${channels * area} floats, got ${inputNchw.size}"
@@ -291,6 +292,7 @@ internal class NcnnDenoiseTileModel(
         outBuf.get(output)
     }
 
+    @Synchronized
     override fun close() {
         NcnnBridge.close(handle)
     }
@@ -437,6 +439,9 @@ internal object DenoiseEngine {
             val useBand = bandCapacity.toLong() * rowFloats <= 16_000_000L
             val band = if (useBand) FloatArray(bandCapacity * rowFloats) else null
             val rowScratch = if (useBand) null else FloatArray(rowFloats)
+            // Native tile kernels (libcxo_depthkernels): same arithmetic as the
+            // Kotlin loops below, which remain as the fallback and reference.
+            val nativeTiles = band != null && lut.k > 0f && peak > 0f && FastKernels.available
             var bandStart = 0
             var lookaheadRows = 0
             val timing = PerformanceTiming.Accumulator()
@@ -462,11 +467,17 @@ internal object DenoiseEngine {
                     progress(doneTiles.toDouble() / totalTiles.toDouble() * 0.90)
                     val tRead = System.nanoTime()
                     frame.readTile(tx, ty, tile, tile, tileSrc)
-                    for (p in 0 until area) {
-                        val s = p * 3
-                        inputNchw[p] = lut.encode(tileSrc[s])
-                        inputNchw[area + p] = lut.encode(tileSrc[s + 1])
-                        inputNchw[2 * area + p] = lut.encode(tileSrc[s + 2])
+                    val encodedNatively = nativeTiles && FastKernels.encodeTile(
+                        tileSrc, inputNchw, lut.encodeLn, lut.k, lut.scale, lut.invDenom,
+                        area, model.channels, sigma,
+                    )
+                    if (!encodedNatively) {
+                        for (p in 0 until area) {
+                            val s = p * 3
+                            inputNchw[p] = lut.encode(tileSrc[s])
+                            inputNchw[area + p] = lut.encode(tileSrc[s + 1])
+                            inputNchw[2 * area + p] = lut.encode(tileSrc[s + 2])
+                        }
                     }
                     encodeNs += System.nanoTime() - tRead
 
@@ -530,7 +541,17 @@ internal object DenoiseEngine {
                     val tAcc = System.nanoTime()
                     val x0 = max(0, tx)
                     val x1 = min(w, tx + tile)
-                    if (band != null) {
+                    val nativeStatus = if (nativeTiles && band != null) {
+                        FastKernels.accumulateBand(
+                            band, rowFloats, tileSrc, mo, mg, lut.decodeValues,
+                            ax.window, ax.weightSums, ay.window, ay.weightSums,
+                            area, tile, tx, ty, x0, x1, y0, y1,
+                        )
+                    } else {
+                        -2
+                    }
+                    if (nativeStatus == -1) error("Denoise produced non-finite value")
+                    if (nativeStatus != 0 && band != null) {
                         for (j in y0 until y1) {
                             val wy = ay.window[j - ty] / ay.weightSums[j]
                             val bandRow = (j - y0) * rowFloats
@@ -563,7 +584,7 @@ internal object DenoiseEngine {
                                 band[dstIdx + 2] += d2 * weight
                             }
                         }
-                    } else {
+                    } else if (band == null) {
                         val row = rowScratch!!
                         for (j in y0 until y1) {
                             outFrame.readRow(j, row)
@@ -716,29 +737,7 @@ internal object DenoiseEngine {
 
     /** Splits independent rows across up to 4 threads for the final CPU-bound passes. */
     private fun runRowChunks(height: Int, block: (startRow: Int, endRow: Int) -> Unit) {
-        val threads = minOf(4, Runtime.getRuntime().availableProcessors().coerceAtLeast(1))
-        if (threads <= 1 || height < 256) {
-            block(0, height)
-            return
-        }
-        val pool = Executors.newFixedThreadPool(threads) { r ->
-            Thread(r, "cxo-denoise-finish").apply { isDaemon = true }
-        }
-        try {
-            val chunk = (height + threads - 1) / threads
-            val futures = ArrayList<java.util.concurrent.Future<*>>(threads)
-            for (t in 0 until threads) {
-                val start = t * chunk
-                val end = min(height, start + chunk)
-                if (start >= end) break
-                futures.add(pool.submit { block(start, end) })
-            }
-            for (f in futures) f.get()
-        } catch (e: ExecutionException) {
-            throw e.cause ?: e
-        } finally {
-            pool.shutdownNow()
-        }
+        forEachRowChunk(height, 4, block)
     }
 
     /**

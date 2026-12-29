@@ -10,6 +10,7 @@ import android.os.SystemClock
 import android.view.View
 import androidx.activity.ComponentActivity
 import dev.cxo.filmpack.app.denoise.DenoiseEngine
+import dev.cxo.filmpack.app.denoise.DenoiseMath
 import dev.cxo.filmpack.app.export.ContactSheetFrame
 import dev.cxo.filmpack.app.export.ContactSheetRenderer
 import dev.cxo.filmpack.app.export.PerPhotoSheetCropView
@@ -37,6 +38,100 @@ import java.util.concurrent.CancellationException
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+
+/**
+ * Time-weighted export progress. Fixed per-stage percentages made a 126-tile
+ * DRUNet pass (80% of wall time) crawl through 40 points while a 2 ms stage
+ * consumed 15, and a 103 s super-res pass squeezed into 12. Stage weights are
+ * estimated milliseconds; they are refined as soon as the real AI workload is
+ * known, and each stage advances linearly inside its own slice.
+ */
+private class ExportProgressBalance(private val emit: (Int) -> Unit) {
+    private val weights = linkedMapOf(
+        "decode" to 3_000.0,
+        "perspective" to 0.0,
+        "portrait" to 0.0,
+        "superres" to 0.0,
+        "output" to 12_000.0,
+    )
+    private var current = "decode"
+    private var fraction = 0.0
+    private var startPct = 0.0
+    private var endPct = 100.0
+    private var last = 0
+    private var phaseStartMs = 0L
+    private var ticker: java.util.concurrent.ScheduledExecutorService? = null
+
+    init { recalc() }
+
+    fun setWeight(name: String, ms: Double) {
+        if (!weights.containsKey(name)) return
+        weights[name] = ms.coerceAtLeast(0.0)
+        recalc()
+        publish()
+    }
+
+    /** [timeDriven] ticks an elapsed-time estimate for stages without their own
+     * progress callback (final bitmap conversion / file write). */
+    fun begin(name: String, timeDriven: Boolean = false) {
+        stop()
+        current = name
+        fraction = 0.0
+        phaseStartMs = SystemClock.elapsedRealtime()
+        recalc()
+        publish()
+        if (timeDriven) {
+            val executor = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+                Thread(r, "cxo-export-progress").apply { isDaemon = true }
+            }
+            ticker = executor
+            executor.scheduleAtFixedRate({
+                val ms = weights[current] ?: 0.0
+                if (ms > 0.0) advance((SystemClock.elapsedRealtime() - phaseStartMs) / ms)
+            }, 200L, 200L, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
+    }
+
+    fun advance(frac: Double) {
+        fraction = frac.coerceIn(0.0, 1.0)
+        publish()
+    }
+
+    fun stop() {
+        ticker?.shutdownNow()
+        ticker = null
+    }
+
+    fun finish() {
+        stop()
+        if (last < 100) {
+            last = 100
+            emit(100)
+        }
+    }
+
+    private fun recalc() {
+        val total = weights.values.sum().coerceAtLeast(1.0)
+        var acc = 0.0
+        for ((name, w) in weights) {
+            val s = acc / total * 100.0
+            acc += w
+            val e = acc / total * 100.0
+            if (name == current) {
+                startPct = s
+                endPct = e
+            }
+        }
+    }
+
+    private fun publish() {
+        val pct = (startPct + (endPct - startPct) * fraction).roundToInt().coerceIn(0, 99)
+        if (pct > last) {
+            last = pct
+            emit(pct)
+        }
+    }
+}
 
 /**
  * `depthLab` (1.2.0 `performance` build) implementation of [ExperimentalFacade].
@@ -89,13 +184,10 @@ object ExperimentalFacadeImpl : ExperimentalFacade {
         }
 
     override fun isIndigoLinearDng(context: Context, uri: Uri): Boolean {
-        val profile = runCatching { DngTagParser.parse(context, uri) }.getOrNull()
-        if (profile != null && profile.isIndigo) return true
-        return runCatching {
-            RawPhotoStore(context).use { store ->
-                store.openIndigoLinearDng(uri)?.use { true } ?: false
-            }
-        }.getOrDefault(false)
+        // Lightweight TIFF tag probe only. A full native decode here used to
+        // crash on non-DNG RAW files (LibRaw makernote parsing) while the UI
+        // merely wanted to know whether to show Indigo-specific controls.
+        return runCatching { DngTagParser.parse(context, uri)?.isIndigo == true }.getOrDefault(false)
     }
 
     override fun superResSummary(width: Int, height: Int): String {
@@ -813,6 +905,10 @@ internal object ExperimentalPipeline {
         val cacheDir = context.cacheDir
         val frameCancelled = { cancelled() || Thread.currentThread().isInterrupted }
         val diagnostics = mutableListOf<ExperimentalDiagnosticItem>()
+        val balance = ExportProgressBalance(progress)
+        if (exp.perspective.isActive) balance.setWeight("perspective", 3_000.0)
+        if (exp.portrait.isActive) balance.setWeight("portrait", 4_000.0)
+        if (includeSuperRes && exp.superRes.enabled) balance.setWeight("superres", 60_000.0)
         val profile = runCatching { DngTagParser.parse(context, metadataUri) }.getOrNull()
         val focalMm by lazy { readFocalLength35mm(context, metadataUri) }
 
@@ -824,7 +920,7 @@ internal object ExperimentalPipeline {
             if (lens != null) {
                 depthInput = processor.decodePreview(sourceUri, 1280, frameCancelled)
             }
-            progress(5)
+            balance.begin("decode")
 
             processor.rawStore.openIndigoLinearDng(sourceUri, frameCancelled)?.use { indigo ->
                 if (exp.denoise.enabled) diagnostics += nonRawDenoiseSkippedDiagnostic()
@@ -894,6 +990,10 @@ internal object ExperimentalPipeline {
                         cacheDir = cacheDir,
                         cancelled = frameCancelled,
                         diagnostics = diagnostics,
+                        denoiseProgress = { p -> balance.advance((p / 0.90).coerceIn(0.0, 1.0)) },
+                        onDenoiseTiles = { tiles ->
+                            balance.setWeight("decode", tiles * 1_090.0 + 1_000.0)
+                        },
                     )
                 }
             }
@@ -951,7 +1051,7 @@ internal object ExperimentalPipeline {
             var frame = requireNotNull(workingFrame)
             stageTimes.add("decode_film", System.nanoTime() - checkpointNs)
             checkpointNs = System.nanoTime()
-            progress(45)
+            balance.begin("perspective")
 
             var effectivePerspective = exp.perspective
             if (exp.perspective.isActive) {
@@ -982,7 +1082,7 @@ internal object ExperimentalPipeline {
             }
             stageTimes.add("perspective", System.nanoTime() - checkpointNs)
             checkpointNs = System.nanoTime()
-            progress(60)
+            balance.begin("portrait")
 
             if (exp.portrait.isActive) {
                 val portraitRes = PortraitGpuEngine.processFrame(
@@ -1000,9 +1100,10 @@ internal object ExperimentalPipeline {
             }
             stageTimes.add("portrait", System.nanoTime() - checkpointNs)
             checkpointNs = System.nanoTime()
-            progress(72)
+            balance.begin("superres")
 
             if (includeSuperRes && exp.superRes.enabled) {
+                val srStartMs = SystemClock.elapsedRealtime()
                 val srRes = SuperResEngine.apply(
                     context = context,
                     frame = frame,
@@ -1010,7 +1111,12 @@ internal object ExperimentalPipeline {
                     interactive = false,
                     cacheDir = cacheDir,
                     cancelled = frameCancelled,
-                    progress = { p -> progress(72 + (p * 12.0).roundToInt().coerceIn(0, 12)) },
+                    progress = { p ->
+                        if (p > 0.05) {
+                            balance.setWeight("superres", (SystemClock.elapsedRealtime() - srStartMs) / p)
+                        }
+                        balance.advance(p)
+                    },
                     exportMaxEdge = maxExportEdge,
                 )
                 diagnostics += srRes.diagnostics
@@ -1020,7 +1126,7 @@ internal object ExperimentalPipeline {
             }
             stageTimes.add("super_res", System.nanoTime() - checkpointNs)
             checkpointNs = System.nanoTime()
-            progress(85)
+            balance.begin("output", timeDriven = true)
 
             val outputBitmap = frameToDisplayBitmap(
                 processor = processor,
@@ -1048,9 +1154,10 @@ internal object ExperimentalPipeline {
                 "EXPORT_TIMING ${finalBitmap.width}x${finalBitmap.height} " +
                     "sizeLimited=${maxExportEdge != Int.MAX_VALUE} ${stageTimes.format()}",
             )
-            progress(100)
+            balance.finish()
             return StageResult(RenderedBitmapResult(finalBitmap, resized), diagnostics.distinct())
         } catch (t: Throwable) {
+            balance.stop()
             runCatching { workingFrame?.close() }
             runCatching { depthInput?.recycle() }
             ExperimentalDiagnostic.rethrowIfCancellation(t)
@@ -1076,6 +1183,8 @@ internal object ExperimentalPipeline {
         cacheDir: File,
         cancelled: () -> Boolean,
         diagnostics: MutableList<ExperimentalDiagnosticItem>,
+        denoiseProgress: (Double) -> Unit = {},
+        onDenoiseTiles: (Int) -> Unit = {},
     ): ExperimentalLinearFrame {
         val sensorW = if (raw.orientation >= 5) targetDisplayHeight else targetDisplayWidth
         val sensorH = if (raw.orientation >= 5) targetDisplayWidth else targetDisplayHeight
@@ -1131,6 +1240,7 @@ internal object ExperimentalPipeline {
                         rawLinear.writeRow(y, fRow)
                     }
                 }
+                onDenoiseTiles(DenoiseMath.axis(dW).starts.size * DenoiseMath.axis(dH).starts.size)
                 val res = DenoiseEngine.apply(
                     context = context,
                     frame = rawLinear,
@@ -1140,6 +1250,7 @@ internal object ExperimentalPipeline {
                     iso = iso,
                     cacheDir = cacheDir,
                     cancelled = cancelled,
+                    progress = denoiseProgress,
                 )
                 diagnostics += res.diagnostics
                 if (res.value !== rawLinear) rawLinear.close()
