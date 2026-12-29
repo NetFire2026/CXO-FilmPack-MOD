@@ -49,6 +49,29 @@ internal object NativeRawBridge {
     /** Metadata-only RAW probe for TIFF streams whose provider lost name/MIME. */
     external fun probeRaw(inputPath: String, cancellation: RawCancellationProbe): Boolean
 
+    /** TrueLinearDNG core (truelinear/): 12-tap scene-linear reconstruction over a
+     * decoded RGB16LE cache. Returns JSON `{width,height,backend,ms}` or throws. */
+    external fun trueLinearRender(
+        inputPath: String,
+        width: Int,
+        height: Int,
+        domain: String,
+        outputPath: String,
+        mp: Int,
+        stage: Int,
+        diffusion: Float,
+        glow: Float,
+        halation: Float,
+        mild: Boolean,
+        cubePath: String?,
+        encodedSrgbLut: Boolean,
+        backend: Int,
+        cancellation: RawCancellationProbe,
+    ): String?
+
+    external fun trueLinearVulkanAvailable(): Boolean
+    external fun trueLinearVulkanDevice(): String
+
     /** Metadata-only pixel count (max of image and sensor area) for a staged RAW,
      * read from LibRaw's open_file() sizes without unpacking. 0 when unknown. */
     external fun probeRawDimensions(inputPath: String, cancellation: RawCancellationProbe): Long
@@ -86,6 +109,8 @@ internal class RawSrgb16Photo private constructor(
     val colorDomain: String,
     internal val metadata: JSONObject,
 ) : Closeable {
+    /** The RGB16LE file itself, so the TrueLinear bridge can read the cache by path. */
+    internal val cacheFile: File get() = rgbFile
     val displayWidth: Int get() = if (orientation >= 5) height else width
     val displayHeight: Int get() = if (orientation >= 5) width else height
 

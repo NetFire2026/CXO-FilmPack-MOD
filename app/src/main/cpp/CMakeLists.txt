@@ -163,7 +163,27 @@ target_compile_options(cxo_flashraw_fallback PRIVATE -O3 -Wall -Wextra -Werror)
 target_include_directories(cxo_flashraw_fallback PRIVATE "${FLASHRAW_SOURCE}/include")
 target_link_libraries(cxo_flashraw_fallback PUBLIC cxo_flashraw)
 
-add_library(cxo_raw SHARED raw_bridge.cpp apple_proraw_bridge.cpp indigo_dng_bridge.cpp dng_shape.cpp)
+# TrueLinearDNG reconstruction core (MIT, see truelinear/). Decoding stays in
+# CXO's profiled-DNG paths; this core turns the decoded linear cache into a
+# 12-tap scene-linear rebuilt canvas (+ optional optics / Day-7 shoulder / LUT).
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+    add_library(cxo_truelinear_core STATIC
+        truelinear/look.cpp
+        truelinear/optics.cpp
+        truelinear/pipeline.cpp
+        truelinear/vk_backend.cpp)
+    target_compile_features(cxo_truelinear_core PUBLIC cxx_std_17)
+    target_include_directories(cxo_truelinear_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/truelinear")
+    # Third-party core: keep its warning volume out of CXO's -Werror build.
+    target_compile_options(cxo_truelinear_core PRIVATE -O2 -w -fvisibility=hidden
+        -fvisibility-inlines-hidden -ffp-contract=off)
+    target_link_libraries(cxo_truelinear_core PUBLIC dl m)
+    set(TRUELINEAR_BRIDGE truelinear_bridge.cpp)
+else()
+    set(TRUELINEAR_BRIDGE truelinear_bridge_stub.cpp)
+endif()
+
+add_library(cxo_raw SHARED raw_bridge.cpp apple_proraw_bridge.cpp indigo_dng_bridge.cpp dng_shape.cpp ${TRUELINEAR_BRIDGE})
 target_compile_features(cxo_raw PRIVATE cxx_std_17)
 # -fopenmp defines _OPENMP so raw_bridge.cpp can size the LibRaw team.
 target_compile_options(cxo_raw PRIVATE -O3 -Wall -Wextra -Werror -fopenmp)
@@ -171,6 +191,9 @@ cxo_hide_symbols(cxo_raw)
 # P7: link the static OpenMP runtime into libcxo_raw (no libomp.so NEEDED).
 target_link_options(cxo_raw PRIVATE -Wl,-z,max-page-size=16384 -fopenmp -static-openmp)
 target_link_libraries(cxo_raw PRIVATE cxo_raw_vendor cxo_dng_sdk cxo_flashraw_fallback jxl jxl_threads)
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+    target_link_libraries(cxo_raw PRIVATE cxo_truelinear_core)
+endif()
 
 # Output color table pack kernel used by OutputColorTransform (depthLab/ExperimentalPipeline).
 add_library(cxo_output SHARED output_bridge.cpp)

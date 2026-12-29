@@ -44,7 +44,9 @@ data class PhotoRecipe(
             if (exp.denoise.enabled) parts += "降噪"
             if (exp.perspective.isActive) parts += "构图"
             if (exp.portrait.isActive) parts += "人像"
-            if (exp.superRes.enabled) parts += "超分"
+            if (exp.superRes.enabled) parts += if (exp.superRes.backend == SuperResBackend.TRUELINE) {
+                "TrueLinear ${exp.superRes.trueLinearMp}MP"
+            } else "超分"
         }
         return parts.joinToString(" · ")
     }

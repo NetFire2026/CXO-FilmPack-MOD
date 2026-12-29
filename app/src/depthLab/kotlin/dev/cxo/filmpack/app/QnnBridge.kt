@@ -13,10 +13,13 @@ import org.json.JSONObject
  * JNI bridge to Qualcomm QNN HTP (libcxo_qnnbridge.so, arm64-v8a only).
  *
  * Pre-compiled FP16 context binaries are bundled per Hexagon HTP generation
- * (V73 / V75 / V79 / V81, selected at build time via `-PcxoQnnArches`). At runtime
- * the device's SoC is mapped to its HTP generation; QNN is only used when this
- * APK actually bundles both the matching Stub/Skel and the model's context for
- * that generation. Anything else falls back to ncnn Vulkan or ORT CPU.
+ * (V73 / V75 / V79 / V81, selected at build time via `-PcxoQnnSrArches` /
+ * `-PcxoQnnDenoiseArches`, legacy `-PcxoQnnArches` overrides both). The bundled
+ * super-res model ships all four generations (each context is only ~4.5 MB);
+ * bundled DRUNet ships V79 only, other generations come from imported QNN zips.
+ * At runtime the device's SoC is mapped to its HTP generation; QNN is only used
+ * when this APK actually bundles both the matching Stub/Skel and the model's
+ * context for that generation. Anything else falls back to ncnn Vulkan or ORT CPU.
  */
 internal object QnnBridge {
     private const val TAG = "CXOQNN"
@@ -46,12 +49,16 @@ internal object QnnBridge {
         "SM7950" to 81,
     )
 
-    private val bundledArches: Set<Int> by lazy {
-        BuildConfig.QNN_HTP_ARCHES.split(',')
-            .mapNotNull { it.trim().toIntOrNull() }
-            .filter { it == 73 || it == 75 || it == 79 || it == 81 }
-            .toSet()
-    }
+    private fun parseArches(raw: String): Set<Int> = raw.split(',')
+        .mapNotNull { it.trim().toIntOrNull() }
+        .filter { it == 73 || it == 75 || it == 79 || it == 81 }
+        .toSet()
+
+    private val srArches: Set<Int> by lazy { parseArches(BuildConfig.QNN_SR_ARCHES) }
+    private val denoiseArches: Set<Int> by lazy { parseArches(BuildConfig.QNN_DENOISE_ARCHES) }
+
+    private fun bundledArchesFor(modelId: String): Set<Int> =
+        if (modelId == SR_MODEL_ID) srArches else denoiseArches
 
     val loadError: Throwable? = try {
         System.loadLibrary("cxo_qnnbridge")
@@ -86,6 +93,8 @@ internal object QnnBridge {
         val dir: File,
         val arch: Int,
         val contextFile: File,
+        /** True when the imported package carries its own QNN runtime .so set. */
+        val externalLibs: Boolean,
     )
 
     private fun externalQnnContextName(arch: Int): String = "drunet_rgb_512.fp16.v${arch}.qnnctx"
@@ -96,6 +105,7 @@ internal object QnnBridge {
      * always belong to the imported package rather than the APK.
      */
     private fun findExternalQnnSource(
+        context: Context,
         resolved: ResolvedModel.ExternalFile,
         modelId: String,
         channels: Int,
@@ -119,11 +129,15 @@ internal object QnnBridge {
             return null to "ext_manifest_parse:${t.message}"
         }
         val ctx = File(dir, externalQnnContextName(arch))
-        val needed = listOf("libQnnHtpV${arch}Stub.so", "libQnnHtpV${arch}Skel.so") + COMMON_RUNTIME_LIBS
-        val missing = needed.filter { name -> File(dir, name).let { !it.isFile || it.length() <= 0L } }
-        if (missing.isNotEmpty()) return null to "ext_missing_lib:${missing.first()}"
         if (!ctx.isFile || ctx.length() <= 0L) return null to "ext_missing_ctx:v$arch"
-        return ExternalQnnSource(dir, arch, ctx) to null
+        val needed = listOf("libQnnHtpV${arch}Stub.so", "libQnnHtpV${arch}Skel.so") + COMMON_RUNTIME_LIBS
+        val extComplete = needed.all { name -> File(dir, name).let { it.isFile && it.length() > 0L } }
+        // New zips omit the runtime .so files; borrow the identical copies bundled
+        // in the APK for this arch when the package does not carry them.
+        if (!extComplete && !hasAsset(context, "qnn-runtime/libQnnHtpV${arch}Stub.so")) {
+            return null to "ext_missing_runtime:v$arch (package has no libs, APK bundles no runtime)"
+        }
+        return ExternalQnnSource(dir, arch, ctx, extComplete) to null
     }
 
     /** Null when QNN can serve this model; otherwise a short reason for logs. */
@@ -136,12 +150,13 @@ internal object QnnBridge {
         if (loadError != null) return "bridge_load_failed:${loadError.message}"
         if (!isAvailable) return "native_unavailable"
         if (resolved is ResolvedModel.ExternalFile) {
-            return findExternalQnnSource(resolved, modelId, channels).second
+            return findExternalQnnSource(context, resolved, modelId, channels).second
         }
         if (modelId != DRUNET_MODEL_ID && modelId != SR_MODEL_ID) return "model=$modelId"
         if (modelId == DRUNET_MODEL_ID && channels != 4) return "channels=$channels"
         if (modelId == SR_MODEL_ID && channels != 3) return "channels=$channels"
         val arch = htpArchForDevice() ?: return "soc=$socModel"
+        val bundledArches = bundledArchesFor(modelId)
         if (arch !in bundledArches) return "arch=v$arch not in bundle=$bundledArches"
         if (!hasAsset(context, "qnn-runtime/libQnnHtpV${arch}Stub.so")) return "missing stub v$arch"
         if (!hasAsset(context, contextAssetName(modelId, arch))) {
@@ -168,12 +183,16 @@ internal object QnnBridge {
             val ctxFile: File
             val libDir: File
             if (resolved is ResolvedModel.ExternalFile) {
-                val (source, reason) = findExternalQnnSource(resolved, modelId, expectedChannels)
+                val (source, reason) = findExternalQnnSource(context, resolved, modelId, expectedChannels)
                 if (source == null) {
                     Log.w(TAG, "create external source missing reason=$reason")
                     return 0L
                 }
-                val prepared = prepareExternalRuntimeLibs(context, source) ?: return 0L
+                val prepared = (if (source.externalLibs) {
+                    prepareExternalRuntimeLibs(context, source)
+                } else {
+                    extractRuntimeLibs(context, arch)
+                }) ?: return 0L
                 libDir = prepared
                 ctxFile = source.contextFile
             } else {

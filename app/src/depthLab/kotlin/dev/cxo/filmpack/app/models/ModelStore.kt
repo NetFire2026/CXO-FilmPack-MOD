@@ -774,7 +774,8 @@ internal object ModelStore {
      * Validates the extracted `qnn/` directory of an offline DRUNet QNN zip:
      * strict flat-file whitelist, size limits, ELF header on every `.so`, and a
      * `manifest.json` (`format=1, model="drunet_rgb_512", arches=[...]`) whose
-     * declared arches each have matching context + Stub + Skel files.
+     * declared arches each have a matching context file. QNN runtime `.so` files
+     * are optional (APK-bundled runtime is used when absent).
      * Returns the validated model id on success; throws ModelValidationException otherwise.
      */
     private fun validateQnnPackage(qnnDir: File): String {
@@ -829,18 +830,14 @@ internal object ModelStore {
             if (a !in QNN_SUPPORTED_ARCHES) throw ModelValidationException("QNN 清单包含不支持的代际：$a")
             arches += a
         }
-        if ("libQnnHtp.so" !in present || "libQnnSystem.so" !in present) {
-            throw ModelValidationException("QNN 压缩包缺少公共运行库 libQnnHtp.so / libQnnSystem.so")
-        }
+        // QNN runtime libs (libQnnHtp/libQnnSystem + Stub/Skel) are optional in the
+        // zip: current packages omit them and QnnBridge borrows the identical copies
+        // bundled in the APK assets. Legacy zips that still carry them are accepted
+        // (and already ELF/size validated above).
         for (arch in arches) {
-            val needed = listOf(
-                "drunet_rgb_512.fp16.v${arch}.qnnctx",
-                "libQnnHtpV${arch}Stub.so",
-                "libQnnHtpV${arch}Skel.so",
-            )
-            val missing = needed.filter { it !in present }
-            if (missing.isNotEmpty()) {
-                throw ModelValidationException("QNN 包缺少 V$arch 配套文件：${missing.joinToString("、")}")
+            val ctx = "drunet_rgb_512.fp16.v${arch}.qnnctx"
+            if (ctx !in present) {
+                throw ModelValidationException("QNN 包缺少 V$arch 上下文文件：$ctx")
             }
         }
         return QNN_DRUNET_ID

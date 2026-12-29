@@ -104,6 +104,36 @@ internal object DngTagParser {
     fun parse(data: ByteArray): DngProfile? =
         if (data.size <= 16) null else parse(ByteArraySource(data))
 
+    /**
+     * Cheap probe that only reads the TIFF header/IFDs for the raw frame's display
+     * size. Unlike [parse], it does not load tone curves, RGB tables, gain maps
+     * or semantic masks, so it is safe to call from UI refresh paths.
+     */
+    fun probeDisplaySize(context: Context, uri: Uri): Pair<Int, Int>? {
+        fun read(source: SeekableSource): Pair<Int, Int>? {
+            val reader = TiffReader(source)
+            if (!reader.valid) return null
+            val ifd0 = reader.ifd(reader.u32(4).toLong()) ?: return null
+            val orientation = ifd0[274]?.let { reader.uints(it).firstOrNull()?.toInt() } ?: 1
+            val subIfds = (ifd0[330]?.let { reader.uints(it) } ?: emptyList()).mapNotNull { reader.ifd(it) }
+            val anyRaw = (listOf(ifd0) + subIfds).firstOrNull { ifd ->
+                val type = ifd[254]?.let { reader.uints(it).firstOrNull() } ?: 0L
+                val photometric = ifd[262]?.let { reader.uints(it).firstOrNull() }
+                type == 0L && (photometric == 32803L || photometric == 34892L)
+            }
+            return anyRaw?.let { displaySize(reader, it, orientation) }
+        }
+        return runCatching {
+            if (uri.scheme == "file" && uri.path != null) {
+                java.io.RandomAccessFile(uri.path!!, "r").use { raf -> read(FileChannelSource(raf.channel)) }
+            } else {
+                context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                    java.io.FileInputStream(pfd.fileDescriptor).use { fis -> read(FileChannelSource(fis.channel)) }
+                }
+            }
+        }.getOrNull()
+    }
+
     private fun parse(source: SeekableSource): DngProfile? {
         if (source.size <= 16L) return null
         val reader = TiffReader(source)

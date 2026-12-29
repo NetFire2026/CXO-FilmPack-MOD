@@ -25,7 +25,14 @@ internal object ExperimentalFacadeImpl : ExperimentalFacade {
 
     override fun isIndigoLinearDng(context: Context, uri: Uri): Boolean = false
 
-    override fun superResSummary(width: Int, height: Int): String = ""
+    override fun dngDisplayDimensions(context: Context, uri: Uri): Pair<Int, Int>? = null
+
+    override fun superResSummary(
+        width: Int,
+        height: Int,
+        backend: SuperResBackend,
+        trueLinearMp: Int,
+    ): String = ""
 
     override fun lockPerspectiveToManual(config: PerspectiveConfig, pose: PerspectivePose?): PerspectiveConfig = config
 

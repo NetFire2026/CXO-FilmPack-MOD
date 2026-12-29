@@ -11,13 +11,14 @@
 本版把「胶片/RAW 主程序」和「重型降噪模型」拆开分发，基础包更小、降噪按手机平台自由选择：
 
 1. **安装基础 APK**（必装）
-   `CXOFilmPack-2.0.0-arm64-base-no-denoise-stable.apk`（仅 arm64-v8a，452.3 MiB；上游官方包 777.6 MiB）
-   - 已内置：6 个景深/人像模型、**PurePhoto-SPAN 4× 超分模型**及 V79 NPU 超分运行时。AI 超分开箱即用（其他机型超分走 ncnn Vulkan / ORT）。
+   `CXOFilmPack-2.0.0-arm64-base-no-denoise-stable.apk`（仅 arm64-v8a，508.4 MiB；上游官方包 777.6 MiB）
+   - 已内置：6 个景深/人像模型、**PurePhoto-SPAN 4× 超分模型**及 V73 / V75 / V79 / V81 四代 NPU 超分运行时。骁龙 8 Gen 2 / 8 Gen 3 / 8 Elite / 8 Elite Gen 5 等机型 AI 超分开箱即用（其他机型超分走 ncnn Vulkan / ORT）。
 2. **按需导入降噪模型离线包**（基础包未内置 DRUNet / NAFNet）
    - **骁龙 8 Elite（8 至尊版）/ 8 Elite Gen 5（第五代至尊版）** → `drunet_rgb_512_qnn_v79_v81.zip`
    - **骁龙 8 Gen 2 / 8s Gen 3 / 8s Gen 4 / 7+ Gen 3 / 8 Gen 3** → `drunet_rgb_512_qnn_v73_v75.zip`
    - **NAFNet（可选）** → `nafnet_rgb_512.zip`（走 ncnn Vulkan / CPU，通用）
    - 非骁龙平台（如天玑）导入 DRUNet 包也能用：自动回退包内自带的 ncnn GPU / CPU 模型。
+   - QNN 降噪离线包已省略与基础 APK 重复的 QNN 运行时库（直接复用 APK 内置运行时），两份 QNN 包各约 293 MiB；请配合本页新版基础 APK 使用。
 3. **导入方法**
    打开一张照片 → 底部切到 **「AI」** → 点 **「导入」**（或进「外置 AI 模型管理」选对应模型「导入」）→ 在文件选择器里选中 zip → 点右下角 **「确定」**。
 4. **校验完整性**：可用随包 `SHA256SUMS.txt` 核对安装包与模型包 SHA-256。
@@ -32,6 +33,7 @@
 |---|---|
 | **AI 降噪 NPU/GPU 加速** | 从上游纯 CPU（4 线程）升级为 **QNN 高通 NPU → ncnn Vulkan GPU → CPU** 三级加速栈，实测 24MP 精细预览降噪 **1074s → 1.9s**，全尺寸导出 **1119.1s → 33s** |
 | **AI 超分大幅提速** | 换用轻量 **PurePhoto-SPAN 4×** + 目标感知输入缩放，同一张图导出 **3070.2s → 16.3s**；降噪+超分组合导出 **4058.6s（67 分钟）→ 41.6s** |
+| **TrueLinearDNG 细节重建（新增）** | AI 超分新增 **TrueLinearDNG** 后端：对 ≤20MP 的 ProRAW / Indigo DNG 提供 **24MP / 48MP** 输出可选，12 点场景线性重建 + 光学柔光/辉光/光晕 + Day-7 高光肩部 + 四面体 LUT，Vulkan 分块加速约 **1 秒**完成；不符合条件的源自动回退标准 AI 超分 |
 | **瀑布流图库** | 图库新增 **「流式」（瀑布流）/「方图」一键切换**，横竖混排按原始比例错落展示；配合三层缓存与内嵌 JPEG 快取，15 张首屏缩略图 **23.82s → 0.94s** |
 | **格式支持大扩容** | FlashRaw（富士 X-Trans 原生去马赛克）+ LibRaw OpenMP + DNG/JXL 专用解码通道；补齐 JPEG XL ProRAW、单色 DNG、有损 DNG、GPR、HEIC 直解、100MP+ 高像素解禁与未标定机身回退；**54 张混合 RAW 图库实测上游 29 张打不开 + 多张偏色/花屏，MOD 54 张全部正常出图** |
 | **EXIF / GPS 完整回写** | 上游导出重编码后只保留方向；MOD 导出回写机身、镜头参数、拍摄时间等全套拍摄元数据，授权后**连 GPS 地理位置一并保留** |
@@ -59,6 +61,17 @@
 ### 4. AI 超分：PurePhoto-SPAN 4× + 目标感知
 - 上游 `sr_x2_512` 在 CPU 上把 24MP 放大到约 96MP 再缩回 50MP 上限，大量计算做了无用功。MOD 换用仅 1.64 MiB 的 **PurePhoto-SPAN 4×**，配合**目标感知**：先把输入缩到输出尺寸的 1/4（约 3.1MP、约 20 块瓦片）再 4× 放大，最终同样输出约 50MP（`5772×8660`）。
 - 界面文案「超分细节保留」调整为更直观的「亮度细节强度」，超分摘要显示原图真实尺寸。
+
+### 5. TrueLinearDNG 细节重建（新增，24MP / 48MP 可选）
+- 「AI 超分导出」开关下新增后端选择：**标准 AI 超分** / **TrueLinearDNG**；选择 TrueLinearDNG 后可再选 **24MP / 48MP** 输出档位。任意照片都可以勾选，导出时按源自动判定：
+  - **≤20MP 的 Apple ProRAW / Project Indigo DNG**：优先走 TrueLinearDNG，**跳过标准 AI 超分**（阶段 6 不再执行）；日志会有 `RAW_SCENE` 输出尺寸记录。
+  - **>20MP 的同类 DNG、其它 DNG、相机 Bayer RAW、JPEG**：自动回退标准 AI 超分，并在诊断中记录 `TRUE_LINEAR_FALLBACK` / `TRUE_LINEAR_FAILED`，不会导出失败。
+- 算法为 12 点邻域场景线性重建 + 线性光学（柔光/辉光/光晕）+ Day-7 高光肩部 + 四面体 3D LUT，工作空间为线性 Display P3 FP16；渲染使用 Vulkan 1.1 分块，设备不支持时自动回退 CPU。核心移植自 MIT 许可的 [alfred8huang/TrueLinearDNG](https://github.com/alfred8huang/TrueLinearDNG)，解码继续走 CXO 自有 ProRAW / Indigo 通道，不引入额外 RAW 解码依赖。
+- 档位按源尺寸等比放大（以 4032×3024 的 DNG 为例）：**24MP → 5702×4276**，**48MP → 8064×6048**。界面提示已按 DNG 真实传感器尺寸计算（修复此前 DNG 读到内嵌预览 960×1280 导致提示错误的问题）。
+- 真机实测（骁龙 8 Elite / SM8750，Adreno 830 Vulkan 1.1）：12.2MP Indigo DNG → 24MP 重建耗时约 **0.93s**（CPU 回退约 1.22s），48MP 约 **1.11s**；Vulkan 与 CPU 输出一致（平均绝对误差约 0.02%）；Indigo DNG 开启 TrueLinearDNG 24MP 完整导出 JPEG 实测 4.5s、输出 5702×4276。
+- 「同步设置到全部照片」会连同 TrueLinearDNG 后端与 24/48MP 档位一起同步；不符合条件的照片按上面的规则自动回退标准超分。
+- 同时修复「同步设置到全部照片」面板的两处显示问题：**确认按钮只露出一半**、上滑时**选项行错位**。原因是滚动列表内容溢出后未被裁剪、绘制到了固定底栏按钮和窗口底部区域上；现在滚动区独立硬裁剪，底栏按钮固定。
+
 
 ---
 
@@ -192,7 +205,7 @@ MOD 内置完整的导出元数据回写管线，在图像字节写完后把源�
 1. **只支持 arm64 手机**：不再提供 `armeabi-v7a` 与 `x86/x86_64` 原生库；Android 8.0（API 26）及以上。
 2. **基础包与数据独立**：与官方版包名不同、签名不同，不能互相覆盖安装；第一次用 MOD 需重新导入照片和降噪模型包。
 3. **QNN 代际强绑定**：DRUNet 的 NPU 加速要求离线包覆盖本机 HTP 代际（如 V73+V75 包装到骁龙 8 Elite 上会安全回退到 ncnn GPU / CPU，换 `v79_v81` 包即可享受 NPU 加速）。
-4. **超分 NPU 内置代际**：基础 APK 默认只内置 **V79（骁龙 8 Elite）** 的超分 NPU 模型；其他代际手机超分自动走 ncnn Vulkan GPU 或 CPU，功能正常可用。
+4. **超分 NPU 内置代际**：基础 APK 已内置 **V73（骁龙 8 Gen 2 / 8s Gen 4 等）、V75（骁龙 8 Gen 3）、V79（骁龙 8 Elite）、V81（骁龙 8 Elite Gen 5）** 四代超分 NPU 模型；未覆盖代际与非骁龙平台超分自动走 ncnn Vulkan GPU 或 CPU，功能正常可用。
 5. **天玑 / 非骁龙平台**：没有高通 QNN NPU，但 ncnn Vulkan 同样支持 Mali / Immortalis GPU 加速，不可用或导入自定义单文件模型时回退多线程 CPU。
 6. **NAFNet 使用建议**：日常推荐默认 DRUNet。若在极暗照片上肉眼看到网格，可在参数里打开 `safetyGate`（安全门），代价是会额外重算少量瓦片、耗时略增。
-7. **许可与署名**：感谢上游作者 [Macchen666816](https://github.com/Macchen666816/CXO-FilmPack) 的开源基础；本项目沿用非商业使用许可（LICENSE），第三方模型与库许可声明见 `THIRD_PARTY_NOTICES/`。模型权重不提交进 Git 仓库，请从 Release 附件按需下载。
+7. **许可与署名**：感谢上游作者 [Macchen666816](https://github.com/Macchen666816/CXO-FilmPack) 的开源基础；本项目沿用非商业使用许可（LICENSE），第三方模型与库许可声明见 `THIRD_PARTY_NOTICES/`（其中 [TrueLinearDNG](https://github.com/alfred8huang/TrueLinearDNG) 重建核心为 MIT 许可，见 `TrueLinearDNG.txt`）。模型权重不提交进 Git 仓库，请从 Release 附件按需下载。

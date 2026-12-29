@@ -111,25 +111,54 @@ runtime.
 The common runtime libraries (`libQnnHtp.so`, `libQnnSystem.so`) and per-generation
 HTP Stub/Skel libraries (`libQnnHtpV73/75/79/81Stub.so` + matching `Skel.so`) plus
 pre-compiled FP16 context binaries (`drunet_rgb_512` and `purephoto_span_x4`) are
-staged from `<modelsDir>/qnn` according to `-PcxoQnnArches` (default `79` for the
-bundled PurePhoto-SPAN super-res model; `none` bundles no QNN files).
+staged from `<modelsDir>/qnn` according to the model-scoped arch lists:
 
-Standalone DRUNet contexts for arbitrary SoCs are generated on a Windows host from
+- `-PcxoQnnSrArches` (default `73,75,79,81`): PurePhoto-SPAN super-res contexts are
+  ~4.5 MB each, so all four generations are bundled. Asset naming is
+  `purephoto_span_x4.fp16.sm8750.qnnctx` for V79 and `.v73/.v75/.v81.qnnctx` otherwise.
+- `-PcxoQnnDenoiseArches` (default `79`): DRUNet contexts are ~69 MB each, so only V79
+  is bundled into the APK when DRUNet itself is bundled; other generations come from the
+  QNN offline zips.
+- `-PcxoQnnArches=a,b` (legacy) overrides both lists; `none` bundles no QNN files.
+  Stub/Skel runtime libs are staged for the union of both arch lists.
+
+Standalone contexts for arbitrary SoCs are generated on a Windows host from
 `qairt-converter` FP16 DLCs via `qnn-context-binary-generator.exe` with
 `per_soc_config_file_path` entries (`dsp_arch` = `v73`/`v75`/`v79`/`v81`, `soc_id` =
 43/57/69/87 and `reference_weight_sharing_enabled: false`). The generator emits one
 self-contained `<binary_file>.<per_config>.bin` per SoC; metadata is verified with
 `qnn-context-binary-utility.exe` (`dspArch`/`socModel` = 73/43, 75/57, 79/69, 81/87).
 Do not use `--htp_socs sm8650` for V75: string matching can hit SA8650 (automotive,
-V73) and silently produce a V73 context.
+V73) and silently produce a V73 context. The four `purephoto_span_x4.fp16.*.qnnctx`
+assets must each carry their own `dspArch`/`socModel`; a context copied from another
+generation loads only on that generation's HTP (e.g. a V79 blob is rejected on V81).
 
 `-PcxoBundleDenoise=none` ships an APK without DRUNet/NAFNet. Two DRUNet offline zips
 built by `:app:packageDrunetQnnOffline` (`drunet_rgb_512_qnn_v73_v75.zip` and
 `drunet_rgb_512_qnn_v79_v81.zip`) bundle `drunet_rgb_512.onnx`, ncnn `param/bin`,
-and `qnn/` (manifest.json + public runtime `.so` + Stub/Skel for the two arches +
-one self-contained context per arch). On import, ModelStore validates the `qnn/`
-whitelist and manifest and commits QNN files to `<Models>/drunet_rgb_512_qnn/`.
-QnnBridge uses QNN for an external DRUNet only from that sidecar directory when its
-manifest covers the phone's SoC HTP generation; otherwise it falls back to ncnn
-Vulkan / ORT CPU. Importing a plain DRUNet zip/ONNX or deleting the model removes
-the sidecar directory so embedded context weights never shadow newer weights.
+and `qnn/` (`manifest.json` + one self-contained context per arch). They intentionally
+omit the QNN runtime `.so` files (libQnnHtp/libQnnSystem + Stub/Skel), which are
+byte-identical to the copies already bundled in the APK's `assets/qnn-runtime/`;
+QnnBridge borrows the APK's runtime for the matching arch. Legacy zips that still
+carry runtime `.so` files are accepted and take precedence. On import, ModelStore
+validates the `qnn/` whitelist and manifest and commits QNN files to
+`<Models>/drunet_rgb_512_qnn/`. QnnBridge uses QNN for an external DRUNet only when
+the manifest covers the phone's SoC HTP generation and either the zip or the APK
+provides that arch's runtime; otherwise it falls back to ncnn Vulkan / ORT CPU.
+Importing a plain DRUNet zip/ONNX or deleting the model removes the sidecar directory
+so embedded context weights never shadow newer weights.
+
+## TrueLinearDNG reconstruction core (MIT)
+
+`truelinear/` contains the MIT-licensed scene-linear reconstruction core adapted from
+[TrueLinearDNG](https://github.com/alfred8huang/TrueLinearDNG) (Copyright (c) 2026
+TrueLinearDNG contributors): the 12-tap reconstruction (`reconstruct.hpp`), linear
+optics (`optics.cpp`), Day-7 shoulder and tetrahedral LUT (`look.cpp`), the Vulkan
+1.1 / CPU tiled pipeline (`pipeline.cpp`, `vk_backend.cpp`) and the embedded Vulkan
+shaders (`vk_shaders_spv.hpp`). It is compiled as `cxo_truelinear_core` (static) and
+linked into `libcxo_raw.so`; JNI glue is `truelinear_bridge.cpp` and the Kotlin facade
+is `TrueLinearEngine.kt`. Apple's Core Image / Metal decoding and HEIF export from the
+upstream project are not used: decoding stays in CXO's own ProRAW / Indigo DNG path,
+which feeds linear Display P3 FP16 rows into the core, and CXO encodes the result
+through its normal export pipeline. The upstream MIT license is bundled at
+`THIRD_PARTY_NOTICES/TrueLinearDNG.txt`.

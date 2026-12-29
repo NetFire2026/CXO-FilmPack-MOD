@@ -413,17 +413,36 @@ data class DenoiseConfig(
     )
 }
 
+/** Backend used by the export-only Super-Resolution stage. */
+enum class SuperResBackend(val id: String, val title: String) {
+    /** Bundled ONNX tile model (PurePhoto-SPAN 4x / sr_x2_512). */
+    STANDARD("standard", "标准 AI 超分"),
+    /** Built-in TrueLinearDNG 12-tap reconstruction (profiled DNG sources only). */
+    TRUELINE("trueline", "TrueLinearDNG"),
+}
+
 /** Export-only AI Super-Resolution configuration matching iOS `SuperResConfig` (no `scale` field). */
 data class SuperResConfig(
     val enabled: Boolean = false,
     val detail: Float = 0.75f,
+    val backend: SuperResBackend = SuperResBackend.STANDARD,
+    /** TrueLinearDNG output canvas: 24 (1.414x side) or 48 (2x side), relative to the source. */
+    val trueLinearMp: Int = 24,
 ) {
+    companion object {
+        /** TrueLinearDNG is only offered for sources at or below this pixel count. */
+        const val TRUE_LINEAR_MAX_SOURCE_PIXELS: Long = 20_000_000L
+    }
+
     val isActive: Boolean get() = enabled
 
-    fun hasChanges(): Boolean = enabled || abs(detail - 0.75f) > 0.001f
+    fun hasChanges(): Boolean =
+        enabled || abs(detail - 0.75f) > 0.001f ||
+            backend != SuperResBackend.STANDARD || trueLinearMp != 24
 
     fun clamped(): SuperResConfig = copy(
         detail = if (detail.isFinite()) detail.coerceIn(0f, 1f) else 0.75f,
+        trueLinearMp = if (trueLinearMp >= 48) 48 else 24,
     )
 }
 
@@ -581,7 +600,18 @@ interface ExperimentalFacade {
 
     fun isIndigoLinearDng(context: Context, uri: Uri): Boolean
 
-    fun superResSummary(width: Int, height: Int): String
+    /**
+     * Display-orientation pixel size of a DNG's raw frame, read from TIFF tags
+     * without decoding pixels. Null for non-DNG or unreadable sources.
+     */
+    fun dngDisplayDimensions(context: Context, uri: Uri): Pair<Int, Int>?
+
+    fun superResSummary(
+        width: Int,
+        height: Int,
+        backend: SuperResBackend = SuperResBackend.STANDARD,
+        trueLinearMp: Int = 24,
+    ): String
 
     fun lockPerspectiveToManual(config: PerspectiveConfig, pose: PerspectivePose?): PerspectiveConfig
 
@@ -971,6 +1001,8 @@ internal object ExperimentalRecipeCodec {
     private fun encodeSuperRes(s: SuperResConfig): JSONObject = JSONObject().apply {
         put("enabled", s.enabled)
         put("detail", s.detail.toDouble())
+        put("backend", s.backend.name)
+        put("trueLinearMp", s.trueLinearMp)
     }
 
     private fun decodeSuperRes(obj: JSONObject?): SuperResConfig {
@@ -978,6 +1010,9 @@ internal object ExperimentalRecipeCodec {
         return SuperResConfig(
             enabled = obj.optBoolean("enabled", false),
             detail = obj.optDouble("detail", 0.75).toFloat().takeIf { it.isFinite() } ?: 0.75f,
+            backend = SuperResBackend.entries.firstOrNull { it.name == obj.optString("backend", "") }
+                ?: SuperResBackend.STANDARD,
+            trueLinearMp = obj.optInt("trueLinearMp", 24),
         ).clamped()
     }
 

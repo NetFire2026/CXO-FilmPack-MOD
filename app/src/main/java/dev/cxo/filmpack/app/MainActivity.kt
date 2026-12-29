@@ -3263,49 +3263,72 @@ class MainActivity : ComponentActivity() {
             text = if (source.post.isIdentity) "调色与边框（默认）" else "调色与边框（已调整）"
             isChecked = initial.includePost; tag = "mask_post"
         }
-        panel.addView(filmToggle, LinearLayout.LayoutParams(-1, dp(64)))
-        panel.addView(grainToggle, LinearLayout.LayoutParams(-1, dp(64)))
-        panel.addView(postToggle, LinearLayout.LayoutParams(-1, dp(64)).apply { bottomMargin = dp(4) })
 
         val bokehToggle = if (ExperimentalLab.isAvailable) CatalogGlassToggle(this, env).apply {
             text = "景深虚化" + if (source.post.lens?.enabled == true) "（ƒ/${source.post.lens.aperture}）" else "（默认）"
-            isChecked = copiedMask.includeBokeh; tag = "mask_bokeh"
+            isChecked = initial.includeBokeh; tag = "mask_bokeh"
         } else null
         val portraitToggle = if (ExperimentalLab.isAvailable) CatalogGlassToggle(this, env).apply {
             text = "人像美颜" + if (source.post.experimental.portrait.isActive) "（已调整）" else "（关闭）"
-            isChecked = copiedMask.includePortrait; tag = "mask_portrait"
+            isChecked = initial.includePortrait; tag = "mask_portrait"
         } else null
         val perspectiveToggle = if (ExperimentalLab.isAvailable) CatalogGlassToggle(this, env).apply {
             text = "构图与透视" + if (source.post.experimental.perspective.isActive) "（已调整）" else "（默认）"
-            isChecked = copiedMask.includePerspective; tag = "mask_perspective"
+            isChecked = initial.includePerspective; tag = "mask_perspective"
         } else null
         val denoiseToggle = if (ExperimentalLab.isAvailable) CatalogGlassToggle(this, env).apply {
             text = "AI 降噪" + if (source.post.experimental.denoise.enabled) "（${source.post.experimental.denoise.model.displayName}）" else "（关闭）"
-            isChecked = copiedMask.includeDenoise; tag = "mask_denoise"
+            isChecked = initial.includeDenoise; tag = "mask_denoise"
         } else null
         val superResToggle = if (ExperimentalLab.isAvailable) CatalogGlassToggle(this, env).apply {
-            text = "AI 超分导出" + if (source.post.experimental.superRes.enabled) "（开启）" else "（关闭）"
-            isChecked = copiedMask.includeSuperRes; tag = "mask_superres"
+            val sr = source.post.experimental.superRes
+            text = "AI 超分导出" + when {
+                !sr.enabled -> "（关闭）"
+                sr.backend == SuperResBackend.TRUELINE -> "（TrueLinear ${sr.trueLinearMp}MP）"
+                else -> "（标准 AI 超分）"
+            }
+            isChecked = initial.includeSuperRes; tag = "mask_superres"
         } else null
         val indigoToggle = if (ExperimentalLab.isAvailable) CatalogGlassToggle(this, env).apply {
             text = "Indigo 色彩模式（${source.post.experimental.indigoColorMode.title}）"
-            isChecked = copiedMask.includeIndigoColorMode; tag = "mask_indigo"
+            isChecked = initial.includeIndigoColorMode; tag = "mask_indigo"
         } else null
         val sheetToggle = if (ExperimentalLab.isAvailable) CatalogGlassToggle(this, env).apply {
             text = "联系表裁切与排版"
-            isChecked = copiedMask.includeSheetLayout; tag = "mask_sheet"
+            isChecked = initial.includeSheetLayout; tag = "mask_sheet"
         } else null
 
-        if (ExperimentalLab.isAvailable) {
-            val expList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            listOfNotNull(bokehToggle, portraitToggle, perspectiveToggle, denoiseToggle, superResToggle, indigoToggle, sheetToggle)
-                .forEach { expList.addView(it, LinearLayout.LayoutParams(-1, dp(56))) }
-            val expScroll = ScrollView(this).apply {
-                isVerticalScrollBarEnabled = false
-                addView(expList, FrameLayout.LayoutParams(-1, -2))
-            }
-            panel.addView(expScroll, LinearLayout.LayoutParams(-1, dp(220)).apply { bottomMargin = dp(8) })
+        // One weighted scroll region so the sheet never grows past the dialog
+        // height; the confirm/cancel footer stays pinned and fully visible.
+        val listBody = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false; clipToPadding = false
         }
+        listBody.addView(filmToggle, LinearLayout.LayoutParams(-1, dp(60)))
+        listBody.addView(grainToggle, LinearLayout.LayoutParams(-1, dp(60)))
+        listBody.addView(postToggle, LinearLayout.LayoutParams(-1, dp(60)).apply { bottomMargin = dp(4) })
+        if (ExperimentalLab.isAvailable) {
+            listOfNotNull(bokehToggle, portraitToggle, perspectiveToggle, denoiseToggle, superResToggle, indigoToggle, sheetToggle)
+                .forEach { listBody.addView(it, LinearLayout.LayoutParams(-1, dp(56))) }
+        }
+        val listScroll = ScrollView(this).apply {
+            // Outline clipping is the only clip that reliably bounds this
+            // viewport: scrolled rows must not draw over the pinned translucent
+            // footer buttons or past the panel into the window inset area.
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setRect(0, 0, view.width, view.height)
+                }
+            }
+            clipToOutline = true
+            clipChildren = true; clipToPadding = true
+            isVerticalScrollBarEnabled = false
+            defaultFocusHighlightEnabled = false
+            isFocusable = false
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            addView(listBody, FrameLayout.LayoutParams(-1, -2))
+        }
+        panel.addView(listScroll, LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = dp(8) })
 
         val confirmBtn = CatalogGlassButton(this, env, true).apply {
             text = if (syncAll) "同步到全部 ${libraryPhotos.size} 张照片" else "复制设置"
@@ -5862,6 +5885,75 @@ class MainActivity : ComponentActivity() {
         }
         container.addView(srSwitch, LinearLayout.LayoutParams(-1, dp(56)))
 
+        val sourceDisplayName: () -> String = {
+            libraryPhotos.firstOrNull { it.uri == sourceUri }?.displayName
+                ?: sourceUri?.lastPathSegment.orEmpty()
+        }
+        val isDngSource: () -> Boolean = { sourceDisplayName().endsWith(".dng", ignoreCase = true) }
+        // BitmapFactory only reports a DNG's embedded preview size; prefer the
+        // raw IFD dimensions from the TIFF tags, cached per source URI.
+        var dngDimsUri: Uri? = null
+        var dngDimsValue: Pair<Int, Int>? = null
+        val srSourceDims: () -> Pair<Int, Int> = {
+            val uri = sourceUri
+            val dng = if (uri != null && isDngSource()) {
+                if (uri != dngDimsUri) {
+                    dngDimsUri = uri
+                    dngDimsValue = ExperimentalLab.facade.dngDisplayDimensions(this, uri)
+                }
+                dngDimsValue
+            } else null
+            dng ?: sourceDimensions ?: ((original?.width ?: 4000) to (original?.height ?: 3000))
+        }
+        val trueLinearIssue: () -> String? = {
+            val (sw, sh) = srSourceDims()
+            val pixels = sw.toLong() * sh
+            when {
+                !isDngSource() -> "TrueLinearDNG 仅支持 DNG 源"
+                pixels > SuperResConfig.TRUE_LINEAR_MAX_SOURCE_PIXELS ->
+                    String.format(
+                        java.util.Locale.US,
+                        "TrueLinearDNG 仅支持 ≤20MP 的源（当前 %.1fMP）",
+                        pixels / 1_000_000.0,
+                    )
+                else -> null
+            }
+        }
+        val srBackendRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; setPadding(dp(8), 0, dp(8), dp(6))
+        }
+        val srBackendChips = linkedMapOf<SuperResBackend, TextView>()
+        for (b in SuperResBackend.entries) {
+            val chip = label(b.title, 12f, EditorPalette.text).apply {
+                tag = "superres_backend_${b.name}"
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                setOnClickListener {
+                    updateExp(false) { it.copy(superRes = it.superRes.copy(backend = b)) }
+                    refreshAiUi?.invoke()
+                }
+            }
+            srBackendChips[b] = chip
+            srBackendRow.addView(chip, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) })
+        }
+        container.addView(srBackendRow)
+        val srMpRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; setPadding(dp(8), 0, dp(8), dp(6))
+        }
+        val srMpChips = linkedMapOf<Int, TextView>()
+        for (mp in listOf(24, 48)) {
+            val chip = label("${mp}MP", 12f, EditorPalette.text).apply {
+                tag = "superres_trueline_mp_$mp"
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                setOnClickListener {
+                    updateExp(false) { it.copy(superRes = it.superRes.copy(trueLinearMp = mp)) }
+                    refreshAiUi?.invoke()
+                }
+            }
+            srMpChips[mp] = chip
+            srMpRow.addView(chip, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) })
+        }
+        container.addView(srMpRow)
+
         val (srDetailRow, setSrDetail) = expSliderRow("亮度细节强度", "superres_detail", 0, 100, 75, { "$it%" }) { v, drag ->
             if (!binding) {
                 postSettings = postSettings.copy(experimental = postSettings.experimental.copy(superRes = postSettings.experimental.superRes.copy(detail = v / 100f)))
@@ -5930,10 +6022,32 @@ class MainActivity : ComponentActivity() {
             setLuma((exp.denoise.lumaStrength * 100f).roundToInt())
             setChroma((exp.denoise.chromaStrength * 100f).roundToInt())
             srSwitch.isChecked = exp.superRes.enabled
+            val trueLinear = exp.superRes.backend == SuperResBackend.TRUELINE
+            val tlIssue = trueLinearIssue()
+            for ((b, chip) in srBackendChips) {
+                val sel = b == exp.superRes.backend
+                chip.text = b.title
+                chip.setTextColor(if (sel) EditorPalette.background else EditorPalette.text)
+                chip.background = EditorPalette.rounded(if (sel) EditorPalette.accent else EditorPalette.surface, dp(12).toFloat(), 0x33D9B780)
+            }
+            srMpRow.visibility = if (trueLinear) View.VISIBLE else View.GONE
+            for ((mp, chip) in srMpChips) {
+                val sel = exp.superRes.trueLinearMp == mp
+                chip.setTextColor(if (sel) EditorPalette.background else EditorPalette.text)
+                chip.background = EditorPalette.rounded(if (sel) EditorPalette.accent else EditorPalette.surface, dp(12).toFloat(), 0x33D9B780)
+            }
             setSrDetail((exp.superRes.detail * 100f).roundToInt())
-            val (w, h) = sourceDimensions ?: (original?.width ?: 4000) to (original?.height ?: 3000)
+            srDetailRow.visibility = if (trueLinear) View.GONE else View.VISIBLE
+            val (w, h) = srSourceDims()
             val srReady = ExperimentalLab.facade.isSuperResAvailable(this)
-            srSummaryLabel.text = ExperimentalLab.facade.superResSummary(w, h) + if (srReady) " · 模型已就绪" else " · 未安装模型（将提示）"
+            srSummaryLabel.text = when {
+                trueLinear && tlIssue != null -> "$tlIssue，导出将回退标准 AI 超分"
+                trueLinear -> ExperimentalLab.facade.superResSummary(
+                    w, h, SuperResBackend.TRUELINE, exp.superRes.trueLinearMp,
+                )
+                else -> ExperimentalLab.facade.superResSummary(w, h) +
+                    if (srReady) " · 模型已就绪" else " · 未安装模型（将提示）"
+            }
             val isIndigo = sourceUri?.let { ExperimentalLab.facade.isIndigoLinearDng(this, it) } == true
             indigoHeader.visibility = if (isIndigo) View.VISIBLE else View.GONE
             indigoRow.visibility = if (isIndigo) View.VISIBLE else View.GONE

@@ -190,7 +190,34 @@ object ExperimentalFacadeImpl : ExperimentalFacade {
         return runCatching { DngTagParser.parse(context, uri)?.isIndigo == true }.getOrDefault(false)
     }
 
-    override fun superResSummary(width: Int, height: Int): String {
+    override fun dngDisplayDimensions(context: Context, uri: Uri): Pair<Int, Int>? =
+        DngTagParser.probeDisplaySize(context, uri)
+
+    override fun superResSummary(
+        width: Int,
+        height: Int,
+        backend: SuperResBackend,
+        trueLinearMp: Int,
+    ): String {
+        if (backend == SuperResBackend.TRUELINE) {
+            val pixels = width.toLong() * height
+            if (pixels > SuperResConfig.TRUE_LINEAR_MAX_SOURCE_PIXELS) {
+                return String.format(
+                    java.util.Locale.US,
+                    "TrueLinearDNG 仅支持 ≤20MP 源（当前 %.1fMP），将回退标准 AI 超分",
+                    pixels / 1_000_000.0,
+                )
+            }
+            val mp = if (trueLinearMp >= 48) 48 else 24
+            fun side(n: Int): Int = if (mp == 48) n * 2 else 2 * Math.round(n * 0.707f)
+            return String.format(
+                java.util.Locale.US,
+                "TrueLinearDNG %dMP 输出 %d×%d（仅 ProRAW / Indigo DNG 生效）",
+                mp,
+                side(width),
+                side(height),
+            )
+        }
         val plan = SuperResPlan.plan(width, height)
         return if (plan.bypassedBecauseAlreadyHighRes) {
             "原图已达 50MP+，将自动跳过超分"
@@ -878,6 +905,88 @@ internal object ExperimentalPipeline {
 
     private data class RenderedBitmapResult(val bitmap: Bitmap, val resized: Boolean)
 
+    private class TrueLinearOutcome(val photo: RawSrgb16Photo, val file: File)
+
+    /**
+     * TrueLinearDNG export path (AI 超分 -> TrueLinearDNG): only profiled DNG
+     * caches (Apple ProRAW / Indigo) at or below 20MP qualify. Returns the
+     * reopened 24MP/48MP cache; the caller must close [TrueLinearOutcome.photo]
+     * and delete [TrueLinearOutcome.file] after the film transform has read it.
+     * Null means the caller keeps the original photo (and stage 6 falls back to
+     * the standard AI super-resolution path unless skipped for the size limit).
+     */
+    private fun runTrueLinearOnDng(
+        photo: RawSrgb16Photo,
+        config: SuperResConfig,
+        cacheDir: File,
+        maxExportEdge: Int,
+        wantTrueLinear: Boolean,
+        cancelled: () -> Boolean,
+        diagnostics: MutableList<ExperimentalDiagnosticItem>,
+        onApplied: () -> Unit,
+        onSkippedForSize: () -> Unit,
+        onFallbackNoted: () -> Unit,
+    ): TrueLinearOutcome? {
+        if (!wantTrueLinear) return null
+        val pixels = photo.width.toLong() * photo.height
+        if (pixels > SuperResConfig.TRUE_LINEAR_MAX_SOURCE_PIXELS) {
+            diagnostics += ExperimentalDiagnostic.emit(
+                ExperimentalDiagnosticItem(
+                    code = DiagnosticCodes.TRUE_LINEAR_FALLBACK,
+                    stage = SuperResEngine.STAGE_NAME,
+                    severity = DiagnosticSeverity.INFO,
+                    userMessage = String.format(
+                        java.util.Locale.US,
+                        "TrueLinearDNG 仅支持 ≤20MP 的 DNG 源（当前 %.1fMP），已回退标准 AI 超分",
+                        pixels / 1_000_000.0,
+                    ),
+                    detail = "${photo.width}x${photo.height}",
+                ),
+            )
+            onFallbackNoted()
+            return null
+        }
+        val mp = if (config.trueLinearMp >= 48) 48 else 24
+        val outLongEdge = if (mp == 48) {
+            max(photo.width, photo.height) * 2
+        } else {
+            max(2 * Math.round(photo.width * 0.707f), 2 * Math.round(photo.height * 0.707f))
+        }
+        if (maxExportEdge < Int.MAX_VALUE && maxExportEdge < outLongEdge) {
+            onSkippedForSize()
+            return null
+        }
+        val outFile = File(cacheDir, "truelinear-${System.nanoTime()}.rgb16le")
+        return try {
+            val result = TrueLinearEngine.render(
+                source = photo,
+                outputFile = outFile,
+                mp = mp,
+                stage = TrueLinearEngine.STAGE_SCENE,
+                backend = TrueLinearEngine.BACKEND_AUTO,
+                cancelled = cancelled,
+            )
+            val reopened = TrueLinearEngine.openResult(photo, outFile, result)
+            onApplied()
+            TrueLinearOutcome(reopened, outFile)
+        } catch (t: Throwable) {
+            runCatching { outFile.delete() }
+            ExperimentalDiagnostic.rethrowIfCancellation(t)
+            diagnostics += ExperimentalDiagnostic.emit(
+                ExperimentalDiagnosticItem(
+                    code = DiagnosticCodes.TRUE_LINEAR_FAILED,
+                    stage = SuperResEngine.STAGE_NAME,
+                    severity = DiagnosticSeverity.WARNING,
+                    userMessage = "TrueLinearDNG 处理失败，已回退标准 AI 超分",
+                    detail = ExperimentalDiagnostic.describeError(t),
+                ),
+                cause = t,
+            )
+            onFallbackNoted()
+            null
+        }
+    }
+
     private fun renderFullFrameAndWatermark(
         context: Context,
         processor: PhotoProcessor,
@@ -908,7 +1017,14 @@ internal object ExperimentalPipeline {
         val balance = ExportProgressBalance(progress)
         if (exp.perspective.isActive) balance.setWeight("perspective", 3_000.0)
         if (exp.portrait.isActive) balance.setWeight("portrait", 4_000.0)
-        if (includeSuperRes && exp.superRes.enabled) balance.setWeight("superres", 60_000.0)
+        val wantTrueLinear = includeSuperRes && exp.superRes.enabled &&
+            exp.superRes.backend == SuperResBackend.TRUELINE
+        if (includeSuperRes && exp.superRes.enabled && exp.superRes.backend == SuperResBackend.STANDARD) {
+            balance.setWeight("superres", 60_000.0)
+        }
+        var trueLinearApplied = false
+        var trueLinearSkippedForSize = false
+        var trueLinearFallbackNoted = false
         val profile = runCatching { DngTagParser.parse(context, metadataUri) }.getOrNull()
         val focalMm by lazy { readFocalLength35mm(context, metadataUri) }
 
@@ -924,34 +1040,30 @@ internal object ExperimentalPipeline {
 
             processor.rawStore.openIndigoLinearDng(sourceUri, frameCancelled)?.use { indigo ->
                 if (exp.denoise.enabled) diagnostics += nonRawDenoiseSkippedDiagnostic()
-                val (tw, th) = scaledTarget(indigo.width, indigo.height, indigo.orientation, maxExportEdge)
-                workingFrame = runIndigoThroughFilm(
-                    context = context,
-                    processor = processor,
+                val tl = runTrueLinearOnDng(
                     photo = indigo,
-                    profile = profile,
-                    targetWidth = tw,
-                    targetHeight = th,
-                    film = film,
-                    intensity = intensity,
-                    post = post,
-                    lens = lens,
-                    depthSource = depthInput,
-                    sourceUri = metadataUri,
+                    config = exp.superRes,
                     cacheDir = cacheDir,
+                    maxExportEdge = maxExportEdge,
+                    wantTrueLinear = wantTrueLinear,
                     cancelled = frameCancelled,
                     diagnostics = diagnostics,
+                    onApplied = { trueLinearApplied = true },
+                    onSkippedForSize = { trueLinearSkippedForSize = true },
+                    onFallbackNoted = { trueLinearFallbackNoted = true },
                 )
-            }
-            if (workingFrame == null) {
-                processor.rawStore.openAppleProRaw(sourceUri, frameCancelled)?.use { proRaw ->
-                    rawWorkingDomain = true
-                    if (exp.denoise.enabled) diagnostics += nonRawDenoiseSkippedDiagnostic()
-                    val (tw, th) = scaledTarget(proRaw.width, proRaw.height, proRaw.orientation, maxExportEdge)
-                    workingFrame = runDngThroughFilm(
+                try {
+                    val sourcePhoto = tl?.photo ?: indigo
+                    val (tw, th) = if (tl != null) {
+                        tl.photo.width to tl.photo.height
+                    } else {
+                        scaledTarget(indigo.width, indigo.height, indigo.orientation, maxExportEdge)
+                    }
+                    workingFrame = runIndigoThroughFilm(
                         context = context,
                         processor = processor,
-                        photo = proRaw,
+                        photo = sourcePhoto,
+                        profile = profile,
                         targetWidth = tw,
                         targetHeight = th,
                         film = film,
@@ -960,11 +1072,57 @@ internal object ExperimentalPipeline {
                         lens = lens,
                         depthSource = depthInput,
                         sourceUri = metadataUri,
-                        interactive = false,
                         cacheDir = cacheDir,
                         cancelled = frameCancelled,
                         diagnostics = diagnostics,
                     )
+                } finally {
+                    tl?.let { runCatching { it.photo.close() }; runCatching { it.file.delete() } }
+                }
+            }
+            if (workingFrame == null) {
+                processor.rawStore.openAppleProRaw(sourceUri, frameCancelled)?.use { proRaw ->
+                    rawWorkingDomain = true
+                    if (exp.denoise.enabled) diagnostics += nonRawDenoiseSkippedDiagnostic()
+                    val tl = runTrueLinearOnDng(
+                        photo = proRaw,
+                        config = exp.superRes,
+                        cacheDir = cacheDir,
+                        maxExportEdge = maxExportEdge,
+                        wantTrueLinear = wantTrueLinear,
+                        cancelled = frameCancelled,
+                        diagnostics = diagnostics,
+                        onApplied = { trueLinearApplied = true },
+                        onSkippedForSize = { trueLinearSkippedForSize = true },
+                        onFallbackNoted = { trueLinearFallbackNoted = true },
+                    )
+                    try {
+                        val sourcePhoto = tl?.photo ?: proRaw
+                        val (tw, th) = if (tl != null) {
+                            tl.photo.width to tl.photo.height
+                        } else {
+                            scaledTarget(proRaw.width, proRaw.height, proRaw.orientation, maxExportEdge)
+                        }
+                        workingFrame = runDngThroughFilm(
+                            context = context,
+                            processor = processor,
+                            photo = sourcePhoto,
+                            targetWidth = tw,
+                            targetHeight = th,
+                            film = film,
+                            intensity = intensity,
+                            post = post,
+                            lens = lens,
+                            depthSource = depthInput,
+                            sourceUri = metadataUri,
+                            interactive = false,
+                            cacheDir = cacheDir,
+                            cancelled = frameCancelled,
+                            diagnostics = diagnostics,
+                        )
+                    } finally {
+                        tl?.let { runCatching { it.photo.close() }; runCatching { it.file.delete() } }
+                    }
                 }
             }
             if (workingFrame == null) {
@@ -1045,6 +1203,30 @@ internal object ExperimentalPipeline {
                 }
             }
 
+            if (wantTrueLinear) {
+                if (trueLinearSkippedForSize) {
+                    diagnostics += ExperimentalDiagnostic.emit(
+                        ExperimentalDiagnosticItem(
+                            code = DiagnosticCodes.SUPERRES_EXPORT_DOWNSCALE_SKIPPED,
+                            stage = SuperResEngine.STAGE_NAME,
+                            severity = DiagnosticSeverity.INFO,
+                            userMessage = "限尺寸导出已跳过 TrueLinearDNG 超分",
+                            detail = "maxExportEdge=$maxExportEdge",
+                        ),
+                    )
+                } else if (!trueLinearApplied && !trueLinearFallbackNoted) {
+                    diagnostics += ExperimentalDiagnostic.emit(
+                        ExperimentalDiagnosticItem(
+                            code = DiagnosticCodes.TRUE_LINEAR_FALLBACK,
+                            stage = SuperResEngine.STAGE_NAME,
+                            severity = DiagnosticSeverity.INFO,
+                            userMessage = "当前源不支持 TrueLinearDNG（仅 ProRAW / Indigo DNG 且 ≤20MP），已回退标准 AI 超分",
+                            detail = "maxExportEdge=$maxExportEdge",
+                        ),
+                    )
+                }
+            }
+
             depthInput?.recycle()
             depthInput = null
 
@@ -1102,12 +1284,16 @@ internal object ExperimentalPipeline {
             checkpointNs = System.nanoTime()
             balance.begin("superres")
 
-            if (includeSuperRes && exp.superRes.enabled) {
+            if (includeSuperRes && exp.superRes.enabled && !trueLinearApplied && !trueLinearSkippedForSize) {
                 val srStartMs = SystemClock.elapsedRealtime()
+                val srConfig = if (exp.superRes.backend == SuperResBackend.TRUELINE) {
+                    balance.setWeight("superres", 60_000.0)
+                    exp.superRes.copy(backend = SuperResBackend.STANDARD)
+                } else exp.superRes
                 val srRes = SuperResEngine.apply(
                     context = context,
                     frame = frame,
-                    config = exp.superRes,
+                    config = srConfig,
                     interactive = false,
                     cacheDir = cacheDir,
                     cancelled = frameCancelled,

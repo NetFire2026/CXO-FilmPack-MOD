@@ -45,6 +45,25 @@
 -keep class dev.cxo.filmpack.app.NcnnBridge { *; }
 # QNN HTP bridge (SM8750 NPU path): JNI entry points are bound by name.
 -keep class dev.cxo.filmpack.app.QnnBridge { *; }
+# TrueLinearDNG engine wrapper: not yet referenced by UI code, only by
+# instrumentation and the NativeRawBridge JNI surface.
+-keep class dev.cxo.filmpack.app.TrueLinearEngine { *; }
+-keep class dev.cxo.filmpack.app.TrueLinearEngine$* { *; }
+# Instrumentation opens the profiled-DNG RGB16 cache through the companion and
+# reads its rows directly; R8 otherwise inlines open() into production callers
+# and drops the Companion field in the minified build.
+-keep class dev.cxo.filmpack.app.RawSrgb16Photo { *; }
+-keep class dev.cxo.filmpack.app.RawSrgb16Photo$Companion { *; }
+# Kotlin stdlib helpers the instrumentation APK resolves by original name.
+# R8 inlines/removes them in the minified app, and the test APK (minified in
+# a separate invocation) keeps the calls; without these it dies with
+# NoClassDefFoundError: kotlin/io/CloseableKt, kotlin/TuplesKt, ...
+-keep class kotlin.io.CloseableKt { *; }
+-keep class kotlin.io.ByteStreamsKt { *; }
+-keep class kotlin.TuplesKt { *; }
+-keep class kotlin.ranges.RangesKt { *; }
+-keep class kotlin.Pair { *; }
+-keep class kotlin.jvm.internal.Intrinsics { *; }
 
 # The foreground export queue is started from the Manifest and MainActivity and is
 # driven through internal callbacks; shrinking any of these breaks notification
