@@ -103,6 +103,18 @@ Java_dev_cxo_filmpack_app_NcnnBridge_nativeRun(
 extern "C" JNIEXPORT void JNICALL
 Java_dev_cxo_filmpack_app_NcnnBridge_nativeClose(JNIEnv*, jclass, jlong) { }
 
+// QNN HTP bridge is arm64-v8a only.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_cxo_filmpack_app_QnnBridge_nativeAvailable(JNIEnv*, jclass) { return JNI_FALSE; }
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_cxo_filmpack_app_QnnBridge_nativeLoadRuntime(JNIEnv*, jclass, jstring, jint) { return -100; }
+extern "C" JNIEXPORT jlong JNICALL
+Java_dev_cxo_filmpack_app_QnnBridge_nativeCreate(JNIEnv*, jclass, jstring, jint) { return 0L; }
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_cxo_filmpack_app_QnnBridge_nativeRun(JNIEnv*, jclass, jlong, jfloatArray, jfloatArray) { return -100; }
+extern "C" JNIEXPORT void JNICALL
+Java_dev_cxo_filmpack_app_QnnBridge_nativeClose(JNIEnv*, jclass, jlong) { }
+
 // depthLab pixel kernels (FastKernels) are arm64-v8a only; other ABIs keep the
 // Kotlin reference loops.
 extern "C" JNIEXPORT jboolean JNICALL

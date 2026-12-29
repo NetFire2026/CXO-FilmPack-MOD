@@ -175,9 +175,34 @@ val bundledDenoiseModels: List<String> = when (
     else -> error("Unsupported cxoBundleDenoise=$value (expected 'drunet' or 'none')")
 }
 
+// QNN HTP generations bundled in this APK. Default V79 (SM8750); pass
+// -PcxoQnnArches=73,75 to bundle multiple generations, or `none` to bundle no
+// QNN context/runtime at all (denoise QNN then comes from imported QNN zips).
+val qnnArches: List<Int> = providers.gradleProperty("cxoQnnArches").orElse("79").get()
+    .trim().lowercase()
+    .let { raw ->
+        if (raw == "none" || raw.isEmpty()) {
+            emptyList()
+        } else {
+            raw.split(',')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .map { it.toIntOrNull() ?: error("Invalid cxoQnnArches entry: $it") }
+                .also { list ->
+                    list.forEach { arch ->
+                        require(arch in setOf(73, 75, 79, 81)) { "Unsupported cxoQnnArches arch: $arch" }
+                    }
+                }
+                .distinct()
+        }
+    }
+val qnnArchesBuildConfig = qnnArches.joinToString(",")
+fun qnnContextSuffix(arch: Int): String = if (arch == 79) "sm8750" else "v$arch"
+
 android {
     namespace = "dev.cxo.filmpack.app"
     androidResources.noCompress += "onnx"
+    androidResources.noCompress += "qnnctx"
     buildFeatures { compose = true; aidl = true; buildConfig = true }
     compileSdk = 37
     ndkVersion = "30.0.16248370"
@@ -202,6 +227,7 @@ android {
             "BUNDLED_DENOISE_MODELS",
             "\"${bundledDenoiseModels.joinToString(",")}\"",
         )
+        buildConfigField("String", "QNN_HTP_ARCHES", "\"$qnnArchesBuildConfig\"")
         minSdk = 26
         targetSdk = 37
         versionCode = 41
@@ -314,9 +340,36 @@ for (type in listOf("debug", "stable", "perf")) {
     // Do not let `exists()` silently drop GPU assets: without them both AI engines
     // fall back to ONNX Runtime CPU (several times slower on 24MP exports).
     val ncnnModels = ncnnRequired.filter { it.exists() }
+    // QNN HTP NPU context + runtime libs for the selected `-PcxoQnnArches`
+    // generations (default 79 = SM8750). On non-matching SoCs DenoiseEngine and
+    // PurePhotoSpanEngine fall back to ncnn Vulkan / ORT.
+    val qnnDir = inputsDir.resolve("qnn")
+    val qnnDenoiseContexts = if ("drunet_rgb_512" in bundledDenoiseModels) {
+        qnnArches.map { qnnDir.resolve("drunet_rgb_512.fp16.${qnnContextSuffix(it)}.qnnctx") }
+    } else {
+        emptyList()
+    }
+    val qnnSrContexts = qnnArches.map {
+        qnnDir.resolve("purephoto_span_x4.fp16.${qnnContextSuffix(it)}.qnnctx")
+    }
+    val qnnContexts = qnnDenoiseContexts + qnnSrContexts
+    val qnnRuntimeNames = listOf("libQnnHtp.so", "libQnnSystem.so") +
+        qnnArches.flatMap { arch -> listOf("libQnnHtpV${arch}Stub.so", "libQnnHtpV${arch}Skel.so") }
+    val qnnRuntimeReady = qnnRuntimeNames.all { qnnDir.resolve(it).isFile }
+    val qnnBundled = qnnArches.isNotEmpty() && qnnRuntimeReady &&
+        qnnSrContexts.all { it.isFile } && qnnDenoiseContexts.all { it.isFile }
     val stageDepth = tasks.register<StageProductFilmAssets>("stageDepthModelFor$type") {
         (models + ncnnModels).forEach { inputs.file(it) }
         from(models + ncnnModels)
+        if (qnnBundled) {
+            qnnContexts.forEach { inputs.file(it) }
+            qnnRuntimeNames.forEach { inputs.file(qnnDir.resolve(it)) }
+            from(qnnContexts)
+            from(qnnDir) {
+                include(*qnnRuntimeNames.toTypedArray())
+                into("qnn-runtime")
+            }
+        }
         assetsDirectory.set(layout.buildDirectory.dir("depthLabAssets/$type"))
         into(assetsDirectory)
         doFirst {
@@ -325,6 +378,13 @@ for (type in listOf("debug", "stable", "perf")) {
                 "Missing ncnn Vulkan assets for $type in ${inputsDir.absolutePath}: " +
                     missing.joinToString { it.name } +
                     ". AI denoise/super-res would silently fall back to ORT CPU."
+            }
+            if (qnnBundled) {
+                val missingQnn = (qnnContexts + qnnRuntimeNames.map { qnnDir.resolve(it) })
+                    .filter { !it.isFile || it.length() <= 0L }
+                check(missingQnn.isEmpty()) {
+                    "Missing staged QNN files: ${missingQnn.joinToString { it.name }}"
+                }
             }
         }
     }
@@ -355,6 +415,77 @@ tasks.register("packageOfflineModels") {
     group = "distribution"
     description = "Builds all optional denoise model packages into build/offline-models."
     dependsOn(packageDrunetOffline, packageNafnetOffline)
+}
+
+// DRUNet offline packages carrying Qualcomm QNN HTP runtime + per-generation FP16
+// context binaries under qnn/, alongside ONNX + ncnn Vulkan sidecars for fallback.
+// Imported on the DRUNet row via AI 模型管理; QNN is used only when the phone's HTP
+// generation is covered by the package's manifest.
+fun registerDrunetQnnOfflineTask(taskName: String, zipName: String, arches: List<Int>) = run {
+    val qnnDir = stableDepth.resolve("qnn")
+    val manifestDir = layout.buildDirectory.dir("generated/offline-qnn-manifest/${arches.joinToString("_")}")
+    val manifestFile = manifestDir.map { it.file("manifest.json") }
+    val manifestTask = tasks.register("generateDrunetQnnManifest${arches.joinToString("")}") {
+        val out = manifestFile
+        outputs.file(out)
+        doLast {
+            val f = out.get().asFile
+            f.parentFile.mkdirs()
+            f.writeText("""{"format":1,"model":"drunet_rgb_512","arches":[${arches.joinToString(",")}]}""")
+        }
+    }
+    tasks.register<Zip>(taskName) {
+        group = "distribution"
+        description = "Builds $zipName (DRUNet + ncnn + QNN HTP ${arches.joinToString(",")}) into build/offline-models."
+        val archFiles = buildList {
+            add("libQnnHtp.so")
+            add("libQnnSystem.so")
+            for (arch in arches) {
+                add("libQnnHtpV${arch}Stub.so")
+                add("libQnnHtpV${arch}Skel.so")
+            }
+        }
+        val ctxFiles = arches.map { "drunet_rgb_512.fp16.v$it.qnnctx" }
+        from(stableDepth) {
+            include("drunet_rgb_512.onnx", "drunet_rgb_512.ncnn.param", "drunet_rgb_512.ncnn.bin")
+        }
+        from(qnnDir) {
+            include(*archFiles.toTypedArray())
+            into("qnn")
+        }
+        from(qnnDir) {
+            include(*ctxFiles.toTypedArray())
+            into("qnn")
+        }
+        from(manifestDir) {
+            into("qnn")
+        }
+        dependsOn(manifestTask)
+        inputs.files((archFiles + ctxFiles).map { qnnDir.resolve(it) })
+        archiveFileName.set(zipName)
+        destinationDirectory.set(layout.buildDirectory.dir("offline-models"))
+        isPreserveFileTimestamps = false
+        isReproducibleFileOrder = true
+        doFirst {
+            val missing = (listOf("drunet_rgb_512.onnx", "drunet_rgb_512.ncnn.param", "drunet_rgb_512.ncnn.bin")
+                .map { stableDepth.resolve(it) } + (archFiles + ctxFiles).map { qnnDir.resolve(it) })
+                .filter { !it.isFile || it.length() <= 0L }
+            check(missing.isEmpty()) {
+                "Missing DRUNet QNN offline package inputs: ${missing.joinToString { it.absolutePath }}"
+            }
+        }
+    }
+}
+val packageDrunetQnnV73V75 = registerDrunetQnnOfflineTask(
+    "packageDrunetQnnV73V75", "drunet_rgb_512_qnn_v73_v75.zip", listOf(73, 75),
+)
+val packageDrunetQnnV79V81 = registerDrunetQnnOfflineTask(
+    "packageDrunetQnnV79V81", "drunet_rgb_512_qnn_v79_v81.zip", listOf(79, 81),
+)
+tasks.register("packageDrunetQnnOffline") {
+    group = "distribution"
+    description = "Builds both QNN-enabled DRUNet offline packages (V73+V75 and V79+V81)."
+    dependsOn(packageDrunetQnnV73V75, packageDrunetQnnV79V81)
 }
 
 val testAar = providers.gradleProperty("cxoDepthTestAar").orNull

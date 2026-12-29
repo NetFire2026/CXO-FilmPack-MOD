@@ -21,6 +21,7 @@ import java.net.URL
 import java.util.UUID
 import java.util.concurrent.CancellationException
 import java.util.zip.ZipInputStream
+import org.json.JSONObject
 
 /** Installation status of an ONNX model matching iOS `ModelSource`. */
 enum class ModelSource(val displayLabel: String) {
@@ -79,6 +80,22 @@ internal object ModelStore {
     const val STAGE_NAME = "model_store"
     const val MAX_MODEL_BYTES: Long = 512L * 1024L * 1024L
     private const val MAX_NCNN_PARAM_BYTES: Long = 8L * 1024L * 1024L
+    private const val QNN_MANIFEST_NAME = "manifest.json"
+    private const val QNN_MANIFEST_MAX_BYTES: Long = 64L * 1024L
+    private const val MAX_QNN_LIB_BYTES: Long = 64L * 1024L * 1024L
+    private const val MAX_QNN_CTX_BYTES: Long = 256L * 1024L * 1024L
+    private const val QNN_DRUNET_ID = "drunet_rgb_512"
+    private val QNN_SUPPORTED_ARCHES = setOf(73, 75, 79, 81)
+    private val QNN_LIB_NAMES: Set<String> = buildSet {
+        add("libQnnHtp.so")
+        add("libQnnSystem.so")
+        for (arch in QNN_SUPPORTED_ARCHES) {
+            add("libQnnHtpV${arch}Stub.so")
+            add("libQnnHtpV${arch}Skel.so")
+        }
+    }
+    private val QNN_CTX_NAMES: Set<String> =
+        QNN_SUPPORTED_ARCHES.map { "drunet_rgb_512.fp16.v$it.qnnctx" }.toSet()
 
     val catalog: List<ModelSpec> = listOf(
         ModelSpec(
@@ -145,7 +162,7 @@ internal object ModelStore {
             channels = 4,
             kind = "denoise",
             displayName = "DRUNet RGB 512",
-            purpose = "相机 Bayer RAW AI 降噪（默认推荐；支持离线包导入）",
+            purpose = "相机 Bayer RAW AI 降噪（默认推荐；骁龙 8 系可导入带 QNN 的离线包走 NPU）",
         ),
         ModelSpec(
             id = "nafnet_rgb_512",
@@ -217,11 +234,16 @@ internal object ModelStore {
                     .map { File(resolved.file.parentFile, it) }
                     .filter { it.isFile }
                     .sumOf { it.length() }
+                val qnnBytes = qnnSideDir(resolved.file.parentFile, base)
+                    ?.takeIf { it.isDirectory }
+                    ?.walkTopDown()
+                    ?.filter { it.isFile }
+                    ?.sumOf { it.length() } ?: 0L
                 ModelInventoryEntry(
                     spec = spec,
                     source = ModelSource.EXTERNAL,
                     file = resolved.file,
-                    sizeBytes = resolved.file.length() + sidecarBytes,
+                    sizeBytes = resolved.file.length() + sidecarBytes + qnnBytes,
                 )
             }
             is ResolvedModel.BundledAsset -> ModelInventoryEntry(
@@ -299,6 +321,7 @@ internal object ModelStore {
 
         val stagingDir = File(modelsDir, ".stage-${UUID.randomUUID()}").apply { mkdirs() }
         val tempFiles = mutableListOf<File>()
+        val extraCleanups = mutableListOf<File>()
         try {
             if (isOnnx) {
                 val destName = targetSpec?.file ?: (specForFilename(cleanName)?.file ?: cleanName)
@@ -314,6 +337,9 @@ internal object ModelStore {
 
                 validateOrReject(tmpFile, destName, onnxValidator)
                 commitAtomic(tmpFile, destFile)
+                // A lone custom ONNX carries its own weights: drop any QNN sidecar
+                // context imported earlier so its embedded weights never shadow it.
+                removeQnnSideDir(modelsDir, destName.removeSuffix(".onnx"))
                 return StageResult(listOf(destName))
             }
 
@@ -388,6 +414,42 @@ internal object ModelStore {
                 }
             }
 
+            // Optional QNN sidecar package under qnn/ (QNN offline DRUNet packages).
+            // Whitelist member names + sizes, validate manifest.json and ELF headers,
+            // and stage into its own temp dir before any catalog file is touched.
+            val qnnExtractedDir = File(stagingDir, "qnn")
+            val hasQnnManifest = File(qnnExtractedDir, QNN_MANIFEST_NAME).isFile
+            var qnnCommitDir: File? = null
+            var qnnTargetBase: String? = null
+            if (hasQnnManifest) {
+                val manifest = validateQnnPackage(qnnExtractedDir)
+                if (onnxFiles.size != 1 || "drunet_rgb_512" !in onnxDestBase) {
+                    return invalidImport(
+                        "带 QNN 的压缩包目前仅支持 ${QNN_DRUNET_ID} 单模型离线包",
+                        cleanName,
+                    )
+                }
+                val destBase = onnxDestBase.values.single()
+                if (manifest != QNN_DRUNET_ID || destBase != QNN_DRUNET_ID) {
+                    return invalidImport("QNN 清单中的模型与压缩包内 ONNX 不匹配", cleanName)
+                }
+                val stageQnn = File(modelsDir, ".tmp-qnn-${UUID.randomUUID()}").apply { mkdirs() }
+                extraCleanups += stageQnn
+                for (file in qnnExtractedDir.listFiles().orEmpty().filter { it.isFile }) {
+                    val maxBytes = when {
+                        file.name == QNN_MANIFEST_NAME -> QNN_MANIFEST_MAX_BYTES
+                        file.name in QNN_CTX_NAMES -> MAX_QNN_CTX_BYTES
+                        else -> MAX_QNN_LIB_BYTES
+                    }
+                    val tmpOut = File(stageQnn, file.name)
+                    copyFileBounded(file, tmpOut, maxBytes)
+                    tmpOut.setReadable(true, false)
+                    if (file.name.endsWith(".so")) tmpOut.setExecutable(true, false)
+                }
+                qnnCommitDir = stageQnn
+                qnnTargetBase = destBase
+            }
+
             // Phase 2: atomic commit of every validated member.
             val imported = mutableListOf<String>()
             for ((tmpFile, destName) in pending) {
@@ -395,6 +457,13 @@ internal object ModelStore {
                     ?: return invalidImport("压缩包内包含非法目标路径：$destName", destName)
                 commitAtomic(tmpFile, destFile)
                 imported += destName
+            }
+            if (qnnCommitDir != null && qnnTargetBase != null) {
+                swapQnnSideDir(modelsDir, qnnTargetBase, qnnCommitDir, extraCleanups)
+            } else {
+                // Plain (non-QNN) offline package: clear any previously imported QNN
+                // sidecar so its embedded weights never shadow these weights.
+                for (destBase in onnxDestBase.values) removeQnnSideDir(modelsDir, destBase)
             }
             return StageResult(imported)
         } catch (t: Throwable) {
@@ -408,6 +477,9 @@ internal object ModelStore {
         } finally {
             for (tmp in tempFiles) {
                 runCatching { if (tmp.exists()) tmp.delete() }
+            }
+            for (dir in extraCleanups) {
+                runCatching { if (dir.exists()) dir.deleteRecursively() }
             }
             runCatching { stagingDir.deleteRecursively() }
         }
@@ -508,6 +580,13 @@ internal object ModelStore {
                         if (!f.delete()) throw IOException("无法删除 ${f.name}")
                         deleted = true
                     }
+                }
+            }
+            for (dir in dirs) {
+                val qnnDir = qnnSideDir(dir, base)
+                if (qnnDir != null && qnnDir.exists()) {
+                    if (!qnnDir.deleteRecursively()) throw IOException("无法删除 ${qnnDir.name}")
+                    deleted = true
                 }
             }
             StageResult(deleted)
@@ -639,6 +718,132 @@ internal object ModelStore {
         if (!magic.startsWith("7767517")) {
             throw ModelValidationException("ncnn 参数文件头部校验失败（缺少 7767517 魔数）：${param.name}")
         }
+    }
+
+    /** Sidecar directory name holding QNN runtime libs + context next to `Models/`. */
+    fun qnnSideDir(modelDir: File?, modelBase: String): File? =
+        modelDir?.let { File(it, "${modelBase}_qnn") }
+
+    private fun removeQnnSideDir(modelsDir: File, modelBase: String) {
+        val dir = qnnSideDir(modelsDir, modelBase) ?: return
+        if (dir.exists()) {
+            dir.setExecutable(true, false)
+            dir.deleteRecursively()
+        }
+    }
+
+    private fun swapQnnSideDir(
+        modelsDir: File,
+        modelBase: String,
+        staged: File,
+        extraCleanups: MutableList<File>,
+    ) {
+        val target = File(modelsDir, "${modelBase}_qnn")
+        var backup: File? = null
+        if (target.exists()) {
+            target.setExecutable(true, false)
+            val b = File(modelsDir, ".tmp-qnn-old-${UUID.randomUUID()}")
+            extraCleanups += b
+            if (!target.renameTo(b)) {
+                throw IOException("无法替换已有 QNN 组件目录")
+            }
+            backup = b
+        }
+        val renamed = staged.renameTo(target)
+        if (!renamed) {
+            try {
+                staged.copyRecursively(target, overwrite = true)
+                staged.deleteRecursively()
+            } catch (t: Throwable) {
+                target.deleteRecursively()
+                if (backup != null && backup.exists()) backup.renameTo(target)
+                throw t
+            }
+        }
+        target.setExecutable(true, false)
+        target.listFiles().orEmpty().forEach { child ->
+            child.setReadable(true, false)
+            if (child.name.endsWith(".so")) child.setExecutable(true, false)
+        }
+        if (backup != null && backup.exists()) {
+            backup.deleteRecursively()
+        }
+    }
+
+    /**
+     * Validates the extracted `qnn/` directory of an offline DRUNet QNN zip:
+     * strict flat-file whitelist, size limits, ELF header on every `.so`, and a
+     * `manifest.json` (`format=1, model="drunet_rgb_512", arches=[...]`) whose
+     * declared arches each have matching context + Stub + Skel files.
+     * Returns the validated model id on success; throws ModelValidationException otherwise.
+     */
+    private fun validateQnnPackage(qnnDir: File): String {
+        val manifestFile = File(qnnDir, QNN_MANIFEST_NAME)
+        if (!manifestFile.isFile || manifestFile.length() !in 1..QNN_MANIFEST_MAX_BYTES) {
+            throw ModelValidationException("QNN 清单缺失或体积异常：${QNN_MANIFEST_NAME}")
+        }
+        val qnnCanonical = qnnDir.canonicalFile
+        val present = mutableSetOf<String>()
+        for (f in qnnDir.walkTopDown()) {
+            if (f.isDirectory) continue
+            if (f.canonicalFile.parentFile != qnnCanonical) {
+                throw ModelValidationException("QNN 目录不允许包含子目录：${f.name}")
+            }
+            val okName = f.name == QNN_MANIFEST_NAME || f.name in QNN_LIB_NAMES || f.name in QNN_CTX_NAMES
+            if (!okName) throw ModelValidationException("QNN 包含未授权文件：${f.name}")
+            val maxBytes = when (f.name) {
+                QNN_MANIFEST_NAME -> QNN_MANIFEST_MAX_BYTES
+                in QNN_CTX_NAMES -> MAX_QNN_CTX_BYTES
+                else -> MAX_QNN_LIB_BYTES
+            }
+            if (f.length() <= 0L || f.length() > maxBytes) {
+                throw ModelValidationException("QNN 文件体积异常：${f.name}")
+            }
+            if (f.name.endsWith(".so")) {
+                val hdr = ByteArray(4)
+                val n = FileInputStream(f).use { it.read(hdr) }
+                if (n < 4 || hdr[0] != 0x7F.toByte() || hdr[1] != 'E'.code.toByte() ||
+                    hdr[2] != 'L'.code.toByte() || hdr[3] != 'F'.code.toByte()
+                ) {
+                    throw ModelValidationException("QNN 运行库不是有效 ELF 文件：${f.name}")
+                }
+            }
+            present += f.name
+        }
+        val json = try {
+            JSONObject(manifestFile.readText(Charsets.UTF_8))
+        } catch (t: Throwable) {
+            throw ModelValidationException("QNN 清单 JSON 解析失败：${t.message ?: t::class.java.simpleName}")
+        }
+        if (json.optInt("format", 0) != 1 || json.optString("model") != QNN_DRUNET_ID) {
+            throw ModelValidationException("QNN 清单格式或模型标识不受支持")
+        }
+        val arr = json.optJSONArray("arches")
+            ?: throw ModelValidationException("QNN 清单缺少 arches 列表")
+        if (arr.length() == 0 || arr.length() > QNN_SUPPORTED_ARCHES.size) {
+            throw ModelValidationException("QNN 清单 arches 数量异常")
+        }
+        val arches = mutableSetOf<Int>()
+        for (i in 0 until arr.length()) {
+            val a = arr.optInt(i, -1)
+            if (a !in QNN_SUPPORTED_ARCHES) throw ModelValidationException("QNN 清单包含不支持的代际：$a")
+            arches += a
+        }
+        if ("libQnnHtp.so" !in present || "libQnnSystem.so" !in present) {
+            throw ModelValidationException("QNN 压缩包缺少公共运行库 libQnnHtp.so / libQnnSystem.so")
+        }
+        for (arch in arches) {
+            val needed = listOf(
+                "drunet_rgb_512.fp16.v${arch}.qnnctx",
+                "libQnnHtpV${arch}Stub.so",
+                "libQnnHtpV${arch}Skel.so",
+            )
+            val missing = needed.filter { it !in present }
+            if (missing.isNotEmpty()) {
+                throw ModelValidationException("QNN 包缺少 V$arch 配套文件：${missing.joinToString("、")}")
+            }
+        }
+        return QNN_DRUNET_ID
     }
 
     private fun resolveSafeChild(rootDir: File, childName: String): File? {

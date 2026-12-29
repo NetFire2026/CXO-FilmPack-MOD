@@ -96,3 +96,40 @@ ONNX models to ncnn param/bin; fp16=1 stores fp16 weights:
 - `drunet_rgb_512.onnx`     inputshape=[1,4,512,512] -> drunet_rgb_512.ncnn.{param,bin}
 The `.ncnn.param/.bin` files are staged into `assets/` alongside the ONNX
 models when present in the models directory (`~/.gradle/cxo-depth`).
+
+## Qualcomm QNN HTP headers (multi-generation NPU bridge)
+
+Headers under `vendor/qnn/include/QNN` come from the Qualcomm AI Runtime (QAIRT)
+SDK `2.53.40.261203` (`include/QNN`, unmodified, subject to the Qualcomm AI
+Runtime SDK license). They are used only by `qnn_denoise_bridge.cpp`
+(`libcxo_qnnbridge.so`, arm64-v8a) to load pre-compiled context binaries through
+the QNN C function tables. The shared bridge does not link against QNN import
+libraries; it dlopens `libQnnHtp.so` / `libQnnSystem.so` and loads the selected
+generation's `libQnnHtpV<arch>Stub.so` into a dedicated linker namespace at
+runtime.
+
+The common runtime libraries (`libQnnHtp.so`, `libQnnSystem.so`) and per-generation
+HTP Stub/Skel libraries (`libQnnHtpV73/75/79/81Stub.so` + matching `Skel.so`) plus
+pre-compiled FP16 context binaries (`drunet_rgb_512` and `purephoto_span_x4`) are
+staged from `<modelsDir>/qnn` according to `-PcxoQnnArches` (default `79` for the
+bundled PurePhoto-SPAN super-res model; `none` bundles no QNN files).
+
+Standalone DRUNet contexts for arbitrary SoCs are generated on a Windows host from
+`qairt-converter` FP16 DLCs via `qnn-context-binary-generator.exe` with
+`per_soc_config_file_path` entries (`dsp_arch` = `v73`/`v75`/`v79`/`v81`, `soc_id` =
+43/57/69/87 and `reference_weight_sharing_enabled: false`). The generator emits one
+self-contained `<binary_file>.<per_config>.bin` per SoC; metadata is verified with
+`qnn-context-binary-utility.exe` (`dspArch`/`socModel` = 73/43, 75/57, 79/69, 81/87).
+Do not use `--htp_socs sm8650` for V75: string matching can hit SA8650 (automotive,
+V73) and silently produce a V73 context.
+
+`-PcxoBundleDenoise=none` ships an APK without DRUNet/NAFNet. Two DRUNet offline zips
+built by `:app:packageDrunetQnnOffline` (`drunet_rgb_512_qnn_v73_v75.zip` and
+`drunet_rgb_512_qnn_v79_v81.zip`) bundle `drunet_rgb_512.onnx`, ncnn `param/bin`,
+and `qnn/` (manifest.json + public runtime `.so` + Stub/Skel for the two arches +
+one self-contained context per arch). On import, ModelStore validates the `qnn/`
+whitelist and manifest and commits QNN files to `<Models>/drunet_rgb_512_qnn/`.
+QnnBridge uses QNN for an external DRUNet only from that sidecar directory when its
+manifest covers the phone's SoC HTP generation; otherwise it falls back to ncnn
+Vulkan / ORT CPU. Importing a plain DRUNet zip/ONNX or deleting the model removes
+the sidecar directory so embedded context weights never shadow newer weights.

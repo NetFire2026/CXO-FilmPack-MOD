@@ -5363,7 +5363,9 @@ class MainActivity : ComponentActivity() {
             tag = "portrait_missing_model_hint"
             setPadding(dp(8), dp(4), dp(8), dp(6))
             setOnClickListener {
-                ExperimentalLab.facade.showModelManager(this@MainActivity) { refreshPortraitUi?.invoke() }
+                ExperimentalLab.facade.showModelManager(this@MainActivity) {
+                    handleModelsChanged { refreshPortraitUi?.invoke() }
+                }
             }
         }
         container.addView(missingModelHint)
@@ -5726,6 +5728,34 @@ class MainActivity : ComponentActivity() {
         syncCanvasOverlayState()
     }
 
+    /** Shared model-import/delete hook: drop preview caches that may have baked a
+     * missing-model passthrough under a denoise-enabled key, then refresh UI/state. */
+    private fun handleModelsChanged(refreshPanelUi: () -> Unit) {
+        refreshPanelUi()
+        previewBarrier.incrementAndGet()
+        previewGeneration.incrementAndGet()
+        cancelDebouncedPreview()
+        pendingPreview = null
+        worker.execute {
+            previewBaseCache.close()
+            diskPreviews.clear()
+            runOnUiThread {
+                if (destroyed) return@runOnUiThread
+                val denoise = postSettings.experimental.denoise
+                if (denoise.enabled && !ExperimentalLab.facade.isDenoiseModelAvailable(this, denoise.model)) {
+                    postSettings = postSettings.copy(
+                        experimental = postSettings.experimental.copy(denoise = denoise.copy(enabled = false)),
+                    )
+                    persistActiveRecipe(true)
+                }
+                refreshAiUi?.invoke()
+                if (denoise.enabled && original != null && !inCompositionMode) {
+                    renderPreview(false)
+                }
+            }
+        }
+    }
+
     private fun buildAiModuleView(): View {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -5746,8 +5776,21 @@ class MainActivity : ComponentActivity() {
             text = "AI 降噪（仅相机 Bayer RAW · 精细预览与导出）"
             tag = "denoise_enabled"
             onCheckedChange = { checked ->
-                if (!binding) updateExp(false) { it.copy(denoise = it.denoise.copy(enabled = checked)) }
-                refreshAiUi?.invoke()
+                if (!binding) {
+                    val model = postSettings.experimental.denoise.model
+                    if (checked && !ExperimentalLab.facade.isDenoiseModelAvailable(this@MainActivity, model)) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "未安装 AI 降噪模型（${model.displayName}），请先导入后再开启",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                        // Keep enabled=false and snap the switch back to OFF.
+                        refreshAiUi?.invoke()
+                    } else {
+                        updateExp(false) { it.copy(denoise = it.denoise.copy(enabled = checked)) }
+                        refreshAiUi?.invoke()
+                    }
+                }
             }
         }
         container.addView(denoiseSwitch, LinearLayout.LayoutParams(-1, dp(58)))
@@ -5760,7 +5803,15 @@ class MainActivity : ComponentActivity() {
                 tag = "denoise_model_${m.name}"
                 setPadding(dp(10), dp(6), dp(10), dp(6))
                 setOnClickListener {
-                    updateExp(false) { it.copy(denoise = it.denoise.copy(model = m, enabled = true)) }
+                    val installed = ExperimentalLab.facade.isDenoiseModelAvailable(this@MainActivity, m)
+                    if (!installed) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "未安装 AI 降噪模型（${m.displayName}），请先导入后再开启",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                    updateExp(false) { it.copy(denoise = it.denoise.copy(model = m, enabled = installed)) }
                     refreshAiUi?.invoke()
                 }
             }
@@ -5775,7 +5826,9 @@ class MainActivity : ComponentActivity() {
             tag = "denoise_model_missing_hint"
             setPadding(dp(8), 0, dp(8), dp(6))
             setOnClickListener {
-                ExperimentalLab.facade.showModelManager(this@MainActivity) { refreshAiUi?.invoke() }
+                ExperimentalLab.facade.showModelManager(this@MainActivity) {
+                    handleModelsChanged { refreshAiUi?.invoke() }
+                }
             }
         }
         container.addView(denoiseMissingHint)
@@ -5843,12 +5896,22 @@ class MainActivity : ComponentActivity() {
         container.addView(indigoRow)
 
         val modelMgrBtn = button("外置 AI 模型管理（导入 / 校验 / 清理）", "open_model_manager") {
-            ExperimentalLab.facade.showModelManager(this) { refreshAiUi?.invoke() }
+            ExperimentalLab.facade.showModelManager(this) {
+                handleModelsChanged { refreshAiUi?.invoke() }
+            }
         }
         container.addView(modelMgrBtn, LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(4) })
 
         refreshAiUi = {
             binding = true
+            val selectedDenoiseReady = ExperimentalLab.facade.isDenoiseModelAvailable(this, postSettings.experimental.denoise.model)
+            if (postSettings.experimental.denoise.enabled && !selectedDenoiseReady) {
+                // Guard persisted recipes / model deletions: switch must stay OFF without model.
+                postSettings = postSettings.copy(
+                    experimental = postSettings.experimental.copy(denoise = postSettings.experimental.denoise.copy(enabled = false)),
+                )
+                persistActiveRecipe(true)
+            }
             val exp = postSettings.experimental
             denoiseSwitch.isChecked = exp.denoise.enabled
             for ((m, chip) in denoiseChips) {
@@ -5858,7 +5921,6 @@ class MainActivity : ComponentActivity() {
                 chip.setTextColor(if (sel) EditorPalette.background else EditorPalette.text)
                 chip.background = EditorPalette.rounded(if (sel) EditorPalette.accent else EditorPalette.surface, dp(12).toFloat(), 0x33D9B780)
             }
-            val selectedDenoiseReady = ExperimentalLab.facade.isDenoiseModelAvailable(this, exp.denoise.model)
             denoiseMissingHint.visibility = if (selectedDenoiseReady) View.GONE else View.VISIBLE
             if (!selectedDenoiseReady) {
                 denoiseMissingHint.text = "未安装 ${exp.denoise.model.displayName}：点此导入 ${exp.denoise.model.id}.zip"

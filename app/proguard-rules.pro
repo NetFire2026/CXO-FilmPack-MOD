@@ -43,6 +43,8 @@
 
 # ncnn Vulkan bridge (depthLab AI GPU path): JNI entry points are bound by name.
 -keep class dev.cxo.filmpack.app.NcnnBridge { *; }
+# QNN HTP bridge (SM8750 NPU path): JNI entry points are bound by name.
+-keep class dev.cxo.filmpack.app.QnnBridge { *; }
 
 # The foreground export queue is started from the Manifest and MainActivity and is
 # driven through internal callbacks; shrinking any of these breaks notification

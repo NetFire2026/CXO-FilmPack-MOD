@@ -194,7 +194,8 @@ if(NOT ANDROID_ABI STREQUAL "arm64-v8a")
     add_library(cxo_scene SHARED unsupported.cpp)
     add_library(cxo_ncnn SHARED unsupported.cpp)
     add_library(cxo_depthkernels SHARED unsupported.cpp)
-    foreach(_cxo_target cxo_pack cxo_film cxo_entry cxo_jpeg cxo_rawhsv cxo_rawrgb cxo_grain cxo_cmm cxo_post cxo_resample cxo_scene cxo_ncnn cxo_depthkernels)
+    add_library(cxo_qnnbridge SHARED unsupported.cpp)
+    foreach(_cxo_target cxo_pack cxo_film cxo_entry cxo_jpeg cxo_rawhsv cxo_rawrgb cxo_grain cxo_cmm cxo_post cxo_resample cxo_scene cxo_ncnn cxo_depthkernels cxo_qnnbridge)
         cxo_hide_symbols(${_cxo_target})
         target_link_options(${_cxo_target} PRIVATE -Wl,-z,max-page-size=16384)
     endforeach()
@@ -338,4 +339,16 @@ target_compile_options(cxo_depthkernels PRIVATE -O3 -Wall -Wextra -Werror -fno-f
 cxo_hide_symbols(cxo_depthkernels)
 target_link_options(cxo_depthkernels PRIVATE -Wl,-z,max-page-size=16384)
 target_link_libraries(cxo_depthkernels PRIVATE m)
+
+# Qualcomm QNN HTP bridge (DRUNet FP16 pre-compiled context on SM8750 / Hexagon
+# V79). Loads libQnnHtp.so / libQnnSystem.so dynamically from extracted runtime
+# files at runtime so the APK does not link against vendor QNN symbols directly.
+# Failures return non-zero codes and DenoiseEngine falls back to ncnn/ORT.
+add_library(cxo_qnnbridge SHARED qnn_denoise_bridge.cpp)
+target_compile_features(cxo_qnnbridge PRIVATE cxx_std_17)
+target_include_directories(cxo_qnnbridge PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/qnn/include/QNN")
+target_compile_options(cxo_qnnbridge PRIVATE -O3 -Wall -Wextra -fno-exceptions)
+cxo_hide_symbols(cxo_qnnbridge)
+target_link_options(cxo_qnnbridge PRIVATE -Wl,-z,max-page-size=16384)
+target_link_libraries(cxo_qnnbridge PRIVATE log dl m)
 

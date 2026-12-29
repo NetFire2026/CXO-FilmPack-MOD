@@ -102,11 +102,14 @@ fun LiquidToggle(
                 dampedDragAnimation.updateValue(fraction)
             }
     }
-    LaunchedEffect(selected) {
-        snapshotFlow { selected() }
-            .collectLatest { isSelected ->
+    // Observe the (fraction, selected) pair so a synchronous onSelect rejection
+    // (selected() flips true then immediately back to false within one frame) is
+    // not conflated away by snapshotFlow deduplication: internal fraction must snap back.
+    LaunchedEffect(dampedDragAnimation) {
+        snapshotFlow { fraction to selected() }
+            .collectLatest { (currentFraction, isSelected) ->
                 val target = if (isSelected) 1f else 0f
-                if (target != fraction) {
+                if (!didDrag && currentFraction != target) {
                     fraction = target
                     dampedDragAnimation.animateToValue(target)
                 }

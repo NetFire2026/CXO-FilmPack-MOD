@@ -17,6 +17,7 @@ import dev.cxo.filmpack.app.ModelSessionCache
 import dev.cxo.filmpack.app.NcnnBridge
 import dev.cxo.filmpack.app.OrtProviders
 import dev.cxo.filmpack.app.PerformanceTiming
+import dev.cxo.filmpack.app.QnnBridge
 import dev.cxo.filmpack.app.StageResult
 import dev.cxo.filmpack.app.SuperResConfig
 import dev.cxo.filmpack.app.forEachRowChunk
@@ -128,6 +129,27 @@ internal class NcnnSpanTileModel(paramPath: String, binPath: String) : SpanTileM
     }
 }
 
+internal class QnnSpanTileModel(context: Context) : SpanTileModel {
+    override val tileSize: Int = PurePhotoSpanEngine.TILE
+    override val pad: Int = PurePhotoSpanEngine.PAD
+    private val handle: Long = QnnBridge.create(context, 3, PurePhotoSpanEngine.MODEL_ID)
+
+    init {
+        check(handle != 0L) { "QNN PurePhoto-SPAN session unavailable" }
+    }
+
+    override fun inferX4(inputNchw: FloatBuffer, output: FloatBuffer) {
+        inputNchw.position(0)
+        output.position(0)
+        val rc = QnnBridge.runBuffer(handle, inputNchw, output)
+        check(rc == 0) { "qnn PurePhoto-SPAN run failed: $rc" }
+    }
+
+    override fun close() {
+        QnnBridge.close(handle)
+    }
+}
+
 internal object PurePhotoSpanEngine {
     const val MODEL_ID = "purephoto_span_x4"
     const val TILE = 512
@@ -228,7 +250,25 @@ internal object PurePhotoSpanEngine {
         resolved: ResolvedModel,
         diagnostics: MutableList<ExperimentalDiagnosticItem>? = null,
     ): SpanTileModel {
-        val mode = DebugFlags.text("debug.cxo.sr.backend")?.trim()?.lowercase() ?: "auto"
+        val rawMode = DebugFlags.text("debug.cxo.sr.backend")?.trim()?.lowercase()
+        val mode = if (rawMode.isNullOrEmpty()) "auto" else rawMode
+        if (mode == "qnn" || mode == "auto") {
+            val qnnSkip = QnnBridge.unsupportedReason(context, MODEL_ID, 3)
+                ?: if (resolved !is ResolvedModel.BundledAsset) "external_model" else null
+            if (qnnSkip == null) {
+                try {
+                    val model = QnnSpanTileModel(context)
+                    Log.i(TAG, "SR_BACKEND model=$MODEL_ID backend=qnn_htp_fp16")
+                    return model
+                } catch (t: Throwable) {
+                    Log.w(TAG, "SR_BACKEND qnn_htp_fp16 failed (${t.message}), trying ncnn/ort")
+                    reportFallback("qnn_create_failed:${t.message}", diagnostics)
+                }
+            } else {
+                Log.i(TAG, "SR_BACKEND qnn skipped model=$MODEL_ID backend=$mode reason=$qnnSkip")
+                if (mode == "qnn") reportFallback("qnn_unsupported:$qnnSkip", diagnostics)
+            }
+        }
         if (mode != "onnx") {
             val pair = NcnnBridge.modelPair(context, MODEL_ID)
             if (pair != null) {
@@ -264,7 +304,8 @@ internal object PurePhotoSpanEngine {
         resolved: ResolvedModel,
         diagnostics: MutableList<ExperimentalDiagnosticItem>,
     ): ModelLease<SpanTileModel> {
-        val mode = DebugFlags.text("debug.cxo.sr.backend")?.trim()?.lowercase() ?: "auto"
+        val rawMode = DebugFlags.text("debug.cxo.sr.backend")?.trim()?.lowercase()
+        val mode = if (rawMode.isNullOrEmpty()) "auto" else rawMode
         val onnxStamp = runCatching { ModelStore.modelFile(context, resolved).lastModified() }.getOrDefault(0L)
         val ncnnStamp = NcnnBridge.modelPair(context, MODEL_ID)?.let { (param, bin) ->
             "${param.lastModified()}:${param.length()}:${bin.lastModified()}:${bin.length()}"

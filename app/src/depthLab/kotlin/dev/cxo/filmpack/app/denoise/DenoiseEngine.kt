@@ -20,6 +20,7 @@ import dev.cxo.filmpack.app.ModelSessionCache
 import dev.cxo.filmpack.app.NcnnBridge
 import dev.cxo.filmpack.app.OrtProviders
 import dev.cxo.filmpack.app.PerformanceTiming
+import dev.cxo.filmpack.app.QnnBridge
 import dev.cxo.filmpack.app.StageResult
 import dev.cxo.filmpack.app.models.ModelStore
 import dev.cxo.filmpack.app.models.ResolvedModel
@@ -44,7 +45,7 @@ internal data class DenoiseAxis(
 
 internal object DenoiseMath {
     const val TILE_SIZE = 512
-    private const val DEFAULT_TILE_STRIDE = 448
+    private const val DEFAULT_TILE_STRIDE = 480
     private const val DEFAULT_TILE_START_OFFSET = -32
     const val LUT_SIZE = 65536
 
@@ -299,9 +300,52 @@ internal class NcnnDenoiseTileModel(
 }
 
 /**
+ * Qualcomm HTP NPU backend for DRUNet 512 tiles using a pre-compiled FP16 QNN
+ * context (SM8750 / Hexagon V79). Interface tensors match ONNX NCHW float32
+ * `[1,4,512,512]` -> `[1,3,512,512]` so no layout conversion is needed.
+ */
+internal class QnnDenoiseTileModel(
+    context: Context,
+    override val channels: Int,
+    private val resolved: ResolvedModel? = null,
+    private val modelId: String = "drunet_rgb_512",
+) : DenoiseTileModel {
+    private val tile = DenoiseMath.TILE_SIZE
+    private val area = tile * tile
+    private val handle = QnnBridge.create(context, channels, modelId, resolved)
+
+    init {
+        check(handle != 0L) { "QNN HTP denoise session unavailable" }
+    }
+
+    override fun run(inputNchw: FloatArray): FloatArray {
+        val out = FloatArray(3 * area)
+        runInto(inputNchw, out)
+        return out
+    }
+
+    @Synchronized
+    override fun runInto(inputNchw: FloatArray, output: FloatArray) {
+        require(inputNchw.size == channels * area) {
+            "Expected ${channels * area} floats, got ${inputNchw.size}"
+        }
+        require(output.size == 3 * area) {
+            "Expected ${3 * area} output floats, got ${output.size}"
+        }
+        val rc = QnnBridge.run(handle, inputNchw, output)
+        check(rc == 0) { "QNN HTP denoise run failed: $rc" }
+    }
+
+    @Synchronized
+    override fun close() {
+        QnnBridge.close(handle)
+    }
+}
+
+/**
  * Port of iOS `Noise.swift` + `Noise.metal`:
  * - Camera Bayer RAW only (explicitly bypasses Apple ProRAW & Project Indigo Linear DNG).
- * - `ln1p` / `expm1` log-domain normalization (`k = 10f`), 512x512 stride-448 Hann-feathered tiling.
+ * - `ln1p` / `expm1` log-domain normalization (`k = 10f`), 512x512 stride-480 (32px overlap) Hann-feathered tiling.
  * - Mean-shift bias compensation + BT.709 YCbCr `lumaStrength` / `chromaStrength` separation.
  * - Off-heap `ExperimentalLinearFrame` I/O so 50MP+ exports never OOM heap.
  */
@@ -432,9 +476,9 @@ internal object DenoiseEngine {
             // Rolling band accumulator: each full-width row is written to the mmap
             // frame once per band instead of read+write once per overlapping tile.
             // Band j = [max(0, ay.starts[j]), max(0, ay.starts[j+1])); a tile row
-            // contributes to its own band plus the first 64 rows of the next band.
+            // contributes to its own band plus the overlap (32) rows of the next band.
             val rowFloats = w * 3
-            val bandCapacity = tile // 448-row band + 64-row lookahead
+            val bandCapacity = tile // 480-row band + 32-row lookahead
             // Cap rolling-band heap at 64 MiB; ultra-wide frames use the row-by-row path.
             val useBand = bandCapacity.toLong() * rowFloats <= 16_000_000L
             val band = if (useBand) FloatArray(bandCapacity * rowFloats) else null
@@ -819,7 +863,9 @@ internal object DenoiseEngine {
         modelId: String,
         diagnostics: MutableList<ExperimentalDiagnosticItem>,
     ): ModelLease<DenoiseTileModel> {
-        val backend = DebugFlags.text("debug.cxo.denoise.backend")?.trim()?.lowercase() ?: "auto"
+        // SystemProperties.get returns "" (not null) for unset keys; treat blank as default auto.
+        val rawBackend = DebugFlags.text("debug.cxo.denoise.backend")?.trim()?.lowercase()
+        val backend = if (rawBackend.isNullOrEmpty()) "auto" else rawBackend
         val onnxStamp = runCatching { ModelStore.modelFile(context, resolved).lastModified() }.getOrDefault(0L)
         val ncnnStamp = NcnnBridge.modelPair(context, modelId)?.let { (param, bin) ->
             "${param.lastModified()}:${param.length()}:${bin.lastModified()}:${bin.length()}"
@@ -839,6 +885,29 @@ internal object DenoiseEngine {
         backend: String,
         diagnostics: MutableList<ExperimentalDiagnosticItem>,
     ): DenoiseTileModel {
+        // QNN HTP NPU (FP16 pre-compiled context, SM8750) runs ahead of ncnn Vulkan
+        // in auto mode; force with debug.cxo.denoise.backend=qnn or ncnn/onnx.
+        if (backend == "qnn" || backend == "auto") {
+            // Bundled QNN context carries bundled weights: it only serves bundled DRUNet.
+            // External DRUNet uses QNN only when imported from our QNN offline zip, which
+            // carries its own context binary and matching runtime libs.
+            val qnnSkipReason = QnnBridge.unsupportedReason(context, modelId, channels, resolved)
+            if (qnnSkipReason == null) {
+                try {
+                    val model = QnnDenoiseTileModel(context, channels, resolved, modelId)
+                    Log.i(TAG, "DENOISE_BACKEND model=$modelId backend=qnn_htp_fp16")
+                    return model
+                } catch (t: Throwable) {
+                    Log.w(TAG, "DENOISE_BACKEND qnn_htp_fp16 failed (${t.message}), trying ncnn/ort")
+                    reportFallback(modelId, "qnn_create_failed:${t.message}", diagnostics)
+                }
+            } else {
+                Log.i(TAG, "DENOISE_BACKEND qnn skipped model=$modelId backend=$backend reason=$qnnSkipReason")
+                if (backend == "qnn") {
+                    reportFallback(modelId, "qnn_unsupported:$qnnSkipReason", diagnostics)
+                }
+            }
+        }
         if (backend != "onnx") {
             val pair = NcnnBridge.modelPair(context, modelId)
             if (pair != null) {
