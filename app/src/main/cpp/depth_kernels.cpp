@@ -142,6 +142,7 @@ Java_dev_cxo_filmpack_app_FastKernels_nativeEncodeTile(
     jfloat k, jdouble scale, jfloat inv_denom, jint area, jint channels, jfloat sigma) {
     if (src_array == nullptr || dst_array == nullptr || encode_ln_array == nullptr) return JNI_FALSE;
     if (!(k > 0.0f) || !(scale > 0.0) || !std::isfinite(inv_denom)) return JNI_FALSE;
+    if (!std::isfinite(sigma)) return JNI_FALSE;
     if (area <= 0 || (channels != 3 && channels != 4)) return JNI_FALSE;
     if (env->GetArrayLength(src_array) < static_cast<int64_t>(area) * 3) return JNI_FALSE;
     if (env->GetArrayLength(dst_array) < static_cast<int64_t>(area) * channels) return JNI_FALSE;

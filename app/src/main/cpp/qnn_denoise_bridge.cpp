@@ -176,6 +176,7 @@ struct SessionHandle {
     std::string input_name;
     std::string output_name;
     std::mutex exec_mutex;
+    bool closed = false;  // guarded by exec_mutex; set before freeing QNN handles in nativeClose
     uint32_t refs = 1;  // guarded by g_handle_mutex; 1 = owner (nativeClose)
 };
 
@@ -711,6 +712,7 @@ Java_dev_cxo_filmpack_app_QnnBridge_nativeRun(
     auto* s = ref.get();
     if (!g_rt.ready || s == nullptr || input == nullptr || output == nullptr) return -1;
     std::lock_guard<std::mutex> lock(s->exec_mutex);
+    if (s->closed) return -1;  // nativeClose already released the QNN handles
 
     const jsize in_len = env->GetArrayLength(input);
     const jsize out_len = env->GetArrayLength(output);
@@ -756,6 +758,8 @@ Java_dev_cxo_filmpack_app_QnnBridge_nativeRunBuffer(
     SessionRef ref(handle);
     auto* s = ref.get();
     if (!g_rt.ready || s == nullptr || input == nullptr || output == nullptr) return -1;
+    std::lock_guard<std::mutex> lock(s->exec_mutex);
+    if (s->closed) return -1;  // nativeClose already released the QNN handles
 
     const jlong in_cap = env->GetDirectBufferCapacity(input);
     const jlong out_cap = env->GetDirectBufferCapacity(output);
@@ -771,7 +775,6 @@ Java_dev_cxo_filmpack_app_QnnBridge_nativeRunBuffer(
              out_ptr, static_cast<long long>(out_cap), static_cast<unsigned long long>(expected_out));
         return -2;
     }
-    std::lock_guard<std::mutex> lock(s->exec_mutex);
 
     s->input_tensor.v1.clientBuf.data = in_ptr;
     s->input_tensor.v1.clientBuf.dataSize = s->input_size_bytes;
@@ -805,6 +808,7 @@ Java_dev_cxo_filmpack_app_QnnBridge_nativeClose(JNIEnv*, jclass, jlong handle) {
     if (s == nullptr) return;  // already closed or invalid handle
     {
         std::lock_guard<std::mutex> lock(s->exec_mutex);
+        s->closed = true;
         release_session_handles(s);
     }
     // Any in-flight run() still owns a reference; the last releaser frees s.

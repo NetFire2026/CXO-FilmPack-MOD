@@ -907,8 +907,10 @@ internal class RawRenderPipeline(context: Context, private val accelerator: Prev
         }
     }
 
-    /** Precise previews share export statistics. Interactive callers explicitly
-     * opt into a separate approximate sample; no captured photo constants. */
+    /** Precise previews use the 1280 detail grid's nearest-neighbour statistics,
+     * while export averages a strided sample of the full image: close in value,
+     * but not numerically identical. Interactive callers explicitly opt into a
+     * separate approximate sample; no captured photo constants. */
     @Synchronized
     internal fun colorIntent(source: RawCameraLinear16Photo, film: FilmChoice, intensity: Int = 100, development: PostProcessSettings = PostProcessSettings(), interactive: Boolean = false, cancelled: () -> Boolean): Float {
         checkCancelled(cancelled)

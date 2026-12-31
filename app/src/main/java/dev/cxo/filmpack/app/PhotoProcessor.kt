@@ -301,8 +301,8 @@ class PhotoProcessor(context: Context,
             if (tier1 != null) return tier1
             // Tier 2: not decodable at all — the embedded preview is what is left.
             lastPixelSource = PixelSource(PixelSource.Kind.EmbeddedJpeg)
-            return runCatching { decodeRawEmbeddedPreview(uri, maxEdge, cancelled) }
-                .getOrElse { throw failure }
+            return tierOrNull { decodeRawEmbeddedPreview(uri, maxEdge, cancelled) }
+                ?: throw failure
         }
         checkCancelled(cancelled)
         lastPixelSource = PixelSource(PixelSource.Kind.PlainImage)
@@ -1195,14 +1195,14 @@ class PhotoProcessor(context: Context,
                                           post: PostEditingSettings, grid: DetailGrid, tile: Bitmap,
                                           displayWidth: Int, displayHeight: Int,
                                           cancelled: () -> Boolean) {
-        val reference = runCatching {
+        val reference = tierOrNull {
             val frame = decode(uri, 1280, 2_000_000L).bitmap
             try {
                 render(frame, film, {}, cancelled, intensity, grain = null, post = post)
             } finally {
                 frame.recycle()
             }
-        }.getOrNull() ?: return
+        } ?: return
         var crop: Bitmap? = null
         var scaled: Bitmap? = null
         try {

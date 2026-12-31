@@ -60,18 +60,20 @@ internal fun forEachRowChunk(
             } catch (e: CancellationException) {
                 if (firstError == null) firstError = e
             } catch (e: InterruptedException) {
-                Thread.currentThread().interrupt()
                 if (firstError == null) firstError = e
-                // Keep waiting until every worker exits before releasing frames;
-                // restore the interrupt flag when done.
+                // Keep waiting until every worker exits before releasing frames.
+                // Clear the interrupt flag while awaiting termination: with the
+                // flag set, awaitTermination() throws immediately and would spin.
+                Thread.interrupted()
                 var terminated = false
                 while (!terminated) {
                     try {
                         terminated = pool.awaitTermination(30, TimeUnit.SECONDS)
                     } catch (ignored: InterruptedException) {
-                        Thread.currentThread().interrupt()
+                        Thread.interrupted()
                     }
                 }
+                Thread.currentThread().interrupt()
                 break
             }
         }
