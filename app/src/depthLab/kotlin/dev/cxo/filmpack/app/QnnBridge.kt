@@ -7,6 +7,7 @@ import dev.cxo.filmpack.app.models.ResolvedModel
 import java.io.File
 import java.io.FileNotFoundException
 import java.nio.FloatBuffer
+import java.security.MessageDigest
 import org.json.JSONObject
 
 /**
@@ -93,8 +94,6 @@ internal object QnnBridge {
         val dir: File,
         val arch: Int,
         val contextFile: File,
-        /** True when the imported package carries its own QNN runtime .so set. */
-        val externalLibs: Boolean,
     )
 
     private fun externalQnnContextName(arch: Int): String = "drunet_rgb_512.fp16.v${arch}.qnnctx"
@@ -131,13 +130,26 @@ internal object QnnBridge {
         val ctx = File(dir, externalQnnContextName(arch))
         if (!ctx.isFile || ctx.length() <= 0L) return null to "ext_missing_ctx:v$arch"
         val needed = listOf("libQnnHtpV${arch}Stub.so", "libQnnHtpV${arch}Skel.so") + COMMON_RUNTIME_LIBS
-        val extComplete = needed.all { name -> File(dir, name).let { it.isFile && it.length() > 0L } }
-        // New zips omit the runtime .so files; borrow the identical copies bundled
-        // in the APK for this arch when the package does not carry them.
-        if (!extComplete && !hasAsset(context, "qnn-runtime/libQnnHtpV${arch}Stub.so")) {
-            return null to "ext_missing_runtime:v$arch (package has no libs, APK bundles no runtime)"
+        // Only APK-bundled runtime .so files are ever loaded into the process.
+        // An imported package may carry .so files for legacy reasons, but every
+        // one of them must match the APK copy byte-for-byte (SHA-256) before we
+        // trust the package's context binary; a mismatch disables QNN entirely.
+        if (!hasAsset(context, "qnn-runtime/libQnnHtpV${arch}Stub.so")) {
+            return null to "ext_missing_runtime:v$arch (APK bundles no runtime)"
         }
-        return ExternalQnnSource(dir, arch, ctx, extComplete) to null
+        for (name in needed) {
+            val extLib = File(dir, name)
+            if (!extLib.isFile) continue
+            val assetPath = "qnn-runtime/$name"
+            val expected = runCatching { context.assets.open(assetPath).use { sha256(it) } }.getOrNull()
+                ?: return null to "ext_runtime_untrusted:$name (no APK copy)"
+            val actual = runCatching { extLib.inputStream().use { sha256(it) } }.getOrNull()
+                ?: return null to "ext_runtime_untrusted:$name (unreadable)"
+            if (!expected.equals(actual, ignoreCase = true)) {
+                return null to "ext_runtime_untrusted:$name (SHA-256 mismatch)"
+            }
+        }
+        return ExternalQnnSource(dir, arch, ctx) to null
     }
 
     /** Null when QNN can serve this model; otherwise a short reason for logs. */
@@ -188,12 +200,7 @@ internal object QnnBridge {
                     Log.w(TAG, "create external source missing reason=$reason")
                     return 0L
                 }
-                val prepared = (if (source.externalLibs) {
-                    prepareExternalRuntimeLibs(context, source)
-                } else {
-                    extractRuntimeLibs(context, arch)
-                }) ?: return 0L
-                libDir = prepared
+                libDir = extractRuntimeLibs(context, arch) ?: return 0L
                 ctxFile = source.contextFile
             } else {
                 val bundledLibs = extractRuntimeLibs(context, arch) ?: return 0L
@@ -262,8 +269,35 @@ internal object QnnBridge {
         false
     }
 
+    private fun sha256(input: java.io.InputStream): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(1 shl 16)
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            digest.update(buf, 0, n)
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    /** Cache-key stamp for the QNN context actually used by a model session. */
+    fun cacheStamp(context: Context, modelId: String, channels: Int, resolved: ResolvedModel?): String {
+        val arch = htpArchForDevice() ?: return "arch=none"
+        val ctx = if (resolved is ResolvedModel.ExternalFile) {
+            findExternalQnnSource(context, resolved, modelId, channels).first?.contextFile
+                ?: return "ext_missing:v$arch"
+        } else {
+            File(context.codeCacheDir, "bundled-models/${contextAssetName(modelId, arch)}")
+        }
+        return "v$arch:${ctx.length()}:${ctx.lastModified()}"
+    }
+
     private fun extractRuntimeLibs(context: Context, arch: Int): File? {
-        val dir = File(context.filesDir, "qnn-runtime").apply { mkdirs() }
+        val dir = File(context.filesDir, "qnn-runtime").apply {
+            mkdirs()
+            setReadable(true, true)
+            setExecutable(true, true)
+        }
         val needed = listOf("libQnnHtpV${arch}Stub.so", "libQnnHtpV${arch}Skel.so") + COMMON_RUNTIME_LIBS
         val stamp = File(dir, ".stamp")
         val version = "${packageStamp(context)}|arch=$arch"
@@ -285,63 +319,8 @@ internal object QnnBridge {
                 val tmp = File.createTempFile("qnn-lib-", ".tmp", dir)
                 try {
                     tmp.outputStream().use { out -> input.copyTo(out, 1 shl 20) }
-                    tmp.setReadable(true, false)
-                    tmp.setExecutable(true, false)
-                    if (target.exists()) target.delete()
-                    if (!tmp.renameTo(target)) {
-                        tmp.delete()
-                        return null
-                    }
-                } catch (t: Throwable) {
-                    tmp.delete()
-                    throw t
-                }
-            }
-        }
-        stamp.writeText(version)
-        return dir
-    }
-
-    /**
-     * Copies the imported package's `.so` runtime set into a dedicated app-private
-     * directory (same permissions/location pattern as bundled extraction so FastRPC
-     * skel lookup and the custom linker namespace behave identically).
-     */
-    private fun prepareExternalRuntimeLibs(context: Context, source: ExternalQnnSource): File? {
-        val dir = File(context.filesDir, "qnn-ext-runtime").apply {
-            mkdirs()
-            setReadable(true, false)
-            setExecutable(true, false)
-        }
-        val arch = source.arch
-        val needed = listOf("libQnnHtpV${arch}Stub.so", "libQnnHtpV${arch}Skel.so") + COMMON_RUNTIME_LIBS
-        val stamp = File(dir, ".stamp")
-        val version = needed.joinToString(prefix = "arch=$arch|", separator = "|") { name ->
-            val f = File(source.dir, name)
-            "$name:${f.length()}:${f.lastModified()}"
-        }
-        val complete = needed.all { name ->
-            File(dir, name).let { it.isFile && it.length() == File(source.dir, it.name).length() }
-        }
-        if (complete && stamp.isFile && stamp.readText() == version) {
-            return dir
-        }
-        dir.listFiles()?.forEach { f ->
-            if (f.isFile && f.name.startsWith("libQnnHtpV") && f.name !in needed &&
-                (f.name.endsWith("Stub.so") || f.name.endsWith("Skel.so"))
-            ) {
-                f.delete()
-            }
-        }
-        for (name in needed) {
-            val srcFile = File(source.dir, name)
-            val target = File(dir, name)
-            srcFile.inputStream().use { input ->
-                val tmp = File.createTempFile("qnn-ext-lib-", ".tmp", dir)
-                try {
-                    tmp.outputStream().use { out -> input.copyTo(out, 1 shl 20) }
-                    tmp.setReadable(true, false)
-                    tmp.setExecutable(true, false)
+                    tmp.setReadable(true, true)
+                    tmp.setExecutable(true, true)
                     if (target.exists()) target.delete()
                     if (!tmp.renameTo(target)) {
                         tmp.delete()

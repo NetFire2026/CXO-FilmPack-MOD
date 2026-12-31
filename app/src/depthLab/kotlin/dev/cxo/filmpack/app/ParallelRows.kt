@@ -1,7 +1,10 @@
 package dev.cxo.filmpack.app
 
+import java.util.concurrent.CancellationException
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 import kotlin.math.min
 
 /**
@@ -11,8 +14,13 @@ import kotlin.math.min
  * off-heap/mapped [ExperimentalLinearFrame] (Lanczos-3 both passes, SPAN
  * luminance detail blend): each row is a pure function of its inputs, so the
  * split produces the same pixels as the serial loop. Exceptions thrown by a
- * worker are rethrown on the calling thread; a [java.util.concurrent.CancellationException]
- * from [block] therefore cancels the caller as before.
+ * worker are rethrown on the calling thread; a [CancellationException] from
+ * [block] therefore cancels the caller as before.
+ *
+ * Every submitted worker is drained before returning, even when one throws:
+ * [block] does not poll interrupt, so `shutdownNow()` alone is not a barrier,
+ * and the caller must not close/unmap the frames while a worker is still
+ * writing into them.
  */
 internal fun forEachRowChunk(
     height: Int,
@@ -28,19 +36,45 @@ internal fun forEachRowChunk(
     val pool = Executors.newFixedThreadPool(threads) { r ->
         Thread(r, "cxo-rows").apply { isDaemon = true }
     }
+    val futures = ArrayList<Future<*>>(threads)
+    var firstError: Throwable? = null
     try {
         val chunk = (height + threads - 1) / threads
-        val futures = ArrayList<java.util.concurrent.Future<*>>(threads)
         for (t in 0 until threads) {
             val start = t * chunk
             val end = min(height, start + chunk)
             if (start >= end) break
             futures.add(pool.submit { block(start, end) })
         }
-        for (f in futures) f.get()
-    } catch (e: ExecutionException) {
-        throw e.cause ?: e
+    } catch (t: Throwable) {
+        firstError = t
     } finally {
-        pool.shutdownNow()
+        // Graceful shutdown: workers are not interrupt-driven, and interrupting
+        // them here would abort healthy chunks on the normal success path.
+        pool.shutdown()
+        for (f in futures) {
+            try {
+                f.get()
+            } catch (e: ExecutionException) {
+                if (firstError == null) firstError = e.cause ?: e
+            } catch (e: CancellationException) {
+                if (firstError == null) firstError = e
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                if (firstError == null) firstError = e
+                // Keep waiting until every worker exits before releasing frames;
+                // restore the interrupt flag when done.
+                var terminated = false
+                while (!terminated) {
+                    try {
+                        terminated = pool.awaitTermination(30, TimeUnit.SECONDS)
+                    } catch (ignored: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                    }
+                }
+                break
+            }
+        }
     }
+    firstError?.let { throw it }
 }

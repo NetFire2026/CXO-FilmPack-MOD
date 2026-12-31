@@ -112,6 +112,8 @@ extern "C" JNIEXPORT jlong JNICALL
 Java_dev_cxo_filmpack_app_QnnBridge_nativeCreate(JNIEnv*, jclass, jstring, jint) { return 0L; }
 extern "C" JNIEXPORT jint JNICALL
 Java_dev_cxo_filmpack_app_QnnBridge_nativeRun(JNIEnv*, jclass, jlong, jfloatArray, jfloatArray) { return -100; }
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_cxo_filmpack_app_QnnBridge_nativeRunBuffer(JNIEnv*, jclass, jlong, jobject, jobject) { return -100; }
 extern "C" JNIEXPORT void JNICALL
 Java_dev_cxo_filmpack_app_QnnBridge_nativeClose(JNIEnv*, jclass, jlong) { }
 

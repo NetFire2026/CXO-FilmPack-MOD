@@ -443,8 +443,8 @@ internal object ModelStore {
                     }
                     val tmpOut = File(stageQnn, file.name)
                     copyFileBounded(file, tmpOut, maxBytes)
-                    tmpOut.setReadable(true, false)
-                    if (file.name.endsWith(".so")) tmpOut.setExecutable(true, false)
+                    tmpOut.setReadable(true, true)
+                    if (file.name.endsWith(".so")) tmpOut.setExecutable(true, true)
                 }
                 qnnCommitDir = stageQnn
                 qnnTargetBase = destBase
@@ -727,7 +727,7 @@ internal object ModelStore {
     private fun removeQnnSideDir(modelsDir: File, modelBase: String) {
         val dir = qnnSideDir(modelsDir, modelBase) ?: return
         if (dir.exists()) {
-            dir.setExecutable(true, false)
+            dir.setExecutable(true, true)
             dir.deleteRecursively()
         }
     }
@@ -741,7 +741,7 @@ internal object ModelStore {
         val target = File(modelsDir, "${modelBase}_qnn")
         var backup: File? = null
         if (target.exists()) {
-            target.setExecutable(true, false)
+            target.setExecutable(true, true)
             val b = File(modelsDir, ".tmp-qnn-old-${UUID.randomUUID()}")
             extraCleanups += b
             if (!target.renameTo(b)) {
@@ -760,10 +760,10 @@ internal object ModelStore {
                 throw t
             }
         }
-        target.setExecutable(true, false)
+        target.setExecutable(true, true)
         target.listFiles().orEmpty().forEach { child ->
-            child.setReadable(true, false)
-            if (child.name.endsWith(".so")) child.setExecutable(true, false)
+            child.setReadable(true, true)
+            if (child.name.endsWith(".so")) child.setExecutable(true, true)
         }
         if (backup != null && backup.exists()) {
             backup.deleteRecursively()

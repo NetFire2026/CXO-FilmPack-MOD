@@ -18,7 +18,21 @@ internal object FastKernels {
         t
     }
 
-    val available: Boolean = loadError == null && runCatching { nativeAvailable() }.getOrDefault(false)
+    // Resolve every JNI symbol up front: checking only nativeAvailable() lets a
+    // mismatched libcxo_depthkernels.so load cleanly and then throw
+    // UnsatisfiedLinkError on the first call instead of falling back to Kotlin.
+    // All kernels reject null inputs immediately, so these probes do no work.
+    val available: Boolean = loadError == null && runCatching {
+        nativeAvailable()
+        nativeEncodeTile(null, null, null, 0f, 0.0, 0f, 0, 0, 0f)
+        nativeAccumulateBand(
+            null, 0, null, null, null, null, null, null, null, null,
+            0, 0, 0, 0, 0, 0, 0, 0,
+        )
+        nativeSpanPrep(null, null, null, 0)
+        nativeSpanLumaTile(null, null, 0, 0, 0, 0, 0, 0, 0, null, null)
+        nativeSpanLumaBlit(null, 0, null, 0, 0, 0, 0, 0, 0.0, 0.0, 0, 0, 0, 0, false)
+    }.getOrDefault(false)
 
     /** `DenoiseLut.encode` for one tile into planar NCHW (+ sigma plane when channels == 4). */
     fun encodeTile(
@@ -114,9 +128,9 @@ internal object FastKernels {
     private external fun nativeAvailable(): Boolean
 
     private external fun nativeEncodeTile(
-        src: FloatArray,
-        dst: FloatArray,
-        encodeLn: FloatArray,
+        src: FloatArray?,
+        dst: FloatArray?,
+        encodeLn: FloatArray?,
         k: Float,
         scale: Double,
         invDenom: Float,
@@ -126,16 +140,16 @@ internal object FastKernels {
     ): Boolean
 
     private external fun nativeAccumulateBand(
-        band: FloatArray,
+        band: FloatArray?,
         rowFloats: Int,
-        tileSrc: FloatArray,
+        tileSrc: FloatArray?,
         modelOut: FloatArray?,
         gain: FloatArray?,
-        decodeLut: FloatArray,
-        axWindow: FloatArray,
-        axWeightSums: FloatArray,
-        ayWindow: FloatArray,
-        ayWeightSums: FloatArray,
+        decodeLut: FloatArray?,
+        axWindow: FloatArray?,
+        axWeightSums: FloatArray?,
+        ayWindow: FloatArray?,
+        ayWeightSums: FloatArray?,
         area: Int,
         tile: Int,
         tx: Int,
@@ -147,15 +161,15 @@ internal object FastKernels {
     ): Int
 
     private external fun nativeSpanPrep(
-        tileRgb: FloatArray,
-        inBuf: FloatBuffer,
-        linearToSrgb: FloatArray,
+        tileRgb: FloatArray?,
+        inBuf: FloatBuffer?,
+        linearToSrgb: FloatArray?,
         area: Int,
     ): Boolean
 
     private external fun nativeSpanLumaTile(
-        outBuf: FloatBuffer,
-        lumaTile: ShortArray,
+        outBuf: FloatBuffer?,
+        lumaTile: ShortArray?,
         outArea: Int,
         lumaStride: Int,
         originLocalX: Int,
@@ -163,14 +177,14 @@ internal object FastKernels {
         lumaW: Int,
         lumaH: Int,
         outTile: Int,
-        srgbToLinear: FloatArray,
-        linearToSrgb: FloatArray,
+        srgbToLinear: FloatArray?,
+        linearToSrgb: FloatArray?,
     ): Boolean
 
     private external fun nativeSpanLumaBlit(
-        lumaTile: ShortArray,
+        lumaTile: ShortArray?,
         lumaStride: Int,
-        lumaBuf: ShortBuffer,
+        lumaBuf: ShortBuffer?,
         lumaBufW: Int,
         coreOutW: Int,
         coreOutH: Int,

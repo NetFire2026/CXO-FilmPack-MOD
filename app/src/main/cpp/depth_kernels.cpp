@@ -38,6 +38,9 @@ inline float clamp01(float v) {
 
 /** `SrgbLut.quantize`: clamp to [0,1], scale to 16-bit, round, clamp. */
 inline int quantizeCode(float v) {
+    // Kotlin's Float.toInt() maps NaN to 0; C++ static_cast<int>(NaN) is UB.
+    // ±Inf still follow clamp01 as in Kotlin.
+    if (std::isnan(v)) return 0;
     const float c = clamp01(v);
     const int idx = static_cast<int>(c * 65535.0f + 0.5f);
     if (idx < 0) return 0;
@@ -138,10 +141,10 @@ Java_dev_cxo_filmpack_app_FastKernels_nativeEncodeTile(
     JNIEnv *env, jobject, jfloatArray src_array, jfloatArray dst_array, jfloatArray encode_ln_array,
     jfloat k, jdouble scale, jfloat inv_denom, jint area, jint channels, jfloat sigma) {
     if (src_array == nullptr || dst_array == nullptr || encode_ln_array == nullptr) return JNI_FALSE;
-    if (!(k > 0.0f) || !(scale > 0.0)) return JNI_FALSE;
+    if (!(k > 0.0f) || !(scale > 0.0) || !std::isfinite(inv_denom)) return JNI_FALSE;
     if (area <= 0 || (channels != 3 && channels != 4)) return JNI_FALSE;
-    if (env->GetArrayLength(src_array) < static_cast<jsize>(area) * 3) return JNI_FALSE;
-    if (env->GetArrayLength(dst_array) < static_cast<jsize>(area) * channels) return JNI_FALSE;
+    if (env->GetArrayLength(src_array) < static_cast<int64_t>(area) * 3) return JNI_FALSE;
+    if (env->GetArrayLength(dst_array) < static_cast<int64_t>(area) * channels) return JNI_FALSE;
     if (env->GetArrayLength(encode_ln_array) < kLutSize) return JNI_FALSE;
 
     FloatElements src(env, src_array);
@@ -183,11 +186,15 @@ Java_dev_cxo_filmpack_app_FastKernels_nativeAccumulateBand(
         ay_sum_array == nullptr) {
         return -2;
     }
-    if (row_floats <= 0 || tile <= 0 || area != tile * tile) return -2;
+    if (row_floats <= 0 || tile <= 0 ||
+        static_cast<int64_t>(area) != static_cast<int64_t>(tile) * tile) return -2;
     if (x0 < 0 || x1 > row_floats / 3 || x0 >= x1 || y0 < 0 || y1 <= y0) return -2;
     if (env->GetArrayLength(decode_lut_array) < kLutSize) return -2;
-    if (env->GetArrayLength(tile_src_array) < static_cast<jsize>(area) * 3) return -2;
-    if (env->GetArrayLength(band_array) < static_cast<jlong>(y1 - y0) * row_floats) return -2;
+    if (env->GetArrayLength(tile_src_array) < static_cast<int64_t>(area) * 3) return -2;
+    if (env->GetArrayLength(band_array) < static_cast<int64_t>(y1 - y0) * row_floats) return -2;
+    if (env->GetArrayLength(ax_win_array) < tile || env->GetArrayLength(ay_win_array) < tile) {
+        return -2;
+    }
     if (env->GetArrayLength(ax_sum_array) < x1) return -2;
     if (env->GetArrayLength(ay_sum_array) < y1) return -2;
     // Tile window coordinates must stay inside [0, tile): a tile start may be
@@ -196,8 +203,8 @@ Java_dev_cxo_filmpack_app_FastKernels_nativeAccumulateBand(
     if (y0 - ty < 0 || (y1 - 1) - ty >= tile) return -2;
     const bool has_model = model_out_array != nullptr;
     const bool has_gain = gain_array != nullptr;
-    if (has_model && env->GetArrayLength(model_out_array) < static_cast<jsize>(area) * 3) return -2;
-    if (has_gain && env->GetArrayLength(gain_array) < static_cast<jsize>(area)) return -2;
+    if (has_model && env->GetArrayLength(model_out_array) < static_cast<int64_t>(area) * 3) return -2;
+    if (has_gain && env->GetArrayLength(gain_array) < static_cast<int64_t>(area)) return -2;
 
     // Pin the small inputs first: JNI calls (including Get*ArrayElements) must
     // not run while the critical section on `band` is held.
@@ -214,6 +221,15 @@ Java_dev_cxo_filmpack_app_FastKernels_nativeAccumulateBand(
         (has_gain && !gain.ok())) {
         return -2;
     }
+    // Guard every divisor used by the inner loop before entering the critical section.
+    const float *ax_s = ax_sum.data();
+    const float *ay_s = ay_sum.data();
+    for (int j = y0; j < y1; ++j) {
+        if (ay_s[j] == 0.0f) return -2;
+    }
+    for (int i = x0; i < x1; ++i) {
+        if (ax_s[i] == 0.0f) return -2;
+    }
 
     jfloat *band_data = static_cast<jfloat *>(env->GetPrimitiveArrayCritical(band_array, nullptr));
     if (band_data == nullptr) return -2;
@@ -226,9 +242,7 @@ Java_dev_cxo_filmpack_app_FastKernels_nativeAccumulateBand(
     const float *mg = has_gain ? gain.data() : nullptr;
     const float *lut = decode_lut.data();
     const float *ax_w = ax_win.data();
-    const float *ax_s = ax_sum.data();
     const float *ay_w = ay_win.data();
-    const float *ay_s = ay_sum.data();
     const size_t n_area = static_cast<size_t>(area_n);
     float *band_base = band_data;
     int status = 0;
@@ -282,9 +296,9 @@ Java_dev_cxo_filmpack_app_FastKernels_nativeSpanPrep(
         return JNI_FALSE;
     }
     if (area <= 0) return JNI_FALSE;
-    if (env->GetArrayLength(tile_rgb_array) < static_cast<jsize>(area) * 3) return JNI_FALSE;
+    if (env->GetArrayLength(tile_rgb_array) < static_cast<int64_t>(area) * 3) return JNI_FALSE;
     if (env->GetArrayLength(linear_to_srgb_array) < kLutSize) return JNI_FALSE;
-    if (env->GetDirectBufferCapacity(in_buf) < static_cast<jlong>(area) * 3) return JNI_FALSE;
+    if (env->GetDirectBufferCapacity(in_buf) < static_cast<int64_t>(area) * 3) return JNI_FALSE;
     float *dst = static_cast<float *>(env->GetDirectBufferAddress(in_buf));
     if (dst == nullptr) return JNI_FALSE;
 
@@ -320,8 +334,14 @@ Java_dev_cxo_filmpack_app_FastKernels_nativeSpanLumaTile(
     if (out_area <= 0 || out_tile <= 0 || luma_w <= 0 || luma_h <= 0 || luma_stride < luma_w) {
         return JNI_FALSE;
     }
-    if (env->GetDirectBufferCapacity(out_buf) < static_cast<jlong>(out_area) * 3) return JNI_FALSE;
-    if (env->GetArrayLength(luma_array) < static_cast<jsize>(luma_stride) * luma_h) return JNI_FALSE;
+    if (origin_local_x < 0 || origin_local_y < 0 ||
+        static_cast<int64_t>(origin_local_x) + luma_w > out_tile ||
+        static_cast<int64_t>(origin_local_y) + luma_h > out_tile) {
+        return JNI_FALSE;
+    }
+    if (static_cast<int64_t>(out_tile) * out_tile != out_area) return JNI_FALSE;
+    if (env->GetDirectBufferCapacity(out_buf) < static_cast<int64_t>(out_area) * 3) return JNI_FALSE;
+    if (env->GetArrayLength(luma_array) < static_cast<int64_t>(luma_stride) * luma_h) return JNI_FALSE;
     if (env->GetArrayLength(srgb_to_linear_array) < kLutSize) return JNI_FALSE;
     if (env->GetArrayLength(linear_to_srgb_array) < kLutSize) return JNI_FALSE;
     const float *out = static_cast<const float *>(env->GetDirectBufferAddress(out_buf));
@@ -351,7 +371,7 @@ Java_dev_cxo_filmpack_app_FastKernels_nativeSpanLumaTile(
             const float b = srgb_to_linear[quantizeCode(out[2 * area + p])];
             const float lin_y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
             const float enc_y = linear_to_srgb[quantizeCode(lin_y)];
-            int code = static_cast<int>(enc_y * 65535.0f + 0.5f);
+            int code = std::isfinite(enc_y) ? static_cast<int>(enc_y * 65535.0f + 0.5f) : 0;
             if (code < 0) code = 0;
             else if (code > 65535) code = 65535;
             dst[dst_row + lx] = static_cast<jshort>(code);
@@ -375,9 +395,12 @@ Java_dev_cxo_filmpack_app_FastKernels_nativeSpanLumaBlit(
     if (luma_array == nullptr || luma_buf == nullptr) return JNI_FALSE;
     if (luma_buf_w <= 0 || core_out_w <= 0 || core_out_h <= 0) return JNI_FALSE;
     if (luma_stride < core_out_w + 2) return JNI_FALSE;
-    if (env->GetArrayLength(luma_array) < static_cast<jsize>(luma_stride) * (core_out_h + 2)) {
+    if (env->GetArrayLength(luma_array) <
+        static_cast<int64_t>(luma_stride) * (core_out_h + 2)) {
         return JNI_FALSE;
     }
+    const jlong buf_cap = env->GetDirectBufferCapacity(luma_buf);
+    if (buf_cap <= 0) return JNI_FALSE;
     jshort *dst = static_cast<jshort *>(env->GetDirectBufferAddress(luma_buf));
     if (dst == nullptr) return JNI_FALSE;
 
@@ -387,15 +410,27 @@ Java_dev_cxo_filmpack_app_FastKernels_nativeSpanLumaBlit(
     const int stride = static_cast<int>(luma_stride);
 
     if (direct_scale != JNI_FALSE) {
+        if (gx0 < 0 || gy0 < 0 ||
+            static_cast<int64_t>(gx0) + core_out_w > luma_buf_w ||
+            static_cast<int64_t>(gy0) + core_out_h > buf_cap / luma_buf_w) {
+            return JNI_FALSE;
+        }
         for (int yy = gy0; yy < gy0 + core_out_h; ++yy) {
-            const int src_row = (yy - gy0 + 1) * stride;
+            const size_t src_row = static_cast<size_t>(yy - gy0 + 1) * static_cast<size_t>(stride);
             jshort *out_row = dst + static_cast<size_t>(yy) * static_cast<size_t>(luma_buf_w) +
                               static_cast<size_t>(gx0);
             for (int xx = 0; xx < core_out_w; ++xx) {
-                out_row[xx] = src[src_row + xx + 1];
+                out_row[xx] = src[src_row + static_cast<size_t>(xx) + 1];
             }
         }
         return JNI_TRUE;
+    }
+
+    if (!(scale_x > 0.0) || !(scale_y > 0.0)) return JNI_FALSE;
+    if (tx_start < 0 || tx_end < tx_start || tx_end > luma_buf_w ||
+        ty_start < 0 || ty_end < ty_start ||
+        static_cast<int64_t>(ty_end) * luma_buf_w > buf_cap) {
+        return JNI_FALSE;
     }
 
     const float max_y = static_cast<float>(core_out_h + 1);
@@ -411,8 +446,8 @@ Java_dev_cxo_filmpack_app_FastKernels_nativeSpanLumaBlit(
         int y1 = y0 + 1;
         if (y1 > core_out_h + 1) y1 = core_out_h + 1;
         const float fy = sy - static_cast<float>(y0);
-        const int ly0 = y0 * stride;
-        const int ly1 = y1 * stride;
+        const size_t ly0 = static_cast<size_t>(y0) * static_cast<size_t>(stride);
+        const size_t ly1 = static_cast<size_t>(y1) * static_cast<size_t>(stride);
         jshort *out_row = dst + static_cast<size_t>(yy) * static_cast<size_t>(luma_buf_w);
         for (int xx = tx_start; xx < tx_end; ++xx) {
             float sx = static_cast<float>(

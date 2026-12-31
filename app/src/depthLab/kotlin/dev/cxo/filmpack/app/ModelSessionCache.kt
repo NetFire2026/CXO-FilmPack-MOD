@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.res.Configuration
 import android.util.Log
 import java.io.Closeable
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * A reference-counted lease over a native/ORT inference session.
@@ -18,11 +19,10 @@ internal class ModelLease<T : Closeable>(
     val value: T,
     private val onRelease: () -> Unit,
 ) : Closeable {
-    private var released = false
+    private val released = AtomicBoolean(false)
 
     override fun close() {
-        if (released) return
-        released = true
+        if (!released.compareAndSet(false, true)) return
         onRelease()
     }
 }

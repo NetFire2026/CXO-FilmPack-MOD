@@ -145,8 +145,8 @@ class DenoiseAndSpanPerfTest : InstrumentationTestCase() {
     }
 
     fun testDenoiseTileAxisOverlapVariantsAndPositiveWeights() {
-        for ((stride, offset) in listOf(448 to -32, 480 to 0)) {
-            for (n in listOf(1443, 2667, 3000, 4000, 4672, 7008)) {
+        for ((stride, offset) in listOf(448 to -32, 480 to -32, 480 to 0)) {
+            for (n in listOf(1, 17, 479, 480, 481, 1443, 1920, 2667, 3000, 3840, 4000, 4672, 6000, 7008)) {
                 val axis = DenoiseMath.axis(n, stride, offset)
                 check(axis.weightSums.all { it > 0f }) {
                     "Zero blend weight sum at n=$n stride=$stride offset=$offset"

@@ -35,21 +35,21 @@ internal object Lanczos3Resampler {
     ): ExperimentalLinearFrame {
         require(targetW >= 2 && targetH >= 2) { "Invalid Lanczos-3 target size: ${targetW}x$targetH" }
         val dst = ExperimentalLinearFrame(targetW, targetH, channels = 3, cacheDir = cacheDir)
-        if (src.width == targetW && src.height == targetH) {
-            val row = FloatArray(targetW * 3)
-            for (y in 0 until targetH) {
-                if (cancelled()) {
-                    dst.close()
-                    throw CancellationException("Lanczos-3 已取消")
-                }
-                src.readRow(y, row)
-                dst.writeRow(y, row)
-            }
-            return dst
-        }
-
-        val tmp = ExperimentalLinearFrame(targetW, src.height, channels = 3, cacheDir = cacheDir)
         try {
+            if (src.width == targetW && src.height == targetH) {
+                forEachRowChunk(targetH) { startRow, endRow ->
+                    val row = FloatArray(targetW * 3)
+                    for (y in startRow until endRow) {
+                        if (cancelled()) throw CancellationException("Lanczos-3 已取消")
+                        src.readRow(y, row)
+                        dst.writeRow(y, row)
+                    }
+                }
+                return dst
+            }
+
+            val tmp = ExperimentalLinearFrame(targetW, src.height, channels = 3, cacheDir = cacheDir)
+            try {
             // Horizontal pass: src(src.width x src.height) -> tmp(targetW x src.height)
             val scaleX = src.width.toFloat() / targetW.toFloat()
             val supportX = max(3.0f, 3.0f * scaleX)
@@ -179,12 +179,13 @@ internal object Lanczos3Resampler {
                 }
             }
 
-            return dst
+                return dst
+            } finally {
+                runCatching { tmp.close() }
+            }
         } catch (t: Throwable) {
             runCatching { dst.close() }
             throw t
-        } finally {
-            runCatching { tmp.close() }
         }
     }
 

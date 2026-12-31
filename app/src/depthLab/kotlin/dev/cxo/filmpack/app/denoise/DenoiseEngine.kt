@@ -870,7 +870,9 @@ internal object DenoiseEngine {
         val ncnnStamp = NcnnBridge.modelPair(context, modelId)?.let { (param, bin) ->
             "${param.lastModified()}:${param.length()}:${bin.lastModified()}:${bin.length()}"
         } ?: "none"
-        val key = "$modelId|backend=$backend|ch=$channels|resolved=$resolved|onnx=$onnxStamp|ncnn=$ncnnStamp"
+        val qnnStamp = QnnBridge.cacheStamp(context, modelId, channels, resolved)
+        val key = "$modelId|backend=$backend|ch=$channels|resolved=$resolved|" +
+            "onnx=$onnxStamp|ncnn=$ncnnStamp|qnn=$qnnStamp"
         sessionCache.registerTrim(context)
         return sessionCache.acquire(key) {
             createDenoiseModel(context, resolved, channels, modelId, backend, diagnostics)

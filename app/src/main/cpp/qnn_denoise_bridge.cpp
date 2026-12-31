@@ -26,6 +26,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 #define LOG_TAG "CXOQNN"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -41,8 +42,8 @@ typedef Qnn_ErrorHandle_t (*GetSystemProvidersFn)(const QnnSystemInterface_t***,
 
 struct RuntimeState {
     std::mutex mutex;
-    bool attempted = false;
     bool ready = false;
+    uint32_t load_attempts = 0;
     std::string lib_dir;
     void* htp_lib = nullptr;
     void* system_lib = nullptr;
@@ -166,15 +167,55 @@ struct SessionHandle {
     Qnn_LogHandle_t logger = nullptr;
     uint32_t input_rank = 0;
     uint32_t input_dims[4] = {1, 4, kTileSize, kTileSize};
-    uint32_t input_size_bytes = 0;
+    uint64_t input_size_bytes = 0;
     uint32_t output_rank = 0;
     uint32_t output_dims[4] = {1, 3, kTileSize, kTileSize};
-    uint32_t output_size_bytes = 0;
+    uint64_t output_size_bytes = 0;
     Qnn_Tensor_t input_tensor = QNN_TENSOR_INIT;
     Qnn_Tensor_t output_tensor = QNN_TENSOR_INIT;
     std::string input_name;
     std::string output_name;
     std::mutex exec_mutex;
+    uint32_t refs = 1;  // guarded by g_handle_mutex; 1 = owner (nativeClose)
+};
+
+// Guards the live-session registry so close() cannot free a handle while a
+// concurrent run() is holding/executing it, and double close is a no-op.
+std::mutex g_handle_mutex;
+std::vector<SessionHandle*> g_handles;
+
+SessionHandle* acquire_session(jlong handle) {
+    if (handle == 0L) return nullptr;
+    std::lock_guard<std::mutex> lock(g_handle_mutex);
+    for (SessionHandle* s : g_handles) {
+        if (reinterpret_cast<jlong>(s) == handle) {
+            ++s->refs;
+            return s;
+        }
+    }
+    return nullptr;
+}
+
+void release_session(SessionHandle* s) {
+    if (s == nullptr) return;
+    bool destroy = false;
+    {
+        std::lock_guard<std::mutex> lock(g_handle_mutex);
+        if (--s->refs == 0) destroy = true;
+    }
+    if (destroy) delete s;
+}
+
+class SessionRef {
+public:
+    explicit SessionRef(jlong handle) : s_(acquire_session(handle)) {}
+    ~SessionRef() { release_session(s_); }
+    SessionHandle* get() const { return s_; }
+    SessionRef(const SessionRef&) = delete;
+    SessionRef& operator=(const SessionRef&) = delete;
+
+private:
+    SessionHandle* s_;
 };
 
 void release_session_handles(SessionHandle* s) {
@@ -305,8 +346,10 @@ Java_dev_cxo_filmpack_app_QnnBridge_nativeLoadRuntime(
 
     std::lock_guard<std::mutex> lock(g_rt.mutex);
     if (g_rt.ready) return 0;
-    if (g_rt.attempted) return -2;
-    g_rt.attempted = true;
+    // A transient failure (wrong lib_dir, missing skel, etc.) must not latch
+    // QNN off for the lifetime of the process; every attempt cleans up its own
+    // dlopen handles so a later retry can succeed.
+    const uint32_t attempt = ++g_rt.load_attempts;
 
     // FastRPC resolves the DSP-side skel from ADSP_LIBRARY_PATH. Point it to
     // our bundled skel directory only: pre-existing colon-separated paths are
@@ -343,7 +386,8 @@ Java_dev_cxo_filmpack_app_QnnBridge_nativeLoadRuntime(
         lib_dir + ":/vendor/lib64:/odm/lib64:/system/lib64:/system_ext/lib64:/data";
 
     if (create_ns != nullptr && link_ns != nullptr) {
-        qnn_ns = create_ns("qnn_htp_ns", nullptr, search_paths.c_str(), 1u,
+        const std::string ns_name = "qnn_htp_ns_" + std::to_string(attempt);
+        qnn_ns = create_ns(ns_name.c_str(), nullptr, search_paths.c_str(), 1u,
                            permitted_paths.c_str(), default_ns);
         if (qnn_ns != nullptr) {
             bool linked = link_ns(qnn_ns, default_ns,
@@ -382,16 +426,30 @@ Java_dev_cxo_filmpack_app_QnnBridge_nativeLoadRuntime(
         LOGW("nativeLoadRuntime: preload libcdsprpc.so failed; stub load may retry");
     }
 
+    // Unload everything opened by this attempt on any failure so retries start clean.
+    struct LoadGuard {
+        void* stub = nullptr;
+        void* sys = nullptr;
+        void* htp = nullptr;
+        bool committed = false;
+        ~LoadGuard() {
+            if (committed) return;
+            if (htp != nullptr) dlclose(htp);
+            if (sys != nullptr) dlclose(sys);
+            if (stub != nullptr) dlclose(stub);
+        }
+    } guard;
+
     const std::string stub_name =
         "libQnnHtpV" + std::to_string(static_cast<int>(htp_arch)) + "Stub.so";
     const std::string stub_path = lib_dir + "/" + stub_name;
-    void* stub_handle = load_in_ns(stub_path);
+    void* stub_handle = guard.stub = load_in_ns(stub_path);
     if (stub_handle == nullptr) return -3;
     const std::string sys_path = lib_dir + "/libQnnSystem.so";
-    void* sys_handle = load_in_ns(sys_path);
+    void* sys_handle = guard.sys = load_in_ns(sys_path);
     if (sys_handle == nullptr) return -4;
     const std::string htp_path = lib_dir + "/libQnnHtp.so";
-    void* htp_handle = load_in_ns(htp_path);
+    void* htp_handle = guard.htp = load_in_ns(htp_path);
     if (htp_handle == nullptr) return -5;
 
     auto get_itf = reinterpret_cast<GetProvidersFn>(dlsym(htp_handle, "QnnInterface_getProviders"));
@@ -445,6 +503,7 @@ Java_dev_cxo_filmpack_app_QnnBridge_nativeLoadRuntime(
         return -10;
     }
 
+    guard.committed = true;
     g_rt.lib_dir = lib_dir;
     g_rt.htp_lib = htp_handle;
     g_rt.system_lib = sys_handle;
@@ -535,11 +594,16 @@ Java_dev_cxo_filmpack_app_QnnBridge_nativeCreate(
     }
     if (sys_ctx != nullptr) sys_itf.systemContextFree(sys_ctx);
 
+    // Denoise contexts are 512x512 -> 512x512; SPAN super-res contexts are
+    // 512x512 -> 2048x2048. Rejecting any other shape here makes the caller
+    // fall back to ncnn/ORT instead of silently skipping denoise tiles.
+    const uint32_t expected_out_side = (expected_channels == 4) ? kTileSize : kTileSize * 4;
     if (!meta_ok || in_rank != 4 || out_rank != 4 ||
         in_dims[0] != 1 || out_dims[0] != 1 ||
         in_dims[1] != static_cast<uint32_t>(expected_channels) ||
-        in_dims[2] == 0 || in_dims[3] == 0 ||
-        out_dims[1] != 3 || out_dims[2] == 0 || out_dims[3] == 0 ||
+        in_dims[2] != kTileSize || in_dims[3] != kTileSize ||
+        out_dims[1] != 3 ||
+        out_dims[2] != expected_out_side || out_dims[3] != expected_out_side ||
         in_type != QNN_DATATYPE_FLOAT_32 || out_type != QNN_DATATYPE_FLOAT_32 ||
         graph_name.empty()) {
         LOGW("nativeCreate: unexpected graph tensors meta_ok=%d in=[%u,%u,%u,%u] type=%u out=[%u,%u,%u,%u] type=%u graph=%s",
@@ -558,8 +622,23 @@ Java_dev_cxo_filmpack_app_QnnBridge_nativeCreate(
         s->input_dims[i] = in_dims[i];
         s->output_dims[i] = out_dims[i];
     }
-    s->input_size_bytes = 1u * in_dims[1] * in_dims[2] * in_dims[3] * 4u;
-    s->output_size_bytes = 1u * out_dims[1] * out_dims[2] * out_dims[3] * 4u;
+    auto tensor_bytes = [](const uint32_t* dims) -> uint64_t {
+        uint64_t elems = dims[0];
+        for (int i = 1; i < 4; ++i) {
+            if (dims[i] != 0 && elems > UINT64_MAX / dims[i]) return 0;
+            elems *= dims[i];
+        }
+        if (elems > UINT64_MAX / 4ULL) return 0;
+        return elems * 4ULL;
+    };
+    s->input_size_bytes = tensor_bytes(s->input_dims);
+    s->output_size_bytes = tensor_bytes(s->output_dims);
+    if (s->input_size_bytes == 0 || s->output_size_bytes == 0) {
+        LOGW("nativeCreate: tensor byte size overflow");
+        munmap(mapped, file_size);
+        free_session(s);
+        return 0L;
+    }
 
     err = itf.logCreate(qnn_log_callback, QNN_LOG_LEVEL_WARN, &s->logger);
     if (err != QNN_SUCCESS) s->logger = nullptr;
@@ -618,23 +697,30 @@ Java_dev_cxo_filmpack_app_QnnBridge_nativeCreate(
          s->input_dims[0], s->input_dims[1], s->input_dims[2], s->input_dims[3],
          s->output_name.c_str(), out_id,
          s->output_dims[0], s->output_dims[1], s->output_dims[2], s->output_dims[3]);
+    {
+        std::lock_guard<std::mutex> lock(g_handle_mutex);
+        g_handles.push_back(s);
+    }
     return reinterpret_cast<jlong>(s);
 }
 
 extern "C" JNIEXPORT jint JNICALL
 Java_dev_cxo_filmpack_app_QnnBridge_nativeRun(
     JNIEnv* env, jclass, jlong handle, jfloatArray input, jfloatArray output) {
-    if (!g_rt.ready || handle == 0L || input == nullptr || output == nullptr) return -1;
-    auto* s = reinterpret_cast<SessionHandle*>(handle);
+    SessionRef ref(handle);
+    auto* s = ref.get();
+    if (!g_rt.ready || s == nullptr || input == nullptr || output == nullptr) return -1;
     std::lock_guard<std::mutex> lock(s->exec_mutex);
 
     const jsize in_len = env->GetArrayLength(input);
     const jsize out_len = env->GetArrayLength(output);
-    const size_t expected_in = static_cast<size_t>(s->input_size_bytes / 4u);
-    const size_t expected_out = static_cast<size_t>(s->output_size_bytes / 4u);
-    if (static_cast<size_t>(in_len) != expected_in || static_cast<size_t>(out_len) != expected_out) {
-        LOGE("nativeRun: array size mismatch in=%d (exp %zu) out=%d (exp %zu)",
-             in_len, expected_in, out_len, expected_out);
+    const uint64_t expected_in = s->input_size_bytes / 4u;
+    const uint64_t expected_out = s->output_size_bytes / 4u;
+    if (static_cast<uint64_t>(in_len) != expected_in ||
+        static_cast<uint64_t>(out_len) != expected_out) {
+        LOGE("nativeRun: array size mismatch in=%d (exp %llu) out=%d (exp %llu)",
+             in_len, static_cast<unsigned long long>(expected_in),
+             out_len, static_cast<unsigned long long>(expected_out));
         return -2;
     }
 
@@ -667,16 +753,25 @@ Java_dev_cxo_filmpack_app_QnnBridge_nativeRun(
 extern "C" JNIEXPORT jint JNICALL
 Java_dev_cxo_filmpack_app_QnnBridge_nativeRunBuffer(
     JNIEnv* env, jclass, jlong handle, jobject input, jobject output) {
-    if (!g_rt.ready || handle == 0L || input == nullptr || output == nullptr) return -1;
-    auto* s = reinterpret_cast<SessionHandle*>(handle);
-    std::lock_guard<std::mutex> lock(s->exec_mutex);
+    SessionRef ref(handle);
+    auto* s = ref.get();
+    if (!g_rt.ready || s == nullptr || input == nullptr || output == nullptr) return -1;
 
+    const jlong in_cap = env->GetDirectBufferCapacity(input);
+    const jlong out_cap = env->GetDirectBufferCapacity(output);
     void* in_ptr = env->GetDirectBufferAddress(input);
     void* out_ptr = env->GetDirectBufferAddress(output);
-    if (in_ptr == nullptr || out_ptr == nullptr) {
-        LOGE("nativeRunBuffer: non-direct buffer in=%p out=%p", in_ptr, out_ptr);
+    const uint64_t expected_in = s->input_size_bytes / 4u;
+    const uint64_t expected_out = s->output_size_bytes / 4u;
+    if (in_ptr == nullptr || out_ptr == nullptr || in_cap < 0 || out_cap < 0 ||
+        static_cast<uint64_t>(in_cap) < expected_in ||
+        static_cast<uint64_t>(out_cap) < expected_out) {
+        LOGE("nativeRunBuffer: bad buffer in=%p(cap=%lld, exp=%llu) out=%p(cap=%lld, exp=%llu)",
+             in_ptr, static_cast<long long>(in_cap), static_cast<unsigned long long>(expected_in),
+             out_ptr, static_cast<long long>(out_cap), static_cast<unsigned long long>(expected_out));
         return -2;
     }
+    std::lock_guard<std::mutex> lock(s->exec_mutex);
 
     s->input_tensor.v1.clientBuf.data = in_ptr;
     s->input_tensor.v1.clientBuf.dataSize = s->input_size_bytes;
@@ -695,10 +790,23 @@ Java_dev_cxo_filmpack_app_QnnBridge_nativeRunBuffer(
 extern "C" JNIEXPORT void JNICALL
 Java_dev_cxo_filmpack_app_QnnBridge_nativeClose(JNIEnv*, jclass, jlong handle) {
     if (handle == 0L) return;
-    auto* s = reinterpret_cast<SessionHandle*>(handle);
+    SessionHandle* s = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_handle_mutex);
+        for (auto it = g_handles.begin(); it != g_handles.end(); ++it) {
+            if (reinterpret_cast<jlong>(*it) == handle) {
+                s = *it;
+                // Unregister first: no new run() can acquire this handle.
+                g_handles.erase(it);
+                break;
+            }
+        }
+    }
+    if (s == nullptr) return;  // already closed or invalid handle
     {
         std::lock_guard<std::mutex> lock(s->exec_mutex);
         release_session_handles(s);
     }
-    delete s;
+    // Any in-flight run() still owns a reference; the last releaser frees s.
+    release_session(s);
 }
